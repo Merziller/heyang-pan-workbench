@@ -84,19 +84,70 @@ button.rc-title:hover, button.row-title:hover { color: var(--accent); }
 .led.warn { background: var(--warn); }
 .led.off { background: var(--danger); }
 .ck-actions { display: flex; gap: 2px; flex: none; }
+.ck-quick-wrap {
+  position: relative;
+  flex: none;
+  min-width: 0;
+  border-bottom: 1px solid var(--line);
+}
 .ck-quick {
   display: flex;
+  align-items: center;
   gap: 6px;
-  padding: 10px 28px 10px 14px;
+  padding: 10px 14px;
   overflow-x: auto;
-  flex: none;
-  border-bottom: 1px solid var(--line);
   scrollbar-width: none;
-  -webkit-mask-image: linear-gradient(90deg, #000 0, #000 calc(100% - 28px), transparent 100%);
-  mask-image: linear-gradient(90deg, #000 0, #000 calc(100% - 28px), transparent 100%);
+  scroll-behavior: auto;
+  user-select: none;
+}
+.ck-quick-wrap.scrollable .ck-quick { cursor: grab; }
+.ck-quick.dragging { cursor: grabbing !important; }
+.ck-quick-wrap.can-right:not(.can-left) .ck-quick {
+  padding-right: 38px;
+  -webkit-mask-image: linear-gradient(90deg, #000 0, #000 calc(100% - 36px), transparent 100%);
+  mask-image: linear-gradient(90deg, #000 0, #000 calc(100% - 36px), transparent 100%);
+}
+.ck-quick-wrap.can-left:not(.can-right) .ck-quick {
+  padding-left: 38px;
+  -webkit-mask-image: linear-gradient(90deg, transparent 0, #000 36px, #000 100%);
+  mask-image: linear-gradient(90deg, transparent 0, #000 36px, #000 100%);
+}
+.ck-quick-wrap.can-left.can-right .ck-quick {
+  padding-left: 38px;
+  padding-right: 38px;
+  -webkit-mask-image: linear-gradient(90deg, transparent 0, #000 36px, #000 calc(100% - 36px), transparent 100%);
+  mask-image: linear-gradient(90deg, transparent 0, #000 36px, #000 calc(100% - 36px), transparent 100%);
 }
 .ck-quick::-webkit-scrollbar { display: none; }
-.ck-quick .chip { height: 28px; font-size: 12px; flex: none; }
+.ck-quick .chip { height: 28px; padding: 0 11px; font-size: 12px; flex: none; }
+.ck-quick-arrow {
+  position: absolute;
+  top: 50%;
+  transform: translateY(-50%);
+  z-index: 3;
+  width: 26px;
+  height: 26px;
+  border-radius: 50%;
+  display: grid;
+  place-items: center;
+  border: 1px solid var(--line-2);
+  background: color-mix(in srgb, var(--surface-solid) 94%, transparent);
+  color: var(--text);
+  box-shadow: var(--shadow);
+  backdrop-filter: blur(8px);
+  -webkit-backdrop-filter: blur(8px);
+  transition: color var(--dur-fast), border-color var(--dur-fast), background var(--dur-fast), box-shadow var(--dur-fast), transform var(--dur-fast);
+}
+.ck-quick-arrow.prev { left: 6px; }
+.ck-quick-arrow.next { right: 6px; }
+.ck-quick-arrow:hover {
+  color: var(--accent);
+  border-color: var(--accent);
+  background: var(--surface-solid);
+  box-shadow: var(--glow);
+}
+.ck-quick-arrow:active { transform: translateY(-50%) scale(.93); }
+.ck-quick-arrow .ico { width: 14px; height: 14px; }
 .ck-stream { flex: 1; min-height: 0; overflow-y: auto; padding: 16px 14px; display: flex; flex-direction: column; gap: 18px; }
 .ck-stream > .turn { display: flex; flex-direction: column; gap: 10px; }
 .ck-welcome { margin: auto 0; text-align: center; padding: 20px 10px; display: flex; flex-direction: column; align-items: center; gap: 10px; }
@@ -206,7 +257,12 @@ button.rc-title:hover, button.row-title:hover { color: var(--accent); }
 .ck-composer textarea::placeholder { color: var(--text-3); }
 .ck-send { width: 38px; height: 38px; padding: 0; flex: none; }
 .ck-foot { padding: 7px 14px 10px; text-align: center; flex: none; }
-.app.cockpit-full .ck-stream, .app.cockpit-full .ck-quick, .app.cockpit-full .ck-composer, .app.cockpit-full .ck-foot { width: min(920px, 100%); margin-left: auto; margin-right: auto; }
+.app.cockpit-full .ck-stream, .app.cockpit-full .ck-composer, .app.cockpit-full .ck-foot { width: min(920px, 100%); margin-left: auto; margin-right: auto; }
+.app.cockpit-full .ck-quick-wrap { width: min(1080px, 94vw); max-width: min(1080px, 94vw); margin-left: auto; margin-right: auto; }
+.app.cockpit-full .ck-quick { padding: 11px 12px; gap: 6px; }
+.app.cockpit-full .ck-quick-wrap.can-right .ck-quick { padding-right: 42px; }
+.app.cockpit-full .ck-quick-wrap.can-left .ck-quick { padding-left: 42px; }
+.app.cockpit-full .ck-quick .chip { padding: 0 10px; }
 .app.cockpit-full .ck-composer { width: min(896px, calc(100% - 24px)); }
 @media (max-width: 900px) {
   .cockpit { padding-bottom: env(safe-area-inset-bottom); }
@@ -293,11 +349,18 @@ button.rc-title:hover, button.row-title:hover { color: var(--accent); }
    ===================================================================== */
 :root[data-skin="depot"] .panel,
 :root[data-skin="depot"] .res-card,
+:root[data-skin="depot"] .guide-card,
 :root[data-skin="depot"] .stat,
 :root[data-skin="depot"] .dock,
 :root[data-skin="depot"] .modal {
   clip-path: polygon(0 0, calc(100% - var(--cut)) 0, 100% var(--cut), 100% 100%, 0 100%);
 }
+:root[data-skin="depot"] .panel.focus-flash {
+  background: color-mix(in srgb, var(--accent) 10%, var(--surface));
+}
+:root[data-skin="depot"] .ck-quick-arrow { border-radius: 2px; border-color: var(--text); }
+:root[data-skin="depot"] .guide-no { background: var(--accent); color: var(--on-accent); padding: 1px 5px; right: 4px; top: 0; }
+:root[data-skin="depot"] .guide-step-no { border-radius: 0; border: 1px solid var(--accent); }
 :root[data-skin="depot"] .panel::after,
 :root[data-skin="depot"] .res-card::after,
 :root[data-skin="depot"] .stat::after {
@@ -383,6 +446,7 @@ button.rc-title:hover, button.row-title:hover { color: var(--accent); }
    ===================================================================== */
 :root[data-skin="prism"] .panel,
 :root[data-skin="prism"] .res-card,
+:root[data-skin="prism"] .guide-card,
 :root[data-skin="prism"] .stat,
 :root[data-skin="prism"] .dock,
 :root[data-skin="prism"] .modal,
@@ -390,6 +454,7 @@ button.rc-title:hover, button.row-title:hover { color: var(--accent); }
 :root[data-skin="prism"] .ck-composer { border-color: transparent; position: relative; }
 :root[data-skin="prism"] .panel::before,
 :root[data-skin="prism"] .res-card::before,
+:root[data-skin="prism"] .guide-card::before,
 :root[data-skin="prism"] .stat::before,
 :root[data-skin="prism"] .dock::before,
 :root[data-skin="prism"] .modal::before,
@@ -409,12 +474,22 @@ button.rc-title:hover, button.row-title:hover { color: var(--accent); }
 }
 :root[data-skin="prism"][data-theme="light"] .panel::before,
 :root[data-skin="prism"][data-theme="light"] .res-card::before,
+:root[data-skin="prism"][data-theme="light"] .guide-card::before,
 :root[data-skin="prism"][data-theme="light"] .stat::before,
 :root[data-skin="prism"][data-theme="light"] .dock::before,
 :root[data-skin="prism"][data-theme="light"] .modal::before,
 :root[data-skin="prism"][data-theme="light"] .search-hero::before,
 :root[data-skin="prism"][data-theme="light"] .ck-composer::before {
   background: linear-gradient(135deg, rgba(15, 165, 176, .45), rgba(110, 86, 230, .25) 45%, rgba(224, 100, 168, .35) 80%, rgba(255, 255, 255, .9));
+}
+:root[data-skin="prism"] .ck-quick-arrow {
+  background: color-mix(in srgb, var(--surface-solid) 82%, transparent);
+  backdrop-filter: blur(14px) saturate(1.4);
+  -webkit-backdrop-filter: blur(14px) saturate(1.4);
+}
+:root[data-skin="prism"] .guide-intro-icon {
+  background: linear-gradient(135deg, var(--accent-2), var(--accent));
+  color: #fff;
 }
 :root[data-skin="prism"] .modal { background: color-mix(in srgb, var(--surface-solid) 86%, transparent); backdrop-filter: blur(30px) saturate(1.5); -webkit-backdrop-filter: blur(30px) saturate(1.5); }
 :root[data-skin="prism"] .view-title {

@@ -20,7 +20,9 @@ import { PanDatabase } from '../server/db/database.mjs';
 import { CredentialVault, maskSecret, redactSensitiveObject } from '../server/cloud/vault.mjs';
 import { detectNetdiskProvider, extractLinksFromText, probeShareLinkMultiDisk } from '../server/cloud/link-checker.mjs';
 import { PROVIDER_MATRIX } from '../server/cloud/registry.mjs';
+import { extractProviderCredential, PROVIDER_LOGIN_GUIDES } from '../server/cloud/browser-login.mjs';
 import { filterCompliantItems } from '../server/relay/compliance-filter.mjs';
+import { SearchGateway, sanitizeHtmlForFallback, stripHtmlTags } from '../server/relay/search-gateway.mjs';
 import { AccountPoolManager } from '../server/relay/pool.mjs';
 import {
   assertSafeLocalDeleteTarget,
@@ -834,6 +836,399 @@ test('10. 本地上传后自动删源四道防误删铁律 + 热文件夹循环�
     assert.equal(policyOut.deleteLocalAfterUpload, true);
     assert.equal(policyOut.localStableSeconds, 15);
     assert.equal(policyOut.reclaimedBytesTotal, 6144);
+  } finally {
+    await srv.close();
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test('11. Pan-Relay 标准 SSE 元组流解析、HTML 热搜剥离防乱码与合规过滤零误杀', async () => {
+  const tmp = makeTempDir();
+  const db = new PanDatabase({ dataDir: tmp });
+  const vault = new CredentialVault({ dataDir: tmp });
+
+  // 1) 纯文本 HTML 标签清洗与热搜按钮剥离验证
+  assert.equal(
+    stripHtmlTags('<button type="button" class="hot-word-item">《凡人修仙传》&amp; <b>4K</b></button>'),
+    '《凡人修仙传》& 4K'
+  );
+  const dirtyHtml = `
+    <html><body>
+      <div class="hot-search-box">
+        <button type="button" class="hot-word-item" data-keyword="">https://pan.quark.cn/s/788d96d8f394#/list/share</button>
+      </div>
+      <div class="search-results">
+        <a href="https://pan.quark.cn/s/real123456"><span>Python 自动化办公课件</span></a>
+      </div>
+    </body></html>
+  `;
+  const cleanedHtml = sanitizeHtmlForFallback(dirtyHtml);
+  assert.ok(!cleanedHtml.includes('hot-word-item'), '必须严格剔除热搜按钮区域');
+  assert.ok(!cleanedHtml.includes('788d96d8f394'), '热搜区示例链接不得残留');
+
+  // 2) 模拟标准 Pan-Relay /api/search_stream SSE 元组流（含网盘多条 + 磁力 + 涉黄混杂）
+  const sseChunks = [
+    `data: ${JSON.stringify({
+      type: 'update',
+      results: [
+        [
+          'plugin:demo_adult',
+          'Demo Bad Video Title',
+          'magnet:?xt=urn:btih:0000000000000000000000000000000000000001',
+          '磁力链接',
+          '2025-01-01 00:00:00',
+          '成人影片 無碼 番號',
+          '',
+          'plugin',
+          'demo_adult',
+          'Adult Demo',
+          { keywords: '成人影片,無碼,有碼,porn' },
+        ],
+        [
+          'plugin:yunso',
+          '【漫剧推荐】<b>万妖图录传</b>合集（1-14季全）',
+          'https://pan.baidu.com/s/1demoWanyao001?pwd=wvii&',
+          '百度网盘',
+          '2026-11-25 14:56:35',
+          '全集超清无删减，国风玄幻动漫',
+          '',
+          'plugin',
+          'yunso',
+          '示例搜索',
+          { size: '2.5G' },
+        ],
+      ],
+    })}\n\n`,
+    `data: ${JSON.stringify({
+      type: 'complete',
+      results: [
+        [
+          'plugin:demo_adult',
+          'Demo Bad Video Title',
+          'magnet:?xt=urn:btih:0000000000000000000000000000000000000001',
+          '磁力链接',
+          '2025-01-01 00:00:00',
+          '成人影片 無碼 番號',
+          '',
+          'plugin',
+          'demo_adult',
+          'Adult Demo',
+          { keywords: '成人影片,無碼,有碼,porn' },
+        ],
+        [
+          'plugin:yunso',
+          '【漫剧推荐】<b>万妖图录传</b>合集（1-14季全）',
+          'https://pan.baidu.com/s/1demoWanyao001?pwd=wvii&',
+          '百度网盘',
+          '2026-11-25 14:56:35',
+          '全集超清无删减，国风玄幻动漫',
+          '',
+          'plugin',
+          'yunso',
+          '示例搜索',
+          { size: '2.5G' },
+        ],
+        [
+          'tg',
+          '凡人修仙传 年番全集 4K HDR 完结',
+          'https://pan.quark.cn/s/demoFanren002',
+          '夸克网盘',
+          '2026-12-03 11:23:05',
+          '',
+          '',
+          'telegram',
+          'demo_tg',
+          '资源示例',
+          { size: '18.6G' },
+        ],
+        [
+          'other',
+          'Python 教程与 PPT 模板实战合集',
+          'https://www.alipan.com/s/demoPython003',
+          '阿里云盘',
+          '2026-10-01 09:00:00',
+          '',
+          '',
+          'api',
+          '1',
+          '示例 API',
+          { pwd: 'py99', size: '1.2G' },
+        ],
+      ],
+    })}\n\n`,
+  ];
+
+  const encoder = new TextEncoder();
+  const mockPanRelayHttp = async (url) => {
+    const u = new URL(url);
+    if (u.hostname === 'html-only.example.local') {
+      if (u.pathname.startsWith('/api/')) return new Response('Not Found', { status: 404 });
+      return new Response(dirtyHtml, { status: 200, headers: { 'Content-Type': 'text/html; charset=utf-8' } });
+    }
+    if (u.pathname === '/api/search_stream') {
+      const stream = new ReadableStream({
+        start(controller) {
+          for (const chunk of sseChunks) controller.enqueue(encoder.encode(chunk));
+          controller.close();
+        },
+      });
+      return new Response(stream, {
+        status: 200,
+        headers: { 'Content-Type': 'text/event-stream; charset=utf-8' },
+      });
+    }
+    return new Response('Not Found', { status: 404 });
+  };
+
+  try {
+    const gw = new SearchGateway({ db, vault, httpClient: mockPanRelayHttp });
+    const srcSse = gw.createSource({
+      name: '标准 Pan-Relay 测试实例',
+      type: 'pan_relay',
+      baseUrl: 'https://relay.example.local/',
+    });
+
+    const res = await gw.search({ query: '万妖图录传', sourceIds: [srcSse.id], checkLinks: false });
+    assert.equal(res.ok, true);
+    assert.equal(res.filteredOutCount, 1, '应精准拦截 1 条繁体涉黄磁力条目并上报 filteredOutCount');
+    assert.equal(res.items.length, 3, '正常动漫/小说/教程条目绝不能被合规过滤误杀');
+    assert.ok(res.items.every((it) => !/<[a-z][^>]*>/i.test(it.title)), '返回标题严禁包含任何 HTML 标签');
+    assert.equal(res.items[0].provider, 'baidu');
+    assert.equal(res.items[0].shareUrl, 'https://pan.baidu.com/s/1demoWanyao001?pwd=wvii');
+    assert.equal(res.items[0].passCode, 'wvii');
+    assert.equal(res.items[0].sizeText, '2.5G');
+    assert.equal(res.items[0].updatedAt, '2026-11-25 14:56:35');
+    assert.equal(res.items[1].provider, 'quark');
+    assert.equal(res.items[2].provider, 'aliyun');
+    assert.equal(res.items[2].passCode, 'py99');
+
+    // 验证 HTML 回退源彻底剔除 hot-word-item 按钮并只保留干净正文结果
+    const srcHtml = gw.createSource({
+      name: 'HTML 回退测试源',
+      type: 'pan_relay',
+      baseUrl: 'https://html-only.example.local/',
+    });
+    const htmlRes = await gw.search({ query: 'Python', sourceIds: [srcHtml.id], checkLinks: false });
+    assert.equal(htmlRes.ok, true);
+    assert.equal(htmlRes.items.length, 1);
+    assert.equal(htmlRes.items[0].title, 'Python 自动化办公课件');
+    assert.equal(htmlRes.items[0].shareUrl, 'https://pan.quark.cn/s/real123456');
+  } finally {
+    db.close();
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test('12. 7 大网盘新手指引 API 与本机扫码一键登录提取闭环（Loopback 403 / 加密入库 / 自动探活 / 清理临时目录）', async () => {
+  const tmp = makeTempDir();
+
+  // 1) 验证 6 大国内网盘的纯函数凭据提取器（使用明显示例占位符）
+  assert.equal(PROVIDER_LOGIN_GUIDES.length, 7);
+  const qExt = extractProviderCredential({
+    provider: 'quark',
+    cookies: [{ name: '__puus', value: 'demo_quark_session_value', domain: '.quark.cn' }],
+  });
+  assert.equal(qExt.detected, true);
+  assert.ok(qExt.credential.includes('__puus=demo_quark_session_value'));
+
+  const bExt = extractProviderCredential({
+    provider: 'baidu',
+    cookies: [
+      { name: 'BDUSS', value: 'demo_baidu_bduss_val', domain: '.baidu.com' },
+      { name: 'STOKEN', value: 'demo_baidu_stoken', domain: '.pan.baidu.com' },
+    ],
+  });
+  assert.equal(bExt.detected, true);
+  assert.equal(bExt.credential.bduss, 'demo_baidu_bduss_val');
+  assert.equal(bExt.credential.stoken, 'demo_baidu_stoken');
+
+  const aliExt = extractProviderCredential({
+    provider: 'aliyun',
+    storage: {
+      localStorage: {
+        token: JSON.stringify({ refresh_token: 'demo_ali_refresh_token_1234', default_drive_id: 'drv_01' }),
+      },
+    },
+  });
+  assert.equal(aliExt.detected, true);
+  assert.equal(aliExt.credential.refresh_token, 'demo_ali_refresh_token_1234');
+
+  const xlExt = extractProviderCredential({
+    provider: 'xunlei',
+    storage: {
+      localStorage: {
+        credentials_Xqp0kJBXWhwatpB6: JSON.stringify({ refresh_token: 'demo_xunlei_rt_1234', sub: 'u01' }),
+      },
+    },
+  });
+  assert.equal(xlExt.detected, true);
+  assert.equal(xlExt.credential.refresh_token, 'demo_xunlei_rt_1234');
+
+  // 2) 模拟受控本机浏览器进程与 CDP 快照，验证完整 HTTP 双前缀闭环
+  let spawnedProfileDirs = [];
+  let killedCount = 0;
+  let cdpCookies = [];
+  const fakeSpawn = (_bin, args) => {
+    const dirArg = args.find((a) => a.startsWith('--user-data-dir='));
+    if (dirArg) spawnedProfileDirs.push(dirArg.slice('--user-data-dir='.length));
+    const handlers = {};
+    return {
+      on(ev, fn) {
+        handlers[ev] = fn;
+      },
+      kill() {
+        killedCount += 1;
+        if (handlers.exit) handlers.exit(0);
+      },
+    };
+  };
+
+  const srv = createPanWorkbenchServer({
+    dataDir: tmp,
+    host: '127.0.0.1',
+    port: 0,
+    detectBrowserFn: () => ({
+      available: true,
+      kind: 'edge',
+      name: 'Microsoft Edge (Mock)',
+      executablePath: '/mock/msedge',
+    }),
+    findPortFn: async () => 49222,
+    browserSpawnFn: fakeSpawn,
+    cdpReaderFn: async () => ({ ready: true, cookies: cdpCookies, storage: null }),
+    browserLoginPollMs: 60,
+    providerFactory: () => ({
+      async checkAuthAndQuota() {
+        return {
+          ok: true,
+          total_capacity: 6 * 1024 ** 4,
+          use_capacity: 1 * 1024 ** 4,
+          free_capacity: 5 * 1024 ** 4,
+        };
+      },
+    }),
+  });
+
+  const { url } = await srv.listen(0, '127.0.0.1');
+  try {
+    // A. 双前缀 GET /pool/login-guides 返回 7 大网盘指引
+    const g1 = await (await fetch(`${url}/api/pool/login-guides`)).json();
+    const g2 = await (await fetch(`${url}/api/pan-workbench/pool/login-guides`)).json();
+    assert.equal(g1.ok, true);
+    assert.equal(g1.browserLoginAvailable, true);
+    assert.equal(g1.guides.length, 7);
+    assert.equal(g2.guidesByProvider.quark.loginUrl, 'https://pan.quark.cn/');
+    assert.equal(g2.guidesByProvider.google_drive.supportsBrowserLogin, false);
+    assert.ok(
+      g2.guides.every(
+        (g) =>
+          Array.isArray(g.steps) &&
+          g.steps.length === 3 &&
+          g.steps.every((s) => Boolean(s.description)) &&
+          Boolean(g.consoleScript)
+      )
+    );
+
+    // B. 非 loopback 请求全部返回 403 拦截
+    for (const [method, ep] of [
+      ['POST', '/api/pool/browser-login/start'],
+      ['GET', '/api/pool/browser-login/status'],
+      ['POST', '/api/pool/browser-login/extract'],
+      ['POST', '/api/pool/browser-login/cancel'],
+    ]) {
+      const blocked = await fetch(`${url}${ep}`, {
+        method,
+        headers: { 'Content-Type': 'application/json', 'X-Forwarded-For': '203.0.113.88' },
+        body: method === 'POST' ? JSON.stringify({ provider: 'quark' }) : undefined,
+      });
+      assert.equal(blocked.status, 403, `非本机请求 ${method} ${ep} 必须返回 403`);
+    }
+
+    // C. 启动夸克扫码登录 -> 初始等待中 -> 模拟用户扫码完成 -> 自动提取、加密入库、探活、关浏览器并删临时目录
+    cdpCookies = [];
+    const startRes = await (
+      await fetch(`${url}/api/pan-workbench/pool/browser-login/start`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ provider: 'quark', label: '夸克扫码测试号' }),
+      })
+    ).json();
+    assert.equal(startRes.ok, true);
+    assert.equal(startRes.sessionId, startRes.session.sessionId);
+    assert.equal(startRes.id, startRes.session.id);
+    const sid = startRes.session.sessionId;
+    assert.equal(spawnedProfileDirs.length, 1);
+    assert.equal(fs.existsSync(spawnedProfileDirs[0]), true, '扫码期间应创建独立临时 profile 目录');
+
+    // 模拟未扫码时点击强制提取，应保持窗口开启并返回提示
+    const notYetRes = await (
+      await fetch(`${url}/api/pool/browser-login/extract`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ sessionId: sid }),
+      })
+    ).json();
+    assert.equal(notYetRes.ok, false);
+    assert.equal(notYetRes.code, 'LOGIN_NOT_DETECTED_YET');
+
+    // 模拟用户在弹出浏览器中扫码成功
+    cdpCookies = [
+      { name: '__puus', value: 'demo_secret_quark_cookie_val', domain: '.quark.cn' },
+      { name: '__pus', value: 'demo_pus_cookie_val', domain: '.quark.cn' },
+    ];
+
+    let finalStatus = null;
+    for (let i = 0; i < 30; i++) {
+      const st = await (await fetch(`${url}/api/pool/browser-login/status?sessionId=${encodeURIComponent(sid)}`)).json();
+      if (st.session?.status === 'succeeded') {
+        finalStatus = st;
+        break;
+      }
+      await new Promise((r) => setTimeout(r, 50));
+    }
+    assert.ok(finalStatus, '后台轮询应自动检测到登录成功并完成闭环');
+    assert.equal(finalStatus.completed, true);
+    assert.equal(finalStatus.status, 'succeeded');
+    assert.equal(finalStatus.account.id, finalStatus.session.account.id);
+    assert.equal(finalStatus.session.account.name, '夸克扫码测试号');
+    assert.equal(finalStatus.session.account.quotaFreeBytes, 5 * 1024 ** 4, '应自动探活拿到真实剩余空间');
+    assert.equal(finalStatus.session.profileCleaned, true);
+    assert.equal(fs.existsSync(spawnedProfileDirs[0]), false, '登录成功后必须彻底删除临时 profile 目录');
+    assert.ok(killedCount >= 1, '登录成功后必须自动关闭临时浏览器');
+    assert.ok(
+      !JSON.stringify(finalStatus).includes('demo_secret_quark_cookie_val'),
+      'API 状态响应绝不能泄漏明文 Cookie'
+    );
+
+    // 验证账号已加密落库且能解密还原
+    const row = srv.runtime.pool.getAccountRow(finalStatus.session.account.id);
+    assert.ok(row.credential_enc.startsWith('hyv1:'));
+    assert.ok(!row.credential_enc.includes('demo_secret_quark_cookie_val'));
+    const decrypted = srv.runtime.vault.decrypt(row.credential_enc);
+    assert.ok(decrypted.includes('__puus=demo_secret_quark_cookie_val'));
+
+    // D. 取消会话也必须立即关浏览器并彻底删除临时目录
+    cdpCookies = [];
+    const start2 = await (
+      await fetch(`${url}/api/pool/browser-login/start`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ provider: 'baidu', label: '百度待取消测试' }),
+      })
+    ).json();
+    assert.equal(start2.ok, true);
+    const dir2 = spawnedProfileDirs[1];
+    assert.equal(fs.existsSync(dir2), true);
+    const cancelRes = await (
+      await fetch(`${url}/api/pool/browser-login/cancel`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ sessionId: start2.session.sessionId }),
+      })
+    ).json();
+    assert.equal(cancelRes.ok, true);
+    assert.equal(cancelRes.session.status, 'cancelled');
+    assert.equal(fs.existsSync(dir2), false, '取消后必须彻底删除临时 profile 目录');
   } finally {
     await srv.close();
     fs.rmSync(tmp, { recursive: true, force: true });

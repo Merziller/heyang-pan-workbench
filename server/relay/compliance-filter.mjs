@@ -9,8 +9,16 @@
  */
 
 const ADULT_OR_ILLEGAL_PATTERNS = [
-  { id: 'adult_cn', label: '低俗涉黄词条', re: /(色情|黄片|成人视频|里番|无码|有码|av女优|福利姬|约炮|裸聊|三级片|伦理片|情色|porn|xxx|nsfw|hentai|jav\b|onlyfans泄露)/i },
-  { id: 'gambling_scam', label: '赌博诈骗词条', re: /(博彩|线上赌场|刷单返利|跑分|灰产教程|外挂破解卡密|木马免杀|社工库|暗网)/i },
+  {
+    id: 'adult_cn',
+    label: '低俗涉黄词条',
+    re: /(色情|黄片|黃片|成人视频|成人影片|成人電影|日本成人|里番|裏番|无码|有码|無碼|有碼|番號|番号|騎兵|步兵|av女优|av女優|福利姬|约炮|約炮|裸聊|三级片|三級片|伦理片|情色|中出|porn|pornstar|xxx\b|\bnsfw\b|hentai|\bjav\b|javdb|javbus|onlyfans|squirt)/i,
+  },
+  {
+    id: 'gambling_scam',
+    label: '赌博诈骗词条',
+    re: /(博彩|线上赌场|線上賭場|刷单返利|跑分|灰产教程|外挂破解卡密|木马免杀|社工库|暗网|色播|棋牌上下分|时时彩|六合彩特码|私彩)/i,
+  },
 ];
 
 const PIRACY_PATTERNS = [
@@ -46,6 +54,10 @@ export function evaluateCompliance(input, rawConfig = {}) {
           input?.name,
           input?.summary,
           input?.description,
+          input?.keywords,
+          input?._complianceKeywords,
+          input?.subSource,
+          input?.channelName,
           input?.category,
           Array.isArray(input?.tags) ? input.tags.join(' ') : '',
           input?.shareUrl || input?.url,

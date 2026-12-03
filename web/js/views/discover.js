@@ -4,8 +4,15 @@
 import { get, post, asList } from '../api.js';
 import { icon } from '../icons.js';
 import { esc, delegate, toast, toastError, busy, panTag, statusBadge, checkbox, empty, copyText, openModal, $$, readChecks, targetPicker, badge } from '../ui.js';
-import { CATEGORIES, FILTER_PANS, RELAY_PANS, PANS, catInfo, normResult, apiPanId, panInfo, pick, linkStatus } from '../domain.js';
+import { CATEGORIES, FILTER_PANS, RELAY_PANS, PANS, catInfo, normResult, apiPanId, panInfo, pick, linkStatus, safeHttpUrl, sanitizeText } from '../domain.js';
 import { openSourcesModal } from '../sources.js';
+
+const QUICK_TEST_QUERIES = [
+  'Python 自动化课件',
+  'PPT 商业模板',
+  '办公效率工具包',
+  '前端实战文档',
+];
 
 /** 跨标签页保留的检索会话 */
 const mem = {
@@ -113,6 +120,7 @@ export default {
     function rowHtml(r) {
       const c = catInfo(r.category);
       const sel = mem.selected.has(r.id);
+      const href = safeHttpUrl(r.url);
       return `
         <div class="list-row ${sel ? 'selected' : ''}" data-rid="${esc(r.id)}">
           <div class="row nowrap" style="gap:12px">
@@ -128,14 +136,22 @@ export default {
               ${r.password ? `<span class="mono">提取码 ${esc(r.password)}</span>` : ''}
               ${r.source ? `<span>来源 ${esc(r.source)}</span>` : ''}
               ${r.time ? `<span>${esc(String(r.time).slice(0, 10))}</span>` : ''}
+              ${href ? `<span class="mono ellipsis" style="max-width:220px" title="${esc(href)}">${esc(href.replace(/^https?:\/\//i, ''))}</span>` : ''}
             </div>
           </div>
           <div class="row-side">
             ${statusBadge(r.status)}
-            <button class="icon-btn sm bare" data-act="copy" data-rid="${esc(r.id)}" title="复制链接" aria-label="复制链接">${icon('copy', 'sm')}</button>
-            ${r.url ? `<a class="icon-btn sm bare" href="${esc(r.url)}" target="_blank" rel="noopener noreferrer" title="打开分享页" aria-label="打开分享页">${icon('link', 'sm')}</a>` : ''}
+            <button type="button" class="icon-btn sm bare" data-act="copy" data-rid="${esc(r.id)}" title="复制链接" aria-label="复制链接">${icon('copy', 'sm')}</button>
+            ${href ? `<a class="icon-btn sm bare" href="${esc(href)}" target="_blank" rel="noopener noreferrer" title="打开分享页" aria-label="打开分享页">${icon('link', 'sm')}</a>` : ''}
           </div>
         </div>`;
+    }
+
+    function quickTestChipsHtml() {
+      return `<div class="quick-test-bar mt-s">
+        <span class="tiny muted">${icon('zap', 'sm')} 快速测试词：</span>
+        ${QUICK_TEST_QUERIES.map((kw) => `<button type="button" class="chip" data-act="quick-kw" data-kw="${esc(kw)}">${esc(kw)}</button>`).join('')}
+      </div>`;
     }
 
     function renderResults() {
@@ -147,26 +163,30 @@ export default {
       if (!mem.meta) {
         const noSources = mem.sources && mem.sources.length === 0;
         resultsEl.innerHTML = `<div class="panel"><div class="panel-body">${noSources
-          ? empty({ ic: 'globe', title: '先接入一个聚合搜索源', desc: '工坊不内置任何第三方搜盘站。添加你自建或已授权的 Pan-Relay / PanSou / 自定义 REST / 本地清单源后即可多源并发检索。', action: `<div class="row" style="justify-content:center"><button class="btn primary" data-act="sources">${icon('plus', 'sm')}配置聚合源</button><button class="btn ghost" data-act="go-pool">${icon('database', 'sm')}加载演示数据体验</button></div>` })
-          : empty({ ic: 'radar', title: '雷达待命', desc: '输入关键词并回车，工坊会并发扫频全部已启用的搜索源，自动去重、识别品类、过滤违规内容并测活。' })}</div></div>`;
+          ? empty({ ic: 'globe', title: '先接入一个聚合搜索源', desc: '工坊不内置任何第三方搜盘站。添加你自建或已授权的 Pan-Relay / PanSou / 自定义 REST / 本地清单源后即可多源并发检索。', action: `<div class="row" style="justify-content:center"><button type="button" class="btn primary" data-act="sources">${icon('plus', 'sm')}配置聚合源</button><button type="button" class="btn ghost" data-act="go-pool">${icon('database', 'sm')}加载演示数据体验</button></div>` })
+          : empty({ ic: 'radar', title: '雷达待命', desc: '输入关键词并回车，工坊会并发扫频全部已启用的搜索源，自动去重、识别品类、合规过滤违规词条并纯文本安全呈现。', action: quickTestChipsHtml() })}</div></div>`;
         renderDock();
         return;
       }
       const list = visibleResults();
+      const filtered = Number(mem.meta.filteredOutCount || 0);
       const allSel = list.length > 0 && list.every((r) => mem.selected.has(r.id));
       const someSel = list.some((r) => mem.selected.has(r.id));
       resultsEl.innerHTML = `
         <div class="panel">
           <div class="panel-head">
             ${checkbox({ checked: allSel, attrs: `data-act="pick-all" ${!allSel && someSel ? 'data-indeterminate="1"' : ''}`, label: '全选' })}
-            <h3>检索结果</h3><span class="panel-sub">${list.length} 条${mem.onlyAlive ? '（仅有效）' : ''}</span>
+            <h3>检索结果</h3>
+            <span class="panel-sub">${list.length} 条${mem.onlyAlive ? '（仅有效）' : ''}</span>
+            ${filtered > 0 ? badge(`合规拦截 ${filtered} 条`, 'warn plain') : badge('合规过滤 0 拦截', 'ok plain')}
+            <span class="panel-sub hide-mobile">纯文本安全转义 · 勾选即可批量换链</span>
             <div class="panel-actions">
-              <button class="chip" data-act="only-alive" aria-pressed="${mem.onlyAlive}">${icon('filter')}仅看有效</button>
-              <button class="btn sm" data-act="check" ${mem.results.length ? '' : 'disabled'}>${icon('activity', 'sm')}${mem.selected.size ? `测活选中 ${mem.selected.size}` : '全部测活'}</button>
+              <button type="button" class="chip" data-act="only-alive" aria-pressed="${mem.onlyAlive}">${icon('filter')}仅看有效</button>
+              <button type="button" class="btn sm" data-act="check" ${mem.results.length ? '' : 'disabled'}>${icon('activity', 'sm')}${mem.selected.size ? `测活选中 ${mem.selected.size}` : '全部测活'}</button>
             </div>
           </div>
           <div class="panel-body flush">
-            ${list.length ? `<div class="list">${list.map(rowHtml).join('')}</div>` : empty({ ic: 'search', title: '没有匹配的结果', desc: '尝试更换关键词、放宽品类或网盘筛选，或在聚合源管理中启用更多搜索源。' })}
+            ${list.length ? `<div class="list">${list.map(rowHtml).join('')}</div>` : empty({ ic: 'search', title: '没有匹配的结果', desc: '尝试更换关键词、放宽品类或网盘筛选，或在聚合源管理中启用更多搜索源。', action: quickTestChipsHtml() })}
           </div>
         </div>`;
       const ind = resultsEl.querySelector('[data-indeterminate]');
@@ -358,6 +378,12 @@ export default {
     const off = delegate(el, {
       sources: () => openSourcesModal({ onChange: loadSources }),
       'go-pool': () => ctx.navigate('pool'),
+      'quick-kw': (b) => {
+        const kw = sanitizeText(b.dataset.kw || '', 80);
+        if (!kw) return;
+        input.value = kw;
+        doSearch();
+      },
       cat: (b) => {
         mem.category = b.dataset.cat;
         $$('[data-act="cat"]', el).forEach((x) => x.setAttribute('aria-pressed', String(x === b)));

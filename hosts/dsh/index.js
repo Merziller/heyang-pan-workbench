@@ -207,6 +207,11 @@ const DSH_ROUTES = [
   { path: '/api/pan-workbench/pool/accounts/:id', methods: ['PATCH', 'DELETE'] },
   { path: '/api/pan-workbench/pool/accounts/:id/probe', methods: ['POST'] },
   { path: '/api/pan-workbench/pool/cleanup-temp', methods: ['POST'] },
+  { path: '/api/pan-workbench/pool/login-guides', methods: ['GET'] },
+  { path: '/api/pan-workbench/pool/browser-login/start', methods: ['POST'] },
+  { path: '/api/pan-workbench/pool/browser-login/status', methods: ['GET'] },
+  { path: '/api/pan-workbench/pool/browser-login/extract', methods: ['POST'] },
+  { path: '/api/pan-workbench/pool/browser-login/cancel', methods: ['POST'] },
   // 4 形态部署、私密隔离舱、AI Agent 与演示数据
   { path: '/api/pan-workbench/deploy/profiles', methods: ['GET'] },
   { path: '/api/pan-workbench/isolation/status', methods: ['GET'] },

@@ -14,7 +14,7 @@ const QUICK = [
   { icon: 'search', text: '搜 Python 自动化课件并测活' },
   { icon: 'broom', text: '清理临时转存区' },
   { icon: 'flame', text: '开启热文件夹边传边删循环腾空间' },
-  { icon: 'upload', text: '扫描下载目录并上传夸克+Google冷备后清本地' },
+  { icon: 'upload', text: '扫描下载目录上传夸克+GDrive冷备并清源' },
   { icon: 'wand', text: '为资料库最新 5 份资料生成多盘推广文案' },
 ];
 
@@ -147,15 +147,19 @@ export function mountCockpit(el, ctx) {
         </div>
       </div>
       <div class="ck-actions">
-        <button class="icon-btn sm bare" data-ck="new" title="新对话" aria-label="新对话">${icon('plus', 'sm')}</button>
-        <button class="icon-btn sm bare" data-ck="history" title="历史会话" aria-label="历史会话">${icon('clock', 'sm')}</button>
-        <button class="icon-btn sm bare" data-ck="settings" title="模型配置" aria-label="模型配置">${icon('sliders', 'sm')}</button>
-        <button class="icon-btn sm bare hide-mobile" data-ck="full" title="全屏 / 还原" aria-label="全屏 / 还原">${icon('maximize', 'sm')}</button>
-        <button class="icon-btn sm bare" data-ck="close" title="收起驾驶舱" aria-label="收起驾驶舱">${icon('panelClose', 'sm')}</button>
+        <button type="button" class="icon-btn sm bare" data-ck="new" title="新对话" aria-label="新对话">${icon('plus', 'sm')}</button>
+        <button type="button" class="icon-btn sm bare" data-ck="history" title="历史会话" aria-label="历史会话">${icon('clock', 'sm')}</button>
+        <button type="button" class="icon-btn sm bare" data-ck="settings" title="模型配置" aria-label="模型配置">${icon('sliders', 'sm')}</button>
+        <button type="button" class="icon-btn sm bare hide-mobile" data-ck="full" title="全屏 / 还原" aria-label="全屏 / 还原">${icon('maximize', 'sm')}</button>
+        <button type="button" class="icon-btn sm bare" data-ck="close" title="收起驾驶舱" aria-label="收起驾驶舱">${icon('panelClose', 'sm')}</button>
       </div>
     </div>
-    <div class="ck-quick" data-quick>
-      ${QUICK.map((q) => `<button type="button" class="chip" data-quick-text="${esc(q.text)}">${icon(q.icon)}${esc(q.text)}</button>`).join('')}
+    <div class="ck-quick-wrap" data-quick-wrap>
+      <button type="button" class="ck-quick-arrow prev" data-quick-nav="-1" title="向左滑动快捷指令" aria-label="向左滑动快捷指令" hidden>${icon('chevronLeft', 'sm')}</button>
+      <div class="ck-quick" data-quick role="region" aria-label="快捷指令">
+        ${QUICK.map((q) => `<button type="button" class="chip" data-quick-text="${esc(q.text)}" title="${esc(q.text)}">${icon(q.icon)}<span>${esc(q.text)}</span></button>`).join('')}
+      </div>
+      <button type="button" class="ck-quick-arrow next" data-quick-nav="1" title="向右滑动快捷指令" aria-label="向右滑动快捷指令" hidden>${icon('chevronRight', 'sm')}</button>
     </div>
     <div class="ck-stream" data-stream aria-live="polite"></div>
     <form class="ck-composer" data-composer>
@@ -165,8 +169,90 @@ export function mountCockpit(el, ctx) {
     <div class="ck-foot muted tiny">Agent 只调用工坊真实工具；私密隔舱数据绝不经由 Agent 外发</div>`;
 
   const streamEl = el.querySelector('[data-stream]');
+  const quickWrap = el.querySelector('[data-quick-wrap]');
+  const quickEl = el.querySelector('[data-quick]');
+  const prevQuickBtn = el.querySelector('[data-quick-nav="-1"]');
+  const nextQuickBtn = el.querySelector('[data-quick-nav="1"]');
   const ta = el.querySelector('textarea[name=msg]');
   const sendBtn = el.querySelector('.ck-send');
+
+  /* ---------- 快捷指令条横滑与箭头状态 ---------- */
+  function syncQuickArrows() {
+    if (!quickEl || !quickWrap) return;
+    const maxScroll = Math.max(0, quickEl.scrollWidth - quickEl.clientWidth);
+    const scrollable = maxScroll > 2;
+    const canLeft = scrollable && quickEl.scrollLeft > 2;
+    const canRight = scrollable && quickEl.scrollLeft < maxScroll - 2;
+    quickWrap.classList.toggle('scrollable', scrollable);
+    quickWrap.classList.toggle('can-left', canLeft);
+    quickWrap.classList.toggle('can-right', canRight);
+    if (prevQuickBtn) prevQuickBtn.hidden = !canLeft;
+    if (nextQuickBtn) nextQuickBtn.hidden = !canRight;
+  }
+
+  let dragState = null;
+  let suppressQuickClickUntil = 0;
+
+  if (quickWrap && quickEl) {
+    // 鼠标悬浮滚轮横向滚动（覆盖整个快捷栏区域，包含左右箭头区）
+    quickWrap.addEventListener('wheel', (e) => {
+      if (quickEl.scrollWidth <= quickEl.clientWidth + 1) return;
+      const absY = Math.abs(e.deltaY);
+      const absX = Math.abs(e.deltaX);
+      if (absY > 0 || absX > 0) {
+        e.preventDefault();
+        const delta = absY >= absX ? e.deltaY * 1.2 : e.deltaX;
+        quickEl.scrollLeft += delta;
+        syncQuickArrows();
+      }
+    }, { passive: false });
+
+    // 鼠标按住轻微拖拽横向滑动（区分拖拽与点击）
+    quickEl.addEventListener('pointerdown', (e) => {
+      if (e.button !== 0 || quickEl.scrollWidth <= quickEl.clientWidth + 1) return;
+      dragState = { id: e.pointerId, startX: e.clientX, startLeft: quickEl.scrollLeft, moved: false };
+    });
+    quickEl.addEventListener('pointermove', (e) => {
+      if (!dragState || e.pointerId !== dragState.id) return;
+      const dx = e.clientX - dragState.startX;
+      if (!dragState.moved && Math.abs(dx) > 5) {
+        dragState.moved = true;
+        quickEl.classList.add('dragging');
+        try { quickEl.setPointerCapture(e.pointerId); } catch { /* 忽略 */ }
+      }
+      if (dragState.moved) {
+        e.preventDefault();
+        quickEl.scrollLeft = dragState.startLeft - dx;
+        syncQuickArrows();
+      }
+    });
+    const finishDrag = (e) => {
+      if (!dragState || (e && e.pointerId !== undefined && e.pointerId !== dragState.id)) return;
+      if (dragState.moved) {
+        suppressQuickClickUntil = Date.now() + 200;
+        try { quickEl.releasePointerCapture(dragState.id); } catch { /* 忽略 */ }
+      }
+      quickEl.classList.remove('dragging');
+      dragState = null;
+    };
+    quickEl.addEventListener('pointerup', finishDrag);
+    quickEl.addEventListener('pointercancel', finishDrag);
+
+    // 左右微滚动按钮
+    quickWrap.addEventListener('click', (e) => {
+      const nav = e.target.closest('[data-quick-nav]');
+      if (!nav) return;
+      const dir = Number(nav.dataset.quickNav) || 1;
+      quickEl.scrollBy({ left: dir * 220, behavior: 'smooth' });
+    });
+
+    quickEl.addEventListener('scroll', syncQuickArrows, { passive: true });
+    if (typeof ResizeObserver !== 'undefined') {
+      const ro = new ResizeObserver(() => syncQuickArrows());
+      ro.observe(quickEl);
+    }
+    window.addEventListener('resize', syncQuickArrows, { passive: true });
+  }
 
   /* ---------- 模型信息 ---------- */
   async function loadConfig() {
@@ -411,7 +497,11 @@ export function mountCockpit(el, ctx) {
   ta.addEventListener('keydown', (e) => {
     if (e.key === 'Enter' && !e.shiftKey && !e.isComposing) { e.preventDefault(); el.querySelector('[data-composer]').requestSubmit(); }
   });
-  el.querySelector('[data-quick]').addEventListener('click', (e) => {
+  quickEl.addEventListener('click', (e) => {
+    if (Date.now() < suppressQuickClickUntil) {
+      e.preventDefault();
+      return;
+    }
     const b = e.target.closest('[data-quick-text]');
     if (b) send(b.dataset.quickText);
   });
@@ -427,20 +517,33 @@ export function mountCockpit(el, ctx) {
     const act = b.dataset.ck;
     if (act === 'new') newSession();
     if (act === 'history') openHistory();
-    if (act === 'settings') ctx.navigate('pool');
+    if (act === 'settings') {
+      ctx.navigate('pool', {
+        section: 'ai-model-config-section',
+        toastTitle: '已定位到 AI 模型配置',
+        toastMsg: '可切换本机 Magpie / 禾杨 AI 网关 / 自带密钥',
+        exitCockpitFull: true,
+        closeMobileCockpit: true,
+      });
+    }
     if (act === 'full') ctx.toggleFull();
     if (act === 'close') ctx.close();
   });
 
   ctx.bus.on('sse', ({ type, data }) => { if (type === 'agent.event') onAgentEvent(data); });
   ctx.bus.on('agent:config', loadConfig);
+  ctx.bus.on('appearance', () => requestAnimationFrame(syncQuickArrows));
   ctx.bus.on('cockpit:layout', ({ full }) => {
     const fb = el.querySelector('[data-ck="full"]');
     if (fb) fb.innerHTML = icon(full ? 'minimize' : 'maximize', 'sm');
+    requestAnimationFrame(syncQuickArrows);
+    setTimeout(syncQuickArrows, 360);
   });
 
   render();
   loadConfig();
+  requestAnimationFrame(syncQuickArrows);
+  setTimeout(syncQuickArrows, 280);
 
   Object.assign(api, {
     send,

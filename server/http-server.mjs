@@ -21,6 +21,7 @@ import { PanDatabase, nowIso } from './db/database.mjs';
 import { CredentialVault, buildCredentialHint } from './cloud/vault.mjs';
 import { batchProbeShareLinks } from './cloud/link-checker.mjs';
 import { detectRcloneBinary } from './cloud/google-drive.mjs';
+import { BrowserLoginManager } from './cloud/browser-login.mjs';
 import { AccountPoolManager } from './relay/pool.mjs';
 import { SearchGateway } from './relay/search-gateway.mjs';
 import {
@@ -195,6 +196,17 @@ export function createPanWorkbenchRuntime(options = {}) {
     execFileFn: options.execFileFn,
     spawnFn: options.spawnFn,
     providerFactory: options.providerFactory,
+  });
+  const browserLogin = new BrowserLoginManager({
+    pool,
+    db,
+    eventBus,
+    detectBrowserFn: options.detectBrowserFn,
+    findPortFn: options.findPortFn,
+    spawnFn: options.browserSpawnFn,
+    cdpReaderFn: options.cdpReaderFn,
+    pollIntervalMs: options.browserLoginPollMs,
+    defaultTimeoutMs: options.browserLoginTimeoutMs,
   });
   const searchGateway = new SearchGateway({ db, vault, httpClient: options.httpClient, eventBus });
   const library = new LibraryStore({ db, vault, pool, httpClient: options.httpClient, eventBus });
@@ -1004,6 +1016,40 @@ export function createPanWorkbenchRuntime(options = {}) {
         const overview = await pool.getOverview({ includeEnvironment: query.get('skipEnv') !== '1' });
         return makeJsonResponse({ ok: true, ...overview });
       }
+      if (method === 'GET' && apiPath === '/pool/login-guides') {
+        const guides = browserLogin.getLoginGuides({
+          isLoopback: isLoopback && currentDeployMode !== 'server',
+        });
+        return makeJsonResponse(guides);
+      }
+      if (apiPath.startsWith('/pool/browser-login/')) {
+        if (!isLoopback || currentDeployMode === 'server') {
+          return makeJsonResponse(
+            {
+              ok: false,
+              code: 'LOOPBACK_ONLY',
+              message: '安全策略：本机扫码一键登录仅允许 127.0.0.1 / ::1 本机直连使用（服务器远程模式已禁用）',
+            },
+            403
+          );
+        }
+        if (method === 'POST' && apiPath === '/pool/browser-login/start') {
+          const res = await browserLogin.startSession(body || {});
+          return makeJsonResponse(res, res.ok ? 200 : res.status || 400);
+        }
+        if (method === 'GET' && apiPath === '/pool/browser-login/status') {
+          const res = browserLogin.getStatus(query.get('sessionId') || query.get('id') || '');
+          return makeJsonResponse(res, res.ok ? 200 : res.status || 404);
+        }
+        if (method === 'POST' && apiPath === '/pool/browser-login/extract') {
+          const res = await browserLogin.extractNow(body?.sessionId || body?.id || query.get('sessionId') || query.get('id') || '');
+          return makeJsonResponse(res, res.status || (res.ok ? 200 : 400));
+        }
+        if (method === 'POST' && apiPath === '/pool/browser-login/cancel') {
+          const res = await browserLogin.cancelSession(body?.sessionId || body?.id || query.get('sessionId') || query.get('id') || '');
+          return makeJsonResponse(res);
+        }
+      }
       if (apiPath === '/pool/accounts') {
         if (method === 'GET') {
           const accounts = pool.listAccounts({ provider: query.get('provider') || '' });
@@ -1397,6 +1443,7 @@ export function createPanWorkbenchRuntime(options = {}) {
   }
 
   function close() {
+    void browserLogin.disposeAll();
     hotFolder.stop();
     isolationVault.close();
     db.close();
@@ -1410,6 +1457,7 @@ export function createPanWorkbenchRuntime(options = {}) {
     db,
     vault,
     pool,
+    browserLogin,
     searchGateway,
     library,
     isolationVault,

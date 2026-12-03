@@ -6,6 +6,54 @@
 [![License: MIT](https://img.shields.io/badge/License-MIT-00E5FF.svg)](./LICENSE)
 [![Node.js >=22.13](https://img.shields.io/badge/Node.js-%3E%3D22.13%20ESM-10F29A.svg)](https://nodejs.org/)
 [![Zero Dependencies](https://img.shields.io/badge/Runtime%20Dependencies-0-FF8A2B.svg)](./package.json)
+[![4K Video Demos](https://img.shields.io/badge/4K%20Video%20Tutorials-Release%20v1.0.0-7C5CFF.svg)](https://github.com/Merziller/heyang-pan-workbench/releases/tag/v1.0.0)
+[![DSH Plugin](https://img.shields.io/badge/DSH%20Plugin-dsh--plugin-0EA5E9.svg)](./docs/awesome-dsh-plugin-entry.yml)
+
+> **4K 超清官方宣传片与保姆级教程已上线 [GitHub Release v1.0.0](https://github.com/Merziller/heyang-pan-workbench/releases/tag/v1.0.0)**：  
+> [① 品牌宣传片 (`01-promo-trailer.mp4`)](https://github.com/Merziller/heyang-pan-workbench/releases/download/v1.0.0/01-promo-trailer.mp4) · [② 核心功能全景介绍 (`02-feature-showcase.mp4`)](https://github.com/Merziller/heyang-pan-workbench/releases/download/v1.0.0/02-feature-showcase.mp4) · [③ 小白全皮肤保姆级教程 (`03-complete-tutorial.mp4`)](https://github.com/Merziller/heyang-pan-workbench/releases/download/v1.0.0/03-complete-tutorial.mp4) · [④ 三合一完整典藏版 (`00-all-in-one-showcase-tutorial.mp4`)](https://github.com/Merziller/heyang-pan-workbench/releases/download/v1.0.0/00-all-in-one-showcase-tutorial.mp4) — [查看完整视频导航与章节说明](#4k-超清宣传片与保姆级教程github-release-v100)
+
+![禾杨云盘工坊 · 轨道云港暗境主界面](./docs/screenshots/01-orbital-dark-discover.png)
+
+---
+
+## 4K 超清宣传片与保姆级教程（GitHub Release v1.0.0）
+
+全部 4 支视频均采用 **真 4K (`3840×2160`) 界面实拍 + 高清普通话配音 + 精确界面高亮框选 + 48kHz LUFS 响度母带** 制作，托管于 [GitHub Release v1.0.0](https://github.com/Merziller/heyang-pan-workbench/releases/tag/v1.0.0)（不占源码仓库体积，可随时高速直下）：
+
+| 编号 | 视频名称 | 文件名 | 规格与时长 | 适合人群 | 核心内容速览 | Release v1.0.0 入口 |
+| :--- | :--- | :--- | :--- | :--- | :--- | :--- |
+| **01** | **品牌宣传片** | `01-promo-trailer.mp4` | 4K 30fps · 01:03 (74 MB) | 1 分钟快速了解产品定位 | 三皮肤动态画布切换、双通道零占盘转存 vs 循环删源腾空间、8+1 号池与真 AI 领航驾驶舱高燃速览 | [下载 / 观看](https://github.com/Merziller/heyang-pan-workbench/releases/download/v1.0.0/01-promo-trailer.mp4) |
+| **02** | **核心功能全景介绍** | `02-feature-showcase.mp4` | 4K 30fps · 02:17 (126 MB) | 评估架构与核心能力的用户 | 深入拆解 Pan-Relay 流式聚合搜盘与合规守门员、四道防误删循环腾空间、SyncPan 资料库补链、物理四重私密隔离舱与三壳多宿主生态 | [下载 / 观看](https://github.com/Merziller/heyang-pan-workbench/releases/download/v1.0.0/02-feature-showcase.mp4) |
+| **03** | **小白全皮肤保姆级详细教程** | `03-complete-tutorial.mp4` | 4K 30fps · 05:31 (334 MB) | 零基础首次上手的新手用户 | 手把手演示零黑窗一键启动、6 步新手指南、聚合源配置、本机扫码一键登录 6 大主力盘、热文件夹洗白上传与 AI 驾驶舱全流程实操 | [下载 / 观看](https://github.com/Merziller/heyang-pan-workbench/releases/download/v1.0.0/03-complete-tutorial.mp4) |
+| **04** | **三合一完整典藏版** | `00-all-in-one-showcase-tutorial.mp4` | 4K 30fps · 09:02 (536 MB) | 希望一次看全或离线收藏的用户 | 无缝整合「宣传片 + 全景功能拆解 + 保姆级完整教程」三大篇章，带电影级章节过场卡，一站式看懂全部功能与配置 | [下载 / 观看](https://github.com/Merziller/heyang-pan-workbench/releases/download/v1.0.0/00-all-in-one-showcase-tutorial.mp4) |
+
+> 前往总发布页查看全部视频与 DSH 插件预构建包 (`heyang-pan-workbench-1.0.0.tgz`)：**[https://github.com/Merziller/heyang-pan-workbench/releases/tag/v1.0.0](https://github.com/Merziller/heyang-pan-workbench/releases/tag/v1.0.0)**
+
+---
+
+## 界面全景与三皮肤动态画布预览
+
+内置 **3 套动态画布世界观皮肤 × 暗境 / 明境 = 6 种视觉形态**，顶栏一键热切换，全站采用纯线性 SVG 图标与统一语义配色变量。
+
+### 1. 三套世界观皮肤 × 明暗双境
+
+| 暗境形态 (Dark) | 明境形态 (Light) |
+| :---: | :---: |
+| ![皮肤 A 轨道云港 · 暗境 · 全网搜盘换链](./docs/screenshots/01-orbital-dark-discover.png)<br>**皮肤 A《轨道云港 · Orbital Cloudport》暗境** — Tab 1 全网搜盘进货、商用合规拦截统计与免登录批量测活 | ![皮肤 A 轨道云港 · 明境 · 全网搜盘换链](./docs/screenshots/02-orbital-light-discover.png)<br>**皮肤 A《轨道云港 · Orbital Cloudport》明境** — 通道 1 零占盘云端转存换链与批量勾选操作 |
+| ![皮肤 B 天工物流枢 · 暗境 · 上传加工与循环删源](./docs/screenshots/03-depot-dark-ingest-autodelete.png)<br>**皮肤 B《天工物流枢 · Kinetic Depot》暗境** — Tab 2 本地广告文件清洗、FFmpeg 多集无损合并、热文件夹接管与四道防误删静默期配置 | ![皮肤 B 天工物流枢 · 明境 · 多盘资料库与分发](./docs/screenshots/04-depot-light-library.png)<br>**皮肤 B《天工物流枢 · Kinetic Depot》明境** — Tab 3 SyncPan 风格多盘资料库、死链预警与 Google Drive 冷备覆盖看板 |
+| ![皮肤 C 琉璃星图 · 暗境 · 8+1 号池矩阵](./docs/screenshots/05-prism-dark-pool-matrix.png)<br>**皮肤 C《琉璃星图 · Prism Atlas》暗境** — Tab 4 8+1+扩展网盘全景状态矩阵、总容量水位与 SWRR 熔断监测 | ![皮肤 C 琉璃星图 · 明境 · 号池与 AI 驾驶舱联动](./docs/screenshots/06-prism-light-pool.png)<br>**皮肤 C《琉璃星图 · Prism Atlas》明境** — 多网盘号池实时巡检联动右侧 AI 领航驾驶舱工具调用回执 |
+
+### 2. 小白零门槛上手：本机扫码一键加网盘 & 6 步新手指南
+
+| 本机扫码一键登录（免找 Cookie） | 6 步交互式新手使用指南 |
+| :---: | :---: |
+| ![本机扫码一键登录加网盘弹窗](./docs/screenshots/07-qr-browser-login-guide.png)<br>**小白友好 · 扫码一键加网盘** — 自动探测本机 Edge/Chrome，独立临时沙箱打开官方登录页扫码直取凭据（AES-256-GCM 加密入库后立刻销毁临时目录），附 7 大网盘 3 步图文与一键复制控制台指引 | ![6 步交互式新手使用指南](./docs/screenshots/08-beginner-interactive-guide.png)<br>**顶栏一键呼出 · 6 步全流程指南** — 覆盖接入搜索源、扫码加号池、双通道与删源铁律、资料库分发、AI 驾驶舱与多宿主接入，每张卡片均支持「立刻前往」一键直达 |
+
+### 3. 真 AI Agent 领航驾驶舱 & 物理四重私密隔离舱
+
+| AI 领航驾驶舱（全屏透明工具链） | 物理四重本机私密隔离舱 |
+| :---: | :---: |
+| ![AI 领航驾驶舱全屏工具调用时间线](./docs/screenshots/09-ai-agent-cockpit-timeline.png)<br>**真 AI Agent 领航驾驶舱** — 居中展开可滚轮/拖拽/箭头横滑快捷指令条，15 个真实工具全链条 SSE 实时呈现思考、参数、回执与结构化巡检报告，一键直达 AI 模型配置 | ![本机物理四重私密隔离舱](./docs/screenshots/10-local-private-vault.png)<br>**物理四重私密隔离舱（仅 `127.0.0.1`）** — 独立 SQLite 保险箱、手动解锁、代码级硬禁止生成任何分享链或流入商业库，支持个人 Google Drive 私密目录冷备 |
 
 ---
 
@@ -20,7 +68,7 @@
 
 ### 通道 2「上传校验通过后自动删源（循环腾空间）」四道防误删铁律
 
-针对小容量硬盘电脑或旧笔记本挂机场景，支持“边下载 → 热文件夹/AI Agent 自动接管 → 洗白加工并上传网盘 → 校验成功自动删本地源腾空间”的循环流水线，内置**四道硬保护**：
+针对小容量硬盘电脑或旧笔记本挂机场景，支持“边下载 → 热文件夹 / AI Agent 自动接管 → 洗白加工并上传网盘 → 校验成功自动删本地源腾空间”的循环流水线，内置**四道硬保护**：
 
 1. **默认关闭**：`deleteLocalAfterUpload` 默认为 `false`，未显式开启绝不删除任何本地文件；
 2. **防删半成品（静默稳定期）**：自动跳过 `.crdownload` / `.part` / `.tmp` / `.aria2` / `.downloading` / `.!qb` / `.td` / `.xltd` 等下载临时文件，且要求文件体积与 `mtimeMs` 连续稳定 `>= localStableSeconds`（默认 10 秒，可自由调节）；
@@ -30,12 +78,13 @@
 ### 核心能力清单
 
 1. **全品类多网盘资源聚合进货 & 商用合规守门员（通道 1 · 零占盘）**
-   - 支持用户自行配置 Pan-Relay（`/api/v1/search` & `/api/v1/search/stream`）、PanSou JSON、自定义 REST JSON、本地索引等多源并发聚合搜盘；
-   - 默认启用商用合规过滤守门员，绝不内置涉黄/盗版爬虫，也不硬编码任何第三方搜盘站点地址。
-2. **8+1+扩展网盘能力矩阵与 SWRR 商业号池**
+   - 原生支持标准 Pan-Relay 流式 SSE 检索（`/api/search_stream?keyword=...`，同时兼容 `/api/v1/search`、`/api/search`、`/api/v1/search/stream`）、PanSou JSON、自定义 REST JSON 与本地索引多源并发搜盘；
+   - 默认启用商用合规过滤守门员与纯文本安全渲染，绝不内置涉黄/盗版爬虫，也不硬编码任何第三方搜盘站点地址。
+2. **8+1+扩展网盘能力矩阵、小白扫码加号池与 SWRR 商业调度**
    - **6 大国内网盘纯 HTTP 直传/转存/换链/容量探测**：夸克网盘、百度网盘、UC 网盘、迅雷云盘、阿里云盘、中国移动云盘；
+   - **本机扫码一键登录（免手动找 Cookie）**：仅限本机 `127.0.0.1` 环回调用（非本机或服务器/NAS 模式硬拦截 `403`），自动启动独立临时浏览器配置打开官方登录页，扫码完成后自动提取凭据 AES-256-GCM 加密入库、自动探活同步真实容量，并立刻关闭浏览器彻底销毁临时目录；同时提供 7 大网盘（含 Google Drive `rclone config`）3 步图文与一键复制控制台命令指引；
    - **大空间冷备**：通过 `rclone` 无缝对接 Google Drive 大空间冷备与校验（未安装时优雅降级提示）；
-   - **12+ 网盘免登录批量测活**：覆盖上述 6 盘及 123 云盘、蓝奏云、天翼云盘、115 等；
+   - **12+ 网盘免登录批量测活**：覆盖上述 6 盘及 123 云盘、蓝奏云、天翼云盘、115、光鸭、悟空、PikPak 等；
    - **平滑加权轮询 (SWRR) + 严格容量熔断 + 临时转存目录自动回收**，支持 401/429 自动故障切换。
 3. **本地全品类洗白加工流水线 & 热文件夹循环腾空间（通道 2）**
    - 自动识别课件、PPT、技术文档、软件工具包、多集视频与归档包；
@@ -43,11 +92,12 @@
    - 支持 ZIP 归档、PATH 自动探测 FFmpeg/FFprobe 多集无损 `+faststart` 合并或兼容转码、以及热文件夹（Hot Folder）自动监听与上传校验后删源腾空间。
 4. **SyncPan 风格多盘资料库 & 推广分发**
    - 多盘链接聚合管理、别名检索、批量文本/CSV/JSON 导入、全库批量测活、死链一键补链、多盘推广文案一键生成，以及可选标准 `Archive Handoff Manifest v1` 推送。
-5. **物理四重私密隔离舱（仅本机 127.0.0.1 可用）**
+5. **物理四重私密隔离舱（仅本机 `127.0.0.1` 可用）**
    - 独立 SQLite 数据库 `data/personal-vault.db`、仅限本机 loopback 访问（非本机或服务器/NAS 模式一律 403）、手动解锁、代码级硬禁止生成公开分享链与进入商业号池。
-6. **真 AI Agent 领航驾驶舱 + 3 套动态画布世界观皮肤 × 明暗双境**
-   - 默认直连本机免费 Magpie (`http://127.0.0.1:3425/v1`)，亦支持 `https://api.heyangai.com/v1` 及任意 OpenAI 兼容 BYOK 模型，12+ 真实工具全链条 SSE 透明展示；
-   - **皮肤 A《轨道云港 · Orbital Cloudport》**、**皮肤 B《天工物流枢 · Kinetic Depot》**、**皮肤 C《琉璃星图 · Prism Atlas》** × 暗境/明境 6 种视觉形态一键热切换。
+6. **真 AI Agent 领航驾驶舱 + 6 步新手指南 + 3 套动态画布皮肤**
+   - 默认直连本机免费 Magpie (`http://127.0.0.1:3425/v1`)，亦支持 `https://api.heyangai.com/v1` 及任意 OpenAI 兼容 BYOK 模型，15 个内置真实工具全链条 SSE 透明展示；
+   - 快捷指令条支持滚轮、鼠标拖拽与左右箭头平滑横滑，顶栏模型配置图标全态一键定位高亮；
+   - 顶栏内置 6 步交互式「新手使用指南」，全流程一键直达。
 
 ---
 
@@ -55,9 +105,19 @@
 
 | 宿主形态 | 接入壳层 | 交互体验 |
 | :--- | :--- | :--- |
-| **DeepSeek Harness (DSH)** | 壳 1：`index.js` + `cordis.patch.yml` + `hosts/dsh/*` | 左侧插件栏一键展开完整三皮肤工作台（同源 `/api/pan-workbench/ui/index.html?embed=dsh`）+ 对话流 12 工具精美卡片 |
-| **Antigravity (SEP-1865)** | 壳 2：`hosts/mcp/server.mjs` + `hosts/mcp/app-shell.mjs` | 侧边栏 (`aux_pane`) 与全局导航 (`global`) 一键展开 `ui://heyang-pan/app.html` 交互面板，自动按需静默拉起 `:43120` |
-| **Claude Code / Codex / Cursor / WorkBuddy / OpenClaw** | 壳 3：`bin/heyang-pan-mcp.mjs` + `bin/heyang-pan-cli.mjs` + `.mcp.json` + `SKILL.md` + `AGENTS.md` | 标准 Stdio / Streamable HTTP MCP 14 工具 + CLI 全命令行，零配置自动探测或拉起本地服务 |
+| **DeepSeek Harness (DSH)** | 壳 1：`index.js` + `cordis.patch.yml` + `hosts/dsh/*` | 左侧插件栏一键展开完整三皮肤工作台（同源 `/api/pan-workbench/ui/index.html?embed=dsh`）+ 对话流 14 个原生业务工具 |
+| **Antigravity (SEP-1865)** | 壳 2：`hosts/mcp/server.mjs` + `hosts/mcp/app-shell.mjs` | 侧边栏 (`aux_pane`) 与全局导航 (`global`) 一键展开 `ui://heyang-pan/app.html` 交互面板 + 16 个 MCP 工具，自动按需静默拉起 `:43120` |
+| **Claude Code / Codex / Cursor / WorkBuddy / OpenClaw** | 壳 3：`bin/heyang-pan-mcp.mjs` + `bin/heyang-pan-cli.mjs` + `.mcp.json` + `SKILL.md` + `AGENTS.md` | 标准 Stdio / Streamable HTTP MCP 16 工具 + CLI 全命令行，零配置自动探测或拉起本地服务 |
+
+### DeepSeek Harness (DSH) 一键安装
+
+```bash
+# 方式 1：安装 GitHub Release v1.0.0 预构建 tarball（免构建直装）
+dsh plugin --profile web add https://github.com/Merziller/heyang-pan-workbench/releases/download/v1.0.0/heyang-pan-workbench-1.0.0.tgz
+
+# 方式 2：从 GitHub 仓库安装
+dsh plugin --profile web add github:Merziller/heyang-pan-workbench
+```
 
 ---
 
@@ -90,18 +150,18 @@ node ./scripts/release-guard.mjs
 
 | 形态 | 适用场景 | 启动方式 | 安全特性 |
 | :--- | :--- | :--- | :--- |
-| **1. 本机日常版** | 个人主力电脑日常使用 | 双击 `一键启动禾杨云盘工坊.bat` 或 `node scripts/start-local.mjs --daemon --open` | 仅监听 `127.0.0.1:43120`，开放本机四重私密隔离舱 |
+| **1. 本机日常版** | 个人主力电脑日常使用 | 双击 `一键启动禾杨云盘工坊.bat` 或 `node scripts/start-local.mjs --daemon --open` | 仅监听 `127.0.0.1:43120`，开放本机扫码登录与四重私密隔离舱 |
 | **2. 空闲笔记本 24h 节点** | 旧笔记本合盖挂机 / 局域网访问 | 双击 `空闲笔记本启动.bat` 或 `node scripts/start-spare-laptop.mjs --daemon --open` | 监听 `0.0.0.0:43120`，自动生成持久化局域网访问令牌与 `./inbox` 热文件夹 |
-| **3. 云服务器 / VPS Docker** | 公网远程调度与团队号池 | `docker compose -f deploy/server/docker-compose.yml up -d --build` | 强制设置 `PAN_ACCESS_TOKEN`，自动设 `PAN_DISABLE_ISOLATION=1` 关闭私密隔离舱 |
+| **3. 云服务器 / VPS Docker** | 公网远程调度与团队号池 | `docker compose -f deploy/server/docker-compose.yml up -d --build` | 强制设置 `PAN_ACCESS_TOKEN`，自动设 `PAN_DISABLE_ISOLATION=1` 关闭私密隔离舱与本机扫码接口 |
 | **4. 群晖 / 威联通 / 飞牛 NAS** | 家庭/工作室 NAS 热文件夹自动加工 | `docker compose -f deploy/nas/docker-compose.nas.yml up -d --build` | 挂载 `/data/inbox` 热文件夹与 `/data/vault` 加密保险箱卷，强制鉴权 |
 
-> 详细的多宿主（DSH / Antigravity / Claude Code / Codex / Cursor / WorkBuddy / OpenClaw）安装步骤与 Docker 配置说明，请参阅 [多宿主安装与四形态部署指南 (`docs/install.md`)](./docs/install.md)。
+> 详细的多宿主（DSH / Antigravity / Claude Code / Codex / Cursor / WorkBuddy / OpenClaw）安装步骤与 Docker 配置说明，请参阅 [多宿主安装与四形态部署指南 (`docs/install.md`)](./docs/install.md) 与 [API 契约文档 (`docs/API-CONTRACT.md`)](./docs/API-CONTRACT.md)。
 
 ---
 
 ## 安全与开源合规承诺
 
-- **凭据保险箱**：所有网盘 Cookie / Refresh Token 均以本机随机生成的 AES-256-GCM 主密钥加密存储于 `data/`（已列入 `.gitignore`），API 返回永久脱敏。
+- **凭据保险箱**：所有网盘 Cookie / Refresh Token 均以本机随机生成的 AES-256-GCM 主密钥加密存储于 `data/`（已列入 `.gitignore`），API 返回与日志永久脱敏。
 - **纯净无广告、无违规爬虫**：参考 `ucmao/pan-relay` (MIT) 优秀调度与协议架构思路以纯原生 Node.js 洁净室重写，彻底剔除任何静默塞广告行为，严禁内置涉黄/盗版影视抓取爬虫。详阅 [NOTICE.md](./NOTICE.md)。
 - **自动化发布门禁**：每次提交或发版前运行 `node scripts/release-guard.mjs`（或 `npm run guard`），自动拦截敏感密钥、本机硬编码路径、违规站点引用与非 ASCII 批处理脚本。
 

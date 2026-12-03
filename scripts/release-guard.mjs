@@ -33,6 +33,8 @@ const SKIP_DIRS = new Set([
   'exports',
   'dist',
   '.next',
+  'studio-video',
+  'release-media',
 ])
 
 const TEXT_EXTENSIONS = new Set([

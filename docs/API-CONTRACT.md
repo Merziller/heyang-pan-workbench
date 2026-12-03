@@ -66,11 +66,11 @@
 | 方法 | 路径 | 请求体 / 参数 | 说明 |
 | --- | --- | --- | --- |
 | `GET` | `/api/sources` | — | 列出用户配置的全部搜索源（绝不内置第三方搜盘站） |
-| `POST` | `/api/sources` | `{ name, type, baseUrl, apiKey?, headers?, mapping?, priority?, timeoutMs? }` | 新增源：`pan_relay \| pansou_json \| custom_json \| local_manifest` |
+| `POST` | `/api/sources` | `{ name, type, baseUrl, apiKey?, headers?, mapping?, priority?, timeoutMs? }` | 新增源：`pan_relay \| pansou_json \| custom_json \| local_manifest`（`pan_relay` 协议原生兼容 `/api/search_stream?keyword=` SSE 实时流、`/api/v1/search` / `/api/search` JSON 与净化 HTML 回退） |
 | `PATCH` | `/api/sources/:id` | 部分更新字段 | 修改搜索源 |
 | `DELETE` | `/api/sources/:id` | — | 删除搜索源 |
 | `POST` | `/api/sources/:id/test` | `{ keyword? }` | 测试搜索源连通性与延迟 |
-| `POST` | `/api/discover/search` | `{ query, category?, providers?, sourceIds?, checkLinks?, limit? }` | 多源并发聚合搜索 + 商用合规过滤（返回 `filteredOutCount`）+ 去重 + 可选测活 |
+| `POST` | `/api/discover/search` | `{ query, category?, providers?, sourceIds?, checkLinks?, limit? }` | 多源并发聚合搜索 + 商用合规过滤（返回 `filteredOutCount`、`filteredReasons`、`totalMatched`）+ 纯文本标题去 HTML 标签 + 规范化去重与网盘优先排序 + 可选测活；每条记录含 `title`、`provider`、`shareUrl`、`passcode`/`passCode`、`sizeText`、`updatedAt` |
 | `POST` | `/api/discover/check-links` | `{ links: [{ url, passcode? }] }` | 13 网盘免登录批量测活（反假绿灯：429/5xx/超时一律 `unknown`） |
 | `POST` | `/api/discover/relay` | 单条 `{ shareUrl, passcode?, title?, saveToLibrary? }` 或批量 `{ items, async? }` | 通过 SWRR 号池云端秒级转存去广换新分享链（零本地占盘） |
 
@@ -125,6 +125,11 @@
 | `DELETE` | `/api/pool/accounts/:id` | — | 删除账号 |
 | `POST` | `/api/pool/accounts/:id/probe` | — | 实时探活鉴权与配额 |
 | `POST` | `/api/pool/cleanup-temp` | `{ accountId?, forceAll? }` | 按 TTL 清理临时转存区释放空间 |
+| `GET` | `/api/pool/login-guides` | — | 返回 7 大网盘（夸克/百度/UC/迅雷/阿里/移动/Google Drive）官方登录页 URL、关键凭证字段说明、小白 3 步图文指引、一键控制台复制脚本，以及本机浏览器探测态 `browserLoginAvailable`（双前缀 `/api/pan-workbench/pool/login-guides` 等价） |
+| `POST` | `/api/pool/browser-login/start` | `{ provider, label?, name?, accountId?, role?, tier?, weight?, minFreeBytes? }` | **仅限本机 `127.0.0.1` loopback 可用（非本机或服务器模式返回 `403`）**：以可见桌面窗口 + 独立临时用户目录 + 随机本地 CDP 端口启动 Edge/Chrome 打开该网盘官方登录页，后台轮询检测手动扫码登录态；成功后自动写入 AES-256-GCM 凭据保险箱、自动探活同步真实容量、自动关闭临时浏览器并彻底删除临时目录 |
+| `GET` | `/api/pool/browser-login/status` | `?sessionId=`（可选） | **仅限本机 loopback（非本机 `403`）**：查询当前或指定扫码登录会话的脱敏进度状态（`starting \| waiting_login \| extracting \| probing \| succeeded \| failed \| cancelled \| timeout`），绝不返回任何明文 Cookie/Token |
+| `POST` | `/api/pool/browser-login/extract` | `{ sessionId? }` | **仅限本机 loopback（非本机 `403`）**：用户点击「我已登录，立即读取」触发强制读取；若拿到有效凭据则立刻加密入库、自动探活并关闭清理临时浏览器，若尚未登录完成则保持窗口开启并提示重试 |
+| `POST` | `/api/pool/browser-login/cancel` | `{ sessionId? }` | **仅限本机 loopback（非本机 `403`）**：取消扫码登录，立刻终止临时浏览器进程并彻底递归删除临时 profile 目录 |
 
 ### 2.7 四重安全私密隔离舱（仅 loopback 可访问）
 

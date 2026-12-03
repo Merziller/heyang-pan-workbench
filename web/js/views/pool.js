@@ -33,6 +33,210 @@ const AI_PRESETS = [
   { id: 'byok', name: '自带密钥（BYOK）', baseUrl: '', desc: '任意 OpenAI 兼容接口，自填地址、模型与密钥' },
 ];
 
+/** 支持本机辅助扫码一键登录的主力网盘 */
+const BROWSER_LOGIN_PROVIDERS = new Set(['quark', 'baidu', 'uc', 'xunlei', 'aliyun', 'caiyun']);
+
+/** 离线 / 兜底分网盘取凭据指引（在线优先消费 GET /api/pool/login-guides） */
+const FALLBACK_LOGIN_GUIDES = {
+  quark: {
+    provider: 'quark',
+    name: '夸克网盘',
+    loginUrl: 'https://pan.quark.cn/',
+    credentialLabel: '网页版 Cookie',
+    requiredFields: ['Cookie（含登录态）'],
+    supportsBrowserLogin: true,
+    steps: [
+      '点击下方按钮打开夸克网盘网页版并使用手机 App 扫码登录。',
+      '登录进入文件列表后，按 F12 打开开发者工具并切换到 Console（控制台）面板。',
+      '粘贴下方提取命令回车，浏览器会自动把 Cookie 复制到剪贴板，再粘贴到上方文本框即可。',
+    ],
+    consoleCommand: 'copy(document.cookie)',
+    hint: '粘贴夸克网盘网页版 Cookie',
+  },
+  baidu: {
+    provider: 'baidu',
+    name: '百度网盘',
+    loginUrl: 'https://pan.baidu.com/',
+    credentialLabel: '网页版 Cookie（含 BDUSS / STOKEN）',
+    requiredFields: ['BDUSS', 'STOKEN'],
+    supportsBrowserLogin: true,
+    steps: [
+      '打开百度网盘网页版并扫码或账号密码登录，确认已进入「全部文件」页。',
+      '按 F12 打开开发者工具 → Network（网络），刷新页面后点选任意 pan.baidu.com 请求。',
+      '在 Request Headers 中复制完整 Cookie（需包含 BDUSS 与 STOKEN），或直接使用上方「本机扫码一键登录」自动读取。',
+    ],
+    consoleCommand: 'copy(document.cookie)',
+    hint: '粘贴百度网盘完整 Cookie（需包含 BDUSS 与 STOKEN；推荐使用方式一扫码自动读取 HttpOnly Cookie）',
+  },
+  uc: {
+    provider: 'uc',
+    name: 'UC 网盘',
+    loginUrl: 'https://drive.uc.cn/',
+    credentialLabel: '网页版 Cookie',
+    requiredFields: ['Cookie（含登录态）'],
+    supportsBrowserLogin: true,
+    steps: [
+      '打开 UC 网盘网页版并使用手机扫码完成登录。',
+      '进入网盘主界面后，按 F12 打开开发者工具切换到 Console（控制台）。',
+      '执行下方命令一键复制 Cookie，并粘贴到上方凭据输入框保存。',
+    ],
+    consoleCommand: 'copy(document.cookie)',
+    hint: '粘贴 UC 网盘网页版 Cookie',
+  },
+  xunlei: {
+    provider: 'xunlei',
+    name: '迅雷云盘',
+    loginUrl: 'https://pan.xunlei.com/',
+    credentialLabel: 'Cookie / refresh_token',
+    requiredFields: ['refresh_token 或登录态 Cookie'],
+    supportsBrowserLogin: true,
+    steps: [
+      '打开迅雷云盘网页版并完成手机扫码登录。',
+      '按 F12 打开开发者工具 → Console（控制台）。',
+      '执行下方命令提取登录凭据并复制到剪贴板，粘贴到上方凭据输入框即可。',
+    ],
+    consoleCommand: 'copy(document.cookie)',
+    hint: '粘贴迅雷 refresh_token 或完整登录态 Cookie',
+  },
+  aliyun: {
+    provider: 'aliyun',
+    name: '阿里云盘',
+    loginUrl: 'https://www.alipan.com/',
+    credentialLabel: 'refresh_token',
+    requiredFields: ['refresh_token'],
+    supportsBrowserLogin: true,
+    steps: [
+      '打开阿里云盘网页版并扫码登录进入首页。',
+      '按 F12 打开开发者工具 → Console（控制台）。',
+      '执行下方一键命令直接复制 refresh_token（若浏览器限制粘贴，先输入 allow pasting 回车），粘贴至上方输入框。',
+    ],
+    consoleCommand: "copy(JSON.parse(localStorage.getItem('token') || '{}').refresh_token || '')",
+    hint: '粘贴阿里云盘 refresh_token',
+  },
+  caiyun: {
+    provider: 'caiyun',
+    name: '移动云盘',
+    loginUrl: 'https://yun.139.com/',
+    credentialLabel: 'Authorization 令牌 / Cookie',
+    requiredFields: ['Authorization', 'Cookie'],
+    supportsBrowserLogin: true,
+    steps: [
+      '打开中国移动云盘网页版并登录进入文件列表。',
+      '按 F12 打开开发者工具，在 Network 请求头中找到 Authorization 或在 Console 执行下方命令。',
+      '复制令牌或 Cookie 并粘贴至上方输入框（推荐使用方式一扫码自动提取）。',
+    ],
+    consoleCommand: 'copy(document.cookie)',
+    hint: '粘贴移动云盘 Authorization 令牌或完整 Cookie',
+  },
+  google_drive: {
+    provider: 'google_drive',
+    name: 'Google Drive',
+    loginUrl: 'https://rclone.org/drive/',
+    credentialLabel: 'rclone remote 名称或 OAuth JSON',
+    requiredFields: ['rclone remote（如 gdrive:）'],
+    supportsBrowserLogin: false,
+    steps: [
+      '在本机安装 rclone，打开终端执行下方 rclone config 命令，选择 n 新建 remote（如命名为 gdrive），类型选择 drive。',
+      '按提示在浏览器完成一次 Google 账号 OAuth 授权，确认能执行 rclone lsd gdrive: 列出目录。',
+      '在上方凭据框直接填写 remote 名称（例如 gdrive:），角色建议选择「冷备通道」用于大空间备份。',
+    ],
+    consoleCommand: 'rclone config',
+    hint: '填写 rclone remote 名称（如 gdrive:）或 OAuth 凭据 JSON',
+  },
+};
+
+function safeExternalUrl(raw) {
+  const u = String(raw || '').trim();
+  return /^https?:\/\//i.test(u) ? u : '';
+}
+
+function normalizeGuide(raw, providerId) {
+  const fb = FALLBACK_LOGIN_GUIDES[providerId] || {
+    provider: providerId,
+    name: panInfo(providerId).name,
+    loginUrl: '',
+    credentialLabel: '登录凭据',
+    requiredFields: [],
+    supportsBrowserLogin: BROWSER_LOGIN_PROVIDERS.has(providerId),
+    steps: ['登录对应网盘网页版后，打开浏览器开发者工具复制凭据并粘贴至上方文本框。'],
+    consoleCommand: 'copy(document.cookie)',
+    hint: '粘贴该网盘的登录凭据',
+  };
+  if (!raw || typeof raw !== 'object') return fb;
+  const rawSteps = Array.isArray(raw.steps)
+    ? raw.steps
+    : Array.isArray(raw.manualSteps)
+      ? raw.manualSteps
+      : Array.isArray(raw.instructions)
+        ? raw.instructions
+        : fb.steps;
+  const steps = rawSteps.map((s) => {
+    if (typeof s === 'string') return { title: '', detail: s };
+    const title = String(pick(s, 'title') || '').trim();
+    const detail = String(pick(s, 'detail', 'text', 'desc', 'description') || '').trim();
+    if (!title && !detail) return null;
+    if (title && detail && detail.startsWith(`${title}：`)) return { title, detail: detail.slice(title.length + 1).trim() };
+    return { title, detail: detail || title };
+  }).filter(Boolean);
+  const rawFields = Array.isArray(raw.requiredFields)
+    ? raw.requiredFields
+    : Array.isArray(raw.fields)
+      ? raw.fields
+      : Array.isArray(raw.cookieKeys)
+        ? raw.cookieKeys
+        : Array.isArray(raw.credentialFields)
+          ? raw.credentialFields
+          : fb.requiredFields;
+  return {
+    provider: providerId,
+    name: pick(raw, 'name', 'title', 'label') || fb.name,
+    loginUrl: safeExternalUrl(pick(raw, 'loginUrl', 'url', 'officialUrl', 'webUrl')) || fb.loginUrl,
+    credentialLabel: pick(raw, 'credentialLabel', 'credentialField', 'authLabel', 'fieldLabel') || fb.credentialLabel,
+    requiredFields: rawFields.map((x) => (typeof x === 'string' ? x : pick(x, 'key', 'name', 'label') || '')).filter(Boolean),
+    supportsBrowserLogin: raw.supportsBrowserLogin !== undefined ? Boolean(raw.supportsBrowserLogin) : fb.supportsBrowserLogin,
+    browserLoginLabel: pick(raw, 'browserLoginLabel') || '',
+    steps: steps.length ? steps : fb.steps.map((t) => ({ title: '', detail: t })),
+    consoleCommand: pick(raw, 'consoleScript', 'consoleCommand', 'copyScript', 'copyCommand', 'script', 'command') || fb.consoleCommand,
+    hint: pick(raw, 'hint', 'placeholder', 'credentialHint', 'summary', 'note') || fb.hint,
+    note: pick(raw, 'tips', 'note', 'warning') || '',
+  };
+}
+
+let cachedGuidesMap = null;
+let cachedBrowserMeta = { available: undefined, name: '' };
+async function fetchLoginGuidesMap() {
+  if (cachedGuidesMap) return cachedGuidesMap;
+  try {
+    const res = await get('/pool/login-guides', undefined, { timeout: 10000 });
+    if (res && typeof res === 'object') {
+      if (res.browserLoginAvailable !== undefined) cachedBrowserMeta.available = Boolean(res.browserLoginAvailable);
+      else if (res.browser && res.browser.available !== undefined) cachedBrowserMeta.available = Boolean(res.browser.available);
+      if (res.browser && res.browser.name) cachedBrowserMeta.name = String(res.browser.name);
+    }
+    const map = {};
+    const list = asList(res, 'guides', 'providers');
+    if (list.length) {
+      for (const item of list) {
+        const key = String(pick(item, 'provider', 'id', 'key') || '');
+        if (key) map[key] = item;
+      }
+    } else if (res && typeof res === 'object') {
+      const obj = (res.guidesByProvider && typeof res.guidesByProvider === 'object')
+        ? res.guidesByProvider
+        : (res.guides && typeof res.guides === 'object' && !Array.isArray(res.guides))
+          ? res.guides
+          : res;
+      for (const [k, v] of Object.entries(obj)) {
+        if (v && typeof v === 'object') map[k] = v;
+      }
+    }
+    if (Object.keys(map).length) cachedGuidesMap = map;
+    return map;
+  } catch {
+    return {};
+  }
+}
+
 const mem = { deploy: null };
 
 export default {
@@ -65,15 +269,15 @@ export default {
       <div data-totals></div>
       <div class="section-label">${icon('grid', 'sm')}网盘全景状态矩阵</div>
       <div data-matrix></div>
-      <div class="panel mt">
+      <div class="panel mt" id="pool-accounts-section">
         <div class="panel-head"><h3>${icon('key')}多账号池</h3><span class="panel-sub">凭据经 AES-256-GCM 加密保存，界面永远脱敏显示</span></div>
         <div class="panel-body flush" data-accounts></div>
       </div>
       <div class="section-label">${icon('server', 'sm')}四形态部署</div>
-      <div data-deploy></div>
+      <div data-deploy id="deploy-profiles-section"></div>
       <div class="section-label">${icon('sliders', 'sm')}引擎设置</div>
       <div class="grid grid-2">
-        <div class="panel">
+        <div class="panel" id="ai-model-config-section">
           <div class="panel-head"><h3>${icon('brain')}AI 模型配置</h3><span class="panel-sub" data-ai-status></span></div>
           <div class="panel-body" data-ai></div>
         </div>
@@ -333,44 +537,346 @@ export default {
       }
     }
 
-    /* ---------- 账号表单 ---------- */
+    /* ---------- 账号表单（支持本机扫码一键登录 + 3 步取 Cookie 指引） ---------- */
     function accountModal(acc) {
       const editing = Boolean(acc);
       const provs = providers().filter((p) => !(p.group === 'extended_probe' || (p.capabilities || []).includes('link_check_only')));
       const list = provs.length ? provs : PANS.filter((p) => p.kind !== 'check').map((p) => ({ id: p.api || p.id, name: p.name }));
-      const AUTH_HINT = {
-        quark: '粘贴夸克网盘网页版 Cookie', baidu: '粘贴百度网盘 Cookie（含 BDUSS / STOKEN）', uc: '粘贴 UC 网盘 Cookie',
-        xunlei: '粘贴迅雷 refresh_token', aliyun: '粘贴阿里云盘 refresh_token', caiyun: '粘贴移动云盘 Authorization 令牌',
-        google_drive: '填写 rclone remote 名称（如 gdrive:）或 OAuth 凭据 JSON',
+      let guidesMap = cachedGuidesMap || {};
+      let activeSessionId = '';
+      let pollTimer = null;
+      let modalClosed = false;
+      let loginState = { phase: 'idle', message: '', detail: '', error: '' };
+
+      const stopPolling = () => {
+        if (pollTimer) { clearInterval(pollTimer); pollTimer = null; }
       };
+
+      const cancelBrowserSession = async (silent = false) => {
+        stopPolling();
+        const sid = activeSessionId;
+        activeSessionId = '';
+        if (!sid) return;
+        try {
+          await post('/pool/browser-login/cancel', { sessionId: sid, id: sid }, { timeout: 10000, allowFail: true });
+        } catch { /* 忽略取消异常 */ }
+        if (!silent) {
+          loginState = { phase: 'idle', message: '', detail: '', error: '' };
+        }
+      };
+
       openModal({
         title: editing ? `编辑账号 · ${acc.name}` : '添加号池账号',
         icon: 'key',
+        wide: true,
         body: `<form class="stack" data-acc-form autocomplete="off">
           <div class="grid grid-2">
-            <label class="field"><span>网盘</span><select class="select" name="provider" ${editing ? 'disabled' : ''}>${list.map((p) => `<option value="${esc(p.id)}" ${editing && p.id === acc.provider ? 'selected' : ''}>${esc(p.name)}</option>`).join('')}</select></label>
-            <label class="field"><span>账号备注名</span><input class="input" name="name" value="${esc(acc?.name || '')}" placeholder="例如：夸克推广 01" /></label>
+            <label class="field"><span>选择网盘</span><select class="select" name="provider" ${editing ? 'disabled' : ''}>${list.map((p) => `<option value="${esc(p.id)}" ${editing && p.id === acc.provider ? 'selected' : ''}>${esc(p.name)}</option>`).join('')}</select></label>
+            <label class="field"><span>账号备注名（可选）</span><input class="input" name="name" value="${esc(acc?.name || '')}" placeholder="例如：夸克推广 01" /></label>
           </div>
-          <label class="field"><span>凭据 ${editing && acc.hasCredential ? '<span class="badge plain ok">已加密保存</span>' : ''}</span><textarea class="textarea" name="credential" rows="3" placeholder="${editing ? '留空保持原凭据不变' : ''}"></textarea><span class="field-hint" data-auth-hint></span></label>
-          <div class="grid grid-3">
-            <label class="field"><span>角色</span><select class="select" name="role"><option value="promo" ${acc?.role !== 'backup' ? 'selected' : ''}>推广号池</option><option value="backup" ${acc?.role === 'backup' ? 'selected' : ''}>冷备通道</option></select></label>
-            <label class="field"><span>层级</span><input class="input" type="number" name="tier" min="1" max="9" value="${esc(acc?.tier ?? 1)}" /></label>
-            <label class="field"><span>权重</span><input class="input" type="number" name="weight" min="1" max="100" value="${esc(acc?.weight ?? 10)}" /></label>
+
+          <div data-browser-login-slot></div>
+
+          <div class="login-way" data-manual-box>
+            <div class="login-way-head">
+              <div class="login-way-title" data-manual-title>${icon('key', 'sm')}方式二：手动粘贴 Cookie / Token</div>
+              <span class="badge plain muted" data-cred-badge></span>
+            </div>
+            <label class="field mt-s">
+              <span>凭据内容 ${editing && acc.hasCredential ? '<span class="badge plain ok">已加密保存</span>' : ''}</span>
+              <textarea class="textarea" name="credential" rows="3" placeholder="${editing ? '留空保持原凭据不变；粘贴新凭据可覆盖更新' : ''}"></textarea>
+              <span class="field-hint" data-auth-hint></span>
+            </label>
+            <div data-guide-slot class="mt-s"></div>
           </div>
-          <div class="grid grid-3">
-            <label class="field"><span>熔断阈值（GiB）</span><input class="input" type="number" name="minFreeGiB" min="0" step="1" value="${esc(acc ? Math.round(Number(acc.minFreeBytes || 0) / 1073741824) : 5)}" /></label>
-            <label class="field"><span>临时转存目录</span><input class="input mono" name="tempDir" value="${esc(acc?.tempDir || '/HeyangPan_Temp')}" /></label>
-            <label class="field"><span>临时区保留（小时）</span><input class="input" type="number" name="tempTtlHours" min="1" value="${esc(acc?.tempTtlHours ?? 24)}" /></label>
-          </div>
+
+          <details class="guide-box" ${editing ? 'open' : ''}>
+            <summary>${icon('sliders', 'sm')}<span>高级号池参数（角色 / 层级 / 权重 / 熔断阈值 / 临时转存区）</span></summary>
+            <div class="guide-box-body stack">
+              <div class="grid grid-3">
+                <label class="field"><span>角色</span><select class="select" name="role"><option value="promo" ${acc?.role !== 'backup' ? 'selected' : ''}>推广号池</option><option value="backup" ${acc?.role === 'backup' ? 'selected' : ''}>冷备通道</option></select></label>
+                <label class="field"><span>层级</span><input class="input" type="number" name="tier" min="1" max="9" value="${esc(acc?.tier ?? 1)}" /></label>
+                <label class="field"><span>权重</span><input class="input" type="number" name="weight" min="1" max="100" value="${esc(acc?.weight ?? 10)}" /></label>
+              </div>
+              <div class="grid grid-3">
+                <label class="field"><span>熔断阈值（GiB）</span><input class="input" type="number" name="minFreeGiB" min="0" step="1" value="${esc(acc ? Math.round(Number(acc.minFreeBytes || 0) / 1073741824) : 5)}" /></label>
+                <label class="field"><span>临时转存目录</span><input class="input mono" name="tempDir" value="${esc(acc?.tempDir || '/HeyangPan_Temp')}" /></label>
+                <label class="field"><span>临时区保留（小时）</span><input class="input" type="number" name="tempTtlHours" min="1" value="${esc(acc?.tempTtlHours ?? 24)}" /></label>
+              </div>
+            </div>
+          </details>
+
           <div class="notice">${icon('shield')}<div>凭据仅保存在本机数据目录并以 AES-256-GCM 加密，接口与日志中永远脱敏；请只使用你本人拥有或获授权的推广小号。</div></div>
         </form>`,
-        foot: `<button class="btn ghost" data-close>取消</button><button class="btn primary" data-save>${icon('check', 'sm')}${editing ? '保存修改' : '添加账号'}</button>`,
+        foot: `<button type="button" class="btn ghost" data-close>取消</button><button type="button" class="btn primary" data-save>${icon('check', 'sm')}${editing ? '保存修改' : '保存手动凭据并添加'}</button>`,
+        onClose: () => {
+          modalClosed = true;
+          cancelBrowserSession(true);
+        },
         onMount: (m, close) => {
           const form = m.querySelector('[data-acc-form]');
           const sel = form.querySelector('[name=provider]');
-          const hint = () => { form.querySelector('[data-auth-hint]').textContent = AUTH_HINT[sel.value] || '粘贴该网盘的登录凭据'; };
-          sel.addEventListener('change', hint);
-          hint();
+          const nameInput = form.querySelector('[name=name]');
+          const roleSel = form.querySelector('[name=role]');
+          const browserSlot = m.querySelector('[data-browser-login-slot]');
+          const guideSlot = m.querySelector('[data-guide-slot]');
+          const manualTitle = m.querySelector('[data-manual-title]');
+          const credBadge = m.querySelector('[data-cred-badge]');
+          const authHint = m.querySelector('[data-auth-hint]');
+
+          const currentGuide = () => {
+            const pv = sel.value;
+            return normalizeGuide(guidesMap[pv], pv);
+          };
+
+          const renderBrowserLogin = () => {
+            const pv = sel.value;
+            const g = currentGuide();
+            const canBrowser = BROWSER_LOGIN_PROVIDERS.has(pv) && g.supportsBrowserLogin !== false;
+            if (!canBrowser) {
+              browserSlot.innerHTML = '';
+              return;
+            }
+            if (!state.isLoopback) {
+              browserSlot.innerHTML = `<div class="notice">${icon('info')}<div><b>远程部署提示：</b>当前不是本机 127.0.0.1 访问，无法弹出本机桌面浏览器扫码；请直接使用下方「方式二：手动粘贴 Cookie / Token」。</div></div>`;
+              return;
+            }
+            const busyPhase = ['starting', 'launching', 'waiting', 'extracting'].includes(loginState.phase);
+            const browserMissing = cachedBrowserMeta.available === false;
+            const browserTag = cachedBrowserMeta.name ? `${cachedBrowserMeta.name} 就绪` : '100% 本地闭环';
+            browserSlot.innerHTML = `
+              <div class="login-way recommended">
+                <div class="login-way-head">
+                  <div class="login-way-title">${icon('qrCode', 'sm')}方式一（推荐小白）：本机扫码一键登录（免找 Cookie）</div>
+                  <div class="row" style="gap:6px">
+                    <span class="badge accent plain">推荐</span>
+                    <span class="badge ${browserMissing ? 'warn' : 'ok'} plain">${esc(browserMissing ? '未探测到浏览器' : browserTag)}</span>
+                  </div>
+                </div>
+                <p class="muted small" style="margin:6px 0 0">${esc(g.browserLoginLabel || `自动弹出本机 Edge / Chrome 打开「${g.name}」官方登录页，手机扫码后后台自动提取加密凭据并探测真实剩余空间，随后自动关闭临时窗口并清理痕迹。`)}</p>
+                ${browserMissing ? `<div class="notice warn mt-s">${icon('alert')}<div>本机未探测到 Edge 或 Chrome 可执行文件，安装浏览器后即可使用扫码一键登录；当前可直接使用下方方式二手动粘贴。</div></div>` : ''}
+                ${busyPhase ? `
+                  <div class="scan-status mt-s">
+                    <div class="scan-status-row">
+                      <span class="spinner" aria-hidden="true"></span>
+                      <div style="min-width:0;flex:1">
+                        <div class="row-title">${esc(loginState.message || '等待扫码登录中…')}</div>
+                        ${loginState.detail ? `<div class="tiny muted">${esc(loginState.detail)}</div>` : ''}
+                      </div>
+                      <span class="badge accent live">${loginState.phase === 'extracting' ? '正在提取' : loginState.phase === 'starting' ? '启动中' : '等待扫码'}</span>
+                    </div>
+                    <div class="row mt-s">
+                      <button type="button" class="btn primary sm" data-bl="extract">${icon('check', 'sm')}我已扫码完成，立即提取</button>
+                      <button type="button" class="btn ghost sm" data-bl="cancel">${icon('close', 'sm')}取消</button>
+                    </div>
+                  </div>
+                ` : `
+                  ${loginState.error ? `<div class="notice warn mt-s">${icon('alert')}<div>${esc(loginState.error)}</div></div>` : ''}
+                  <div class="row mt-s">
+                    <button type="button" class="btn primary" data-bl="start" ${browserMissing ? 'disabled' : ''}>${icon('qrCode', 'sm')}${editing ? `重新扫码更新「${esc(g.name)}」凭据` : `本机扫码一键登录「${esc(g.name)}」`}</button>
+                    ${g.loginUrl ? `<a class="btn ghost sm" href="${esc(g.loginUrl)}" target="_blank" rel="noopener noreferrer">${icon('externalLink', 'sm')}先看官方登录页</a>` : ''}
+                  </div>
+                `}
+              </div>`;
+          };
+
+          const renderGuide = () => {
+            const pv = sel.value;
+            const g = currentGuide();
+            const isGdrive = pv === 'google_drive';
+            manualTitle.innerHTML = `${icon(isGdrive ? 'snow' : 'key', 'sm')}${isGdrive ? 'Google Drive · rclone / OAuth 凭据配置' : '方式二：手动粘贴 Cookie / Token'}`;
+            credBadge.textContent = g.credentialLabel || '手动凭据';
+            authHint.textContent = g.hint || '粘贴该网盘的登录凭据';
+            if (isGdrive && !editing && roleSel) roleSel.value = 'backup';
+
+            const summaryText = isGdrive
+              ? 'Google Drive · rclone config 3 步配置指引'
+              : `3 步图文取「${g.name}」凭据指引 + 一键复制控制台命令`;
+
+            guideSlot.innerHTML = `
+              <details class="guide-box" ${isGdrive ? 'open' : ''}>
+                <summary>${icon('help', 'sm')}<span>${esc(summaryText)}</span></summary>
+                <div class="guide-box-body stack">
+                  <div class="row between" style="gap:8px">
+                    <div class="row" style="gap:6px">
+                      ${g.requiredFields.map((f) => `<span class="badge plain accent">${esc(f)}</span>`).join('')}
+                    </div>
+                    ${g.loginUrl ? `<a class="btn xs" href="${esc(g.loginUrl)}" target="_blank" rel="noopener noreferrer">${icon('externalLink', 'sm')}打开${isGdrive ? ' Google Drive / 文档' : '官方登录页'}</a>` : ''}
+                  </div>
+                  <ol class="guide-steps">
+                    ${g.steps.map((st, idx) => `<li><span class="guide-step-no mono">0${idx + 1}</span><span>${st.title ? `<b>${esc(st.title)}</b>：${esc(st.detail)}` : esc(st.detail)}</span></li>`).join('')}
+                  </ol>
+                  ${g.consoleCommand ? `
+                    <div class="guide-cmd-box">
+                      <div class="row between">
+                        <span class="tiny muted mono">${isGdrive ? '终端配置命令' : '浏览器控制台一键提取命令'}</span>
+                        <button type="button" class="btn xs" data-copy-guide-cmd="${esc(g.consoleCommand)}">${icon('copy', 'sm')}一键复制命令</button>
+                      </div>
+                      <pre class="code mt-s" style="max-height:92px">${esc(g.consoleCommand)}</pre>
+                    </div>` : ''}
+                  ${g.note ? `<div class="tiny muted">${esc(g.note)}</div>` : ''}
+                </div>
+              </details>`;
+          };
+
+          const handleLoginSuccess = async (payload) => {
+            stopPolling();
+            activeSessionId = '';
+            const acct = payload?.account || payload?.data?.account || null;
+            const freeBytes = pick(payload, 'quotaFreeBytes', 'account.quotaFreeBytes', 'probe.quotaFreeBytes', 'probe.freeBytes', 'quota.freeBytes');
+            const totalBytes = pick(payload, 'quotaTotalBytes', 'account.quotaTotalBytes', 'probe.quotaTotalBytes', 'probe.totalBytes', 'quota.totalBytes');
+            const accName = pick(payload, 'account.name', 'label', 'name') || nameInput.value.trim() || panInfo(sel.value).name;
+            const quotaMsg = Number(totalBytes) > 0
+              ? `剩余 ${fmtBytes(Number(freeBytes || 0))} / 总计 ${fmtBytes(Number(totalBytes))}`
+              : (pick(payload, 'message') || '已加密写入号池并完成探活');
+            toast('扫码登录成功', `${accName} · ${quotaMsg}`, 'ok', 4200);
+            if (!modalClosed) close();
+            await reloadPool();
+            if (acct && ctx.pulse) ctx.pulse({ pan: acct.provider || sel.value, kind: 'quota', strength: 3 });
+          };
+
+          const applyStatusPayload = async (r) => {
+            if (!r || modalClosed) return;
+            const st = String(pick(r, 'status', 'state', 'phase', 'session.status') || '').toLowerCase();
+            const msg = pick(r, 'message', 'statusMessage', 'detail', 'session.message') || '';
+            const errMsg = pick(r, 'error', 'lastError', 'session.error') || '';
+            if (['failed', 'error', 'cancelled', 'canceled', 'timeout', 'expired', 'closed'].includes(st)) {
+              stopPolling();
+              activeSessionId = '';
+              loginState = { phase: 'idle', message: '', detail: '', error: errMsg || msg || '扫码登录未完成或已取消，可重新启动或改用下方方式二。' };
+              renderBrowserLogin();
+              return;
+            }
+            if (['succeeded', 'success', 'completed', 'done', 'saved', 'imported'].includes(st) || r.completed === true || (r.account && st !== 'waiting')) {
+              await handleLoginSuccess(r);
+              return;
+            }
+            loginState = {
+              phase: st === 'extracting' || st === 'probing' ? 'extracting' : st === 'starting' ? 'starting' : 'waiting',
+              message: msg || '浏览器已打开官方登录页，请使用手机扫码登录…',
+              detail: '扫码登录成功后将自动识别并提取凭据；若已进入网盘首页，也可直接点击「我已扫码完成，立即提取」。',
+              error: '',
+            };
+            renderBrowserLogin();
+          };
+
+          const startPolling = () => {
+            stopPolling();
+            pollTimer = setInterval(async () => {
+              if (modalClosed || !activeSessionId) { stopPolling(); return; }
+              try {
+                const r = await get('/pool/browser-login/status', { sessionId: activeSessionId }, { timeout: 10000, allowFail: true });
+                await applyStatusPayload(r);
+              } catch { /* 轮询抖动时忽略单次失败 */ }
+            }, 1500);
+          };
+
+          const syncProviderUI = () => {
+            renderBrowserLogin();
+            renderGuide();
+          };
+
+          sel.addEventListener('change', async () => {
+            if (activeSessionId) await cancelBrowserSession(false);
+            loginState = { phase: 'idle', message: '', detail: '', error: '' };
+            syncProviderUI();
+          });
+
+          m.addEventListener('click', async (e) => {
+            const copyBtn = e.target.closest('[data-copy-guide-cmd]');
+            if (copyBtn) {
+              const ok = await copyText(copyBtn.dataset.copyGuideCmd);
+              toast(ok ? '命令已复制' : '复制失败', ok ? '切到目标网盘页按 F12 → Console 粘贴回车即可' : '', ok ? 'ok' : 'warn', 2200);
+              return;
+            }
+            const bl = e.target.closest('[data-bl]');
+            if (!bl) return;
+            const act = bl.dataset.bl;
+            if (act === 'start') {
+              const pv = sel.value;
+              const d = formData(form);
+              const label = nameInput.value.trim() || `${panInfo(pv).short}账号`;
+              loginState = { phase: 'starting', message: '正在启动本机浏览器并打开官方登录页…', detail: '请稍候，系统将自动创建干净临时窗口', error: '' };
+              renderBrowserLogin();
+              try {
+                const r = await post('/pool/browser-login/start', {
+                  provider: pv,
+                  label,
+                  name: label,
+                  accountId: editing ? acc.id : undefined,
+                  role: d.role || 'promo',
+                  tier: d.tier,
+                  weight: d.weight,
+                  minFreeBytes: Math.round(Number(d.minFreeGiB || 0) * 1073741824),
+                }, { timeout: 30000 });
+                activeSessionId = String(pick(r, 'sessionId', 'id', 'session.id') || '');
+                if (!activeSessionId) {
+                  await applyStatusPayload(r);
+                  return;
+                }
+                loginState = {
+                  phase: 'waiting',
+                  message: pick(r, 'message') || `已弹出浏览器打开「${panInfo(pv).name}」官方登录页，请扫码登录…`,
+                  detail: '登录成功后会自动写入 AES-256-GCM 凭据保险箱并探测真实容量',
+                  error: '',
+                };
+                renderBrowserLogin();
+                startPolling();
+              } catch (err) {
+                activeSessionId = '';
+                loginState = { phase: 'idle', message: '', detail: '', error: err.message || '启动本机浏览器失败，请确认本机已安装 Edge 或 Chrome，或改用方式二手动粘贴。' };
+                renderBrowserLogin();
+              }
+            } else if (act === 'extract') {
+              if (!activeSessionId) return;
+              const pv = sel.value;
+              const label = nameInput.value.trim() || `${panInfo(pv).short}账号`;
+              loginState = { phase: 'extracting', message: '正在从浏览器安全提取登录态并探测真实容量…', detail: '完成后将自动关闭临时浏览器并清理临时目录', error: '' };
+              renderBrowserLogin();
+              try {
+                const r = await post('/pool/browser-login/extract', {
+                  sessionId: activeSessionId,
+                  id: activeSessionId,
+                  provider: pv,
+                  label,
+                  name: label,
+                }, { timeout: 45000, allowFail: true });
+                if (r && r.ok === false) {
+                  loginState = {
+                    phase: 'waiting',
+                    message: pick(r, 'message', 'error') || '尚未检测到完整登录态，请确认已在弹出窗口中完成扫码进入网盘首页后重试',
+                    detail: '可继续等待自动检测，或再次点击「我已扫码完成，立即提取」',
+                    error: '',
+                  };
+                  renderBrowserLogin();
+                } else {
+                  await applyStatusPayload(r);
+                }
+              } catch (err) {
+                loginState = {
+                  phase: 'waiting',
+                  message: err.message || '暂未读取到登录态，请确认已登录网盘后再试',
+                  detail: '窗口仍然保留，你也可以直接点击取消改用手动粘贴',
+                  error: '',
+                };
+                renderBrowserLogin();
+              }
+            } else if (act === 'cancel') {
+              await cancelBrowserSession(false);
+              renderBrowserLogin();
+              toast('已取消扫码登录', '临时浏览器与目录已安全清理', 'info', 2000);
+            }
+          });
+
+          syncProviderUI();
+          fetchLoginGuidesMap().then((map) => {
+            if (modalClosed) return;
+            if (map && Object.keys(map).length) {
+              guidesMap = map;
+              syncProviderUI();
+            }
+          });
+
           m.querySelector('[data-save]').addEventListener('click', (e) => busy(e.currentTarget, async () => {
             const d = formData(form);
             const body = {
@@ -386,6 +892,7 @@ export default {
             try {
               if (editing) await patch(`/pool/accounts/${encodeURIComponent(acc.id)}`, body);
               else await post('/pool/accounts', { ...body, provider: sel.value });
+              await cancelBrowserSession(true);
               toast(editing ? '账号已更新' : '账号已添加', d.name || panInfo(sel.value).name, 'ok');
               close();
               await reloadPool();

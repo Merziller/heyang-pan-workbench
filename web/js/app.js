@@ -11,6 +11,7 @@ import { PANS, panId, pick, isTaskActive, fmtSpeed } from './domain.js';
 import { StageEngine } from './canvas-engine.js';
 import { mountCockpit } from './agent.js';
 import { openVault } from './vault.js';
+import { openGuideModal } from './guide.js';
 import discoverView from './views/discover.js';
 import ingestView from './views/ingest.js';
 import libraryView from './views/library.js';
@@ -60,6 +61,7 @@ function renderControls() {
     <button type="button" class="theme-toggle" data-act="theme" aria-label="切换明暗双境" title="明暗双境切换">
       <span class="knob"></span>${icon('moon', 'ico-moon')}${icon('sun', 'ico-sun')}
     </button>
+    <button type="button" class="icon-btn guide-btn" data-act="guide" title="新手使用指南" aria-label="新手使用指南">${icon('help')}</button>
     <button type="button" class="icon-btn hide-mobile" data-act="stage" aria-pressed="${state.stageCompact}" title="折叠 / 展开动态引擎画布">${icon(state.stageCompact ? 'chevronDown' : 'chevronUp')}</button>
     <button type="button" class="icon-btn vault-btn" data-act="vault" title="本机私密隔舱" aria-label="本机私密隔舱" hidden>${icon('lock')}</button>
     <button type="button" class="icon-btn" data-act="cockpit" aria-pressed="false" title="AI Agent 驾驶舱" aria-label="AI Agent 驾驶舱">${icon('agent')}<span class="dot" hidden></span></button>
@@ -143,12 +145,86 @@ window.addEventListener('message', (ev) => {
 });
 
 /* ---------------------------------------------------------------------
-   路由
+   路由与分区精准定位
    --------------------------------------------------------------------- */
+let pendingFocus = null;
+let focusRetryTimer = null;
+let focusCompensateTimer = null;
+
+function focusSection(sectionId, toastTitle = '', toastMsg = '') {
+  if (!sectionId) return;
+  clearTimeout(focusRetryTimer);
+  clearTimeout(focusCompensateTimer);
+  let tries = 0;
+
+  const locate = () => {
+    const target = document.getElementById(sectionId);
+    if (!target) {
+      if (tries++ < 15) focusRetryTimer = setTimeout(locate, 55);
+      return;
+    }
+    target.scrollIntoView({ behavior: 'smooth', block: 'center' });
+    clearTimeout(target._flashTimer);
+    target.classList.remove('focus-flash');
+    void target.offsetWidth;
+    target.classList.add('focus-flash');
+    target._flashTimer = setTimeout(() => target.classList.remove('focus-flash'), 2150);
+    if (toastTitle) toast(toastTitle, toastMsg || '', 'ok', 2400);
+
+    // 异步数据撑高上方区域时，做一次静默视觉居中补偿
+    focusCompensateTimer = setTimeout(() => {
+      const live = document.getElementById(sectionId);
+      if (!live) return;
+      const rect = live.getBoundingClientRect();
+      const vh = window.innerHeight || document.documentElement.clientHeight;
+      if (rect.top < 60 || rect.bottom > vh - 20) {
+        live.scrollIntoView({ behavior: 'smooth', block: 'center' });
+      }
+    }, 450);
+  };
+
+  requestAnimationFrame(() => requestAnimationFrame(locate));
+}
+
+function navigateTo(id, opts = {}) {
+  const { section, toastTitle, toastMsg, exitCockpitFull, closeMobileCockpit } = opts || {};
+  if (exitCockpitFull && state.cockpitFull) {
+    setCockpit(true, { full: false });
+  }
+  if (closeMobileCockpit && isMobile() && isCockpitOpen()) {
+    setCockpit(false);
+  }
+  const targetId = VIEWS.some((v) => v.id === id) ? id : VIEWS[0].id;
+  if (section) {
+    pendingFocus = { tabId: targetId, sectionId: section, toastTitle, toastMsg };
+  }
+  const nextHash = `#${targetId}`;
+  if (location.hash !== nextHash) {
+    location.hash = nextHash;
+  }
+  // 无论 hash 是否发生变化都立即路由，保证同期定位生效
+  if (current && current.id === targetId) {
+    if (pendingFocus && pendingFocus.tabId === targetId) {
+      const pf = pendingFocus;
+      pendingFocus = null;
+      focusSection(pf.sectionId, pf.toastTitle, pf.toastMsg);
+    }
+  } else {
+    route();
+  }
+}
+
 function route() {
   const id = (location.hash || '').replace(/^#\/?/, '').split('?')[0] || 'discover';
   const view = VIEWS.find((v) => v.id === id) || VIEWS[0];
-  if (current && current.id === view.id) return;
+  if (current && current.id === view.id) {
+    if (pendingFocus && pendingFocus.tabId === view.id) {
+      const pf = pendingFocus;
+      pendingFocus = null;
+      focusSection(pf.sectionId, pf.toastTitle, pf.toastMsg);
+    }
+    return;
+  }
   if (current && current.inst && current.inst.unmount) {
     try { current.inst.unmount(); } catch (err) { console.warn(err); }
   }
@@ -167,6 +243,11 @@ function route() {
     host.innerHTML = `<div class="notice danger">${icon('alert')}<div>工作舱加载失败：${esc(err.message)}</div></div>`;
   }
   document.title = `${view.title} · 禾杨云盘工坊`;
+  if (pendingFocus && pendingFocus.tabId === view.id) {
+    const pf = pendingFocus;
+    pendingFocus = null;
+    focusSection(pf.sectionId, pf.toastTitle, pf.toastMsg);
+  }
 }
 
 /* ---------------------------------------------------------------------
@@ -392,12 +473,14 @@ const ctx = {
   state,
   bus,
   openVault: () => openVault(ctx),
+  openGuide: () => openGuideModal(ctx),
   openAgent: (prompt) => { setCockpit(true); if (prompt && cockpit) cockpit.send(prompt); },
   refreshTasks: loadTasks,
   refreshPool: loadPool,
   refreshVault: loadVaultStatus,
   pulse: (ev) => engine && engine.pulse(ev),
-  navigate: (id) => { location.hash = `#${id}`; },
+  navigate: navigateTo,
+  focusSection,
 };
 
 /* ---------------------------------------------------------------------
@@ -449,6 +532,7 @@ function init() {
   delegate(document.querySelector('.band'), {
     skin: (b) => setSkin(b.dataset.skin),
     theme: () => setTheme(state.theme === 'dark' ? 'light' : 'dark'),
+    guide: () => openGuideModal(ctx),
     stage: () => {
       state.stageCompact = !state.stageCompact;
       persist.set('heyang-pan.stageCompact', state.stageCompact ? '1' : '0');

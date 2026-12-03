@@ -969,3 +969,275 @@
 .target .tick { margin-left: auto; width: 14px; height: 14px; color: var(--accent); opacity: 0; }
 .target:has(input:checked) .tick { opacity: 1; }
 .target.disabled { opacity: .45; cursor: not-allowed; }
+
+/* ---------- 聚焦脉冲高亮（模型配置直达 / 指南直达） ---------- */
+.focus-flash {
+  position: relative;
+  border-color: var(--accent) !important;
+  animation: focus-flash-pulse 2s var(--ease-out) both;
+}
+@keyframes focus-flash-pulse {
+  0% {
+    box-shadow: 0 0 0 0 color-mix(in srgb, var(--accent) 65%, transparent), inset 0 0 0 1px var(--accent), var(--shadow);
+  }
+  18% {
+    box-shadow: 0 0 0 4px color-mix(in srgb, var(--accent) 36%, transparent), 0 0 28px color-mix(in srgb, var(--accent) 44%, transparent), inset 0 0 0 2px var(--accent), var(--shadow);
+  }
+  52% {
+    box-shadow: 0 0 0 2px color-mix(in srgb, var(--accent) 22%, transparent), 0 0 14px color-mix(in srgb, var(--accent) 24%, transparent), inset 0 0 0 1.5px var(--accent), var(--shadow);
+  }
+  76% {
+    box-shadow: 0 0 0 4px color-mix(in srgb, var(--accent) 34%, transparent), 0 0 24px color-mix(in srgb, var(--accent) 36%, transparent), inset 0 0 0 2px var(--accent), var(--shadow);
+  }
+  100% {
+    box-shadow: 0 0 0 0 color-mix(in srgb, var(--accent) 0%, transparent), var(--shadow);
+  }
+}
+
+/* ---------- 搜索快速测试词 ---------- */
+.quick-test-bar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: center;
+  gap: 7px;
+}
+.quick-test-bar > span {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+}
+.quick-test-bar .chip {
+  height: 27px;
+  font-size: 12px;
+  padding: 0 10px;
+}
+
+/* ---------- 添加网盘账号：扫码登录方式 + 3 步取凭据指引 ---------- */
+.login-way {
+  position: relative;
+  padding: 13px 14px;
+  border-radius: var(--radius);
+  border: 1px solid var(--line);
+  background: var(--surface-2);
+}
+.login-way.recommended {
+  border-color: var(--line-2);
+  background: linear-gradient(135deg, var(--accent-soft), color-mix(in srgb, var(--surface-2) 86%, transparent));
+}
+.login-way-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+.login-way-title {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  font-family: var(--font-display);
+  font-size: 13.5px;
+  font-weight: 700;
+  color: var(--text);
+}
+.login-way-title .ico { color: var(--accent); }
+.scan-status {
+  padding: 11px 12px;
+  border-radius: var(--radius);
+  border: 1px dashed var(--line-2);
+  background: color-mix(in srgb, var(--surface-solid) 86%, transparent);
+}
+.scan-status-row {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+}
+
+.guide-box {
+  border-radius: var(--radius);
+  border: 1px solid var(--line);
+  background: var(--input-bg);
+  overflow: hidden;
+}
+.guide-box > summary {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  padding: 9px 12px;
+  cursor: pointer;
+  user-select: none;
+  font-size: 12.5px;
+  font-weight: 600;
+  color: var(--text-2);
+  list-style: none;
+  transition: color var(--dur-fast), background var(--dur-fast);
+}
+.guide-box > summary::-webkit-details-marker { display: none; }
+.guide-box > summary::after {
+  content: "";
+  margin-left: auto;
+  width: 6px;
+  height: 6px;
+  border-right: 1.6px solid currentColor;
+  border-bottom: 1.6px solid currentColor;
+  transform: rotate(45deg);
+  transition: transform var(--dur-fast);
+  opacity: .75;
+}
+.guide-box[open] > summary::after { transform: rotate(-135deg); }
+.guide-box > summary:hover { color: var(--accent); background: var(--surface-hover); }
+.guide-box > summary .ico { color: var(--accent); }
+.guide-box-body {
+  padding: 12px;
+  border-top: 1px solid var(--line);
+}
+.guide-steps {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  font-size: 12.5px;
+  color: var(--text-2);
+}
+.guide-steps li {
+  display: flex;
+  align-items: flex-start;
+  gap: 9px;
+  line-height: 1.55;
+}
+.guide-step-no {
+  flex: none;
+  display: inline-grid;
+  place-items: center;
+  min-width: 24px;
+  height: 20px;
+  padding: 0 5px;
+  border-radius: var(--radius-sm);
+  background: var(--accent-soft);
+  color: var(--accent);
+  font-size: 10.5px;
+  font-weight: 700;
+  margin-top: 1px;
+}
+.guide-cmd-box {
+  padding: 10px 11px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--line);
+  background: var(--surface-2);
+}
+
+/* ---------- 新手使用指南 6 卡片互动模态 ---------- */
+.guide-intro {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  padding: 12px 14px;
+  border-radius: var(--radius);
+  border: 1px solid var(--line-2);
+  background: linear-gradient(120deg, var(--accent-soft), var(--accent-2-soft));
+}
+.guide-intro-icon {
+  width: 40px;
+  height: 40px;
+  border-radius: var(--radius);
+  display: grid;
+  place-items: center;
+  background: var(--accent);
+  color: var(--on-accent);
+  flex: none;
+}
+.guide-intro-title {
+  font-family: var(--font-display);
+  font-size: 14px;
+  font-weight: 700;
+  color: var(--text);
+  margin-bottom: 2px;
+}
+.guide-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 12px;
+}
+.guide-card {
+  position: relative;
+  display: flex;
+  flex-direction: column;
+  gap: 9px;
+  padding: 14px;
+  border-radius: var(--radius-lg);
+  border: 1px solid var(--line);
+  background: var(--surface-2);
+  transition: transform var(--dur) var(--ease-out), border-color var(--dur), box-shadow var(--dur);
+  min-width: 0;
+}
+.guide-card:hover {
+  transform: translateY(-2px);
+  border-color: var(--line-2);
+  box-shadow: var(--shadow);
+}
+.guide-card-top {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  position: relative;
+}
+.guide-no {
+  position: absolute;
+  top: -2px;
+  right: 0;
+  font-size: 11px;
+  font-weight: 700;
+  letter-spacing: .08em;
+  color: var(--accent);
+  opacity: .85;
+}
+.guide-tag {
+  font-family: var(--font-mono);
+  font-size: 10.5px;
+  color: var(--text-3);
+  letter-spacing: .04em;
+}
+.guide-card-title {
+  margin: 2px 0 0;
+  font-family: var(--font-display);
+  font-size: 14.5px;
+  font-weight: 700;
+  color: var(--text);
+  padding-right: 26px;
+}
+.guide-card-desc {
+  margin: 0;
+  font-size: 12.5px;
+  line-height: 1.58;
+  color: var(--text-2);
+}
+.guide-card-foot {
+  margin-top: auto;
+  padding-top: 8px;
+  border-top: 1px dashed var(--line);
+  display: flex;
+  justify-content: flex-end;
+}
+.guide-shortcuts {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px 14px;
+  padding: 9px 12px;
+  border-radius: var(--radius);
+  border: 1px solid var(--line);
+  background: var(--surface-2);
+  font-size: 12px;
+  color: var(--text-2);
+}
+.guide-shortcuts > span {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+}
+@media (max-width: 720px) {
+  .guide-grid { grid-template-columns: minmax(0, 1fr); }
+}

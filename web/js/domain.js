@@ -188,22 +188,47 @@ export function pick(obj, ...keys) {
   return undefined;
 }
 
+/** 净文本化：剥离不可见控制符、双向排版劫持符与外源偶发 HTML 标签，杜绝破坏前端排版 */
+export function sanitizeText(v, maxLen = 240) {
+  if (v === undefined || v === null) return '';
+  const raw = String(v)
+    // 移除 ASCII 控制符与 Unicode 双向文字覆写控制符
+    .replace(/[\u0000-\u001F\u007F\u202A-\u202E\u2066-\u2069]/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+  if (!raw) return '';
+  // 若外源误返 HTML 片段，剥离成对或孤立标签外壳但保留可读文本；剥离后若为空则回退原纯文本（由 esc() 转义显示）
+  const stripped = raw.replace(/<\/?[a-zA-Z][\w:-]*(?:\s+[^<>]*)?\/?>/g, ' ').replace(/\s+/g, ' ').trim();
+  const clean = stripped || raw;
+  return clean.length > maxLen ? `${clean.slice(0, maxLen)}…` : clean;
+}
+
+/** 仅允许合法的 http / https 分享链接用于 <a href>，拦截 javascript: / data: 等危险协议 */
+export function safeHttpUrl(raw) {
+  const s = String(raw || '').replace(/[\u0000-\u001F\u007F\s]+/g, '').trim();
+  if (!/^https?:\/\/[^\s<>"]+$/i.test(s)) return '';
+  return s;
+}
+
 /** 规整搜索结果 */
 export function normResult(r, i) {
-  const url = pick(r, 'url', 'shareUrl', 'share_url', 'link', 'href') || '';
-  const provider = pick(r, 'provider', 'pan', 'cloud', 'cloudType', 'cloud_type', 'netdisk', 'type') || guessPanFromUrl(url);
+  const rawUrl = String(pick(r, 'url', 'shareUrl', 'share_url', 'link', 'href') || '').trim();
+  const url = safeHttpUrl(rawUrl);
+  const provider = pick(r, 'provider', 'pan', 'cloud', 'cloudType', 'cloud_type', 'netdisk', 'type') || guessPanFromUrl(url || rawUrl);
+  const title = sanitizeText(pick(r, 'title', 'name', 'note', 'fileName'), 220) || '未命名资源';
   return {
     raw: r,
-    id: String(pick(r, 'id', 'resultId', 'uid') ?? `${i}-${url}`),
-    title: String(pick(r, 'title', 'name', 'note', 'fileName') || '未命名资源'),
+    id: String(pick(r, 'id', 'resultId', 'uid') ?? `${i}-${url || rawUrl}`),
+    title,
     url,
-    password: pick(r, 'password', 'pwd', 'code', 'extractCode', 'passcode') || '',
+    rawUrl,
+    password: sanitizeText(pick(r, 'password', 'pwd', 'code', 'extractCode', 'passcode', 'passCode') || '', 24),
     provider: panId(provider),
     category: pick(r, 'category', 'cat', 'kind') || 'other',
     size: pick(r, 'sizeBytes', 'bytes', 'size'),
-    sizeText: pick(r, 'sizeText', 'size_text') || '',
-    source: pick(r, 'source', 'sourceName', 'source_name', 'origin', 'channel') || '',
-    time: pick(r, 'datetime', 'publishedAt', 'updatedAt', 'time', 'date'),
+    sizeText: sanitizeText(pick(r, 'sizeText', 'size_text') || '', 40),
+    source: sanitizeText(pick(r, 'source', 'sourceName', 'source_name', 'origin', 'channel') || '', 60),
+    time: sanitizeText(pick(r, 'datetime', 'publishedAt', 'updatedAt', 'time', 'date') || '', 40),
     status: pick(r, 'checkStatus', 'linkStatus', 'status', 'check.status', 'health') ?? (r && r.alive === true ? 'alive' : r && r.alive === false ? 'dead' : undefined),
     blocked: Boolean(pick(r, 'blocked', 'filtered')),
   };
