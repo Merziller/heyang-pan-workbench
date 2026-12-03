@@ -1,0 +1,44 @@
+# 禾杨云盘工坊 · 形态 4：群晖 Synology / 威联通 QNAP / 飞牛 fnOS NAS 部署
+# Copyright (c) 2026 绍兴市柯桥区禾杨智绘软件开发工作室（禾杨智绘） & Merziller（子墨）
+#
+# 使用方式：
+#   1. 在 NAS 上准备两个共享目录，例如：
+#      - 宿主机热文件夹（往里拖课件/PPT/软件/视频即自动清洗并多盘分发）：./nas-data/inbox
+#      - 宿主机资料库与加密保险箱持久化目录：./nas-data/vault
+#   2. 如需 rclone 冷备 Google Drive，可将 rclone 配置目录挂载至 /root/.config/rclone
+#   3. 群晖 Container Manager / 飞牛 Docker Compose 直接导入本文件，设置强口令 PAN_ACCESS_TOKEN 后启动！
+
+services:
+  heyang-pan-nas:
+    build:
+      context: ../..
+      dockerfile: deploy/server/Dockerfile
+    image: heyang-pan-workbench:latest
+    container_name: heyang-pan-workbench-nas
+    restart: unless-stopped
+    ports:
+      - "${PORT:-43120}:43120"
+    environment:
+      HOST: "0.0.0.0"
+      PORT: "43120"
+      TZ: "Asia/Shanghai"
+      PAN_DEPLOY_MODE: "nas"
+      # NAS 局域网/反代场景强制鉴权并关闭本机个人私密隔舱
+      PAN_ACCESS_TOKEN: "${PAN_ACCESS_TOKEN:?请先设置 PAN_ACCESS_TOKEN 保护 NAS 工作台}"
+      PAN_DISABLE_ISOLATION: "1"
+      PAN_DATA_DIR: "/data/vault"
+      PAN_HOT_FOLDER: "/data/inbox"
+      PAN_MASTER_KEY: "${PAN_MASTER_KEY:-}"
+    volumes:
+      # 热文件夹：拖入本地文件后由工坊自动扫描、清洗广告、压合与多盘分发
+      - "${NAS_INBOX_DIR:-./nas-data/inbox}:/data/inbox"
+      # 数据保险箱：SQLite 资料库、任务历史与 AES-256-GCM 加密主密钥
+      - "${NAS_VAULT_DIR:-./nas-data/vault}:/data/vault"
+      # 可选：挂载宿主机 rclone 配置以启用 Google Drive 大空间冷备
+      # - "${NAS_RCLONE_DIR:-./nas-data/rclone}:/root/.config/rclone:ro"
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://127.0.0.1:43120/api/health"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 12s

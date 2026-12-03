@@ -1,0 +1,451 @@
+/**
+ * 禾杨云盘工坊 · 真 AI Agent 领航驾驶舱
+ * 实时呈现 SSE agent.event：思考中 → 调用真实工具（工具名 + 入参）→ 工具真实回执（可折叠）→ 最终回复
+ * 执行完成后自动刷新左侧工作舱数据。
+ */
+import { get, post, del, asList } from './api.js';
+import { icon } from './icons.js';
+import { esc, toast, toastError, openModal, copyText } from './ui.js';
+import { pick, fmtRel, uid } from './domain.js';
+import { persist } from './store.js';
+
+const QUICK = [
+  { icon: 'activity', text: '巡检全部网盘空间与死链' },
+  { icon: 'search', text: '搜 Python 自动化课件并测活' },
+  { icon: 'broom', text: '清理临时转存区' },
+  { icon: 'flame', text: '开启热文件夹边传边删循环腾空间' },
+  { icon: 'upload', text: '扫描下载目录并上传夸克+Google冷备后清本地' },
+  { icon: 'wand', text: '为资料库最新 5 份资料生成多盘推广文案' },
+];
+
+const TOOL_NAME = {
+  search_resources: '全网搜盘检索',
+  check_links: '免登录批量测活',
+  relay_to_pool: '号池转存换链',
+  scan_local_folder: '扫描本地目录',
+  ingest_local_upload: '本地加工上传',
+  merge_video_series: '多集视频合成',
+  list_library: '查询资料库',
+  check_library_health: '资料库健康巡检',
+  generate_promo_copy: '生成推广文案',
+  pool_overview: '号池总览',
+  cleanup_temp_space: '清理临时转存区',
+  toggle_hotfolder: '热文件夹开关',
+  set_local_cleanup_policy: '本地删源策略',
+  watch_and_cycle_folder: '边传边删循环接管',
+};
+
+/** 极简 Markdown（先转义后渲染，安全） */
+function mdLite(src) {
+  const text = String(src || '');
+  const blocks = text.split(/```/);
+  return blocks.map((part, i) => {
+    if (i % 2 === 1) {
+      const body = part.replace(/^[a-zA-Z0-9_-]*\n/, '');
+      return `<pre class="code">${esc(body.replace(/\n$/, ''))}</pre>`;
+    }
+    // 剥离模型偶发输出的伪 HTML 标签（如 <badge>、<escape>），仅保留文字
+    const lines = esc(part.replace(/<\/?[a-zA-Z][\w-]*(?:\s[^<>]*)?>/g, '')).split(/\n/);
+    let html = '';
+    let list = null;
+    let tableRows = [];
+    const inline = (s) => s
+      .replace(/`([^`]+)`/g, '<code>$1</code>')
+      .replace(/\*\*([^*]+)\*\*/g, '<b>$1</b>')
+      .replace(/\[([^\]]+)\]\((https?:\/\/[^\s)]+)\)/g, '<a href="$2" target="_blank" rel="noopener noreferrer">$1</a>')
+      .replace(/(^|[\s（(])(https?:\/\/[^\s<）)]+)/g, '$1<a href="$2" target="_blank" rel="noopener noreferrer">$2</a>');
+    const flushTable = () => {
+      if (!tableRows.length) return;
+      const cells = (row) => row.replace(/^\|/, '').replace(/\|$/, '').split('|').map((c) => c.trim());
+      const head = cells(tableRows[0]);
+      const hasSep = tableRows.length > 1 && /^[\s|:-]+$/.test(tableRows[1]);
+      const body = (hasSep ? tableRows.slice(2) : tableRows.slice(1)).map(cells);
+      html += `<div class="tbl-wrap md-tbl"><table class="tbl"><thead><tr>${head.map((c) => `<th>${inline(c)}</th>`).join('')}</tr></thead>${body.length ? `<tbody>${body.map((r) => `<tr>${r.map((c) => `<td>${inline(c)}</td>`).join('')}</tr>`).join('')}</tbody>` : ''}</table></div>`;
+      tableRows = [];
+    };
+    for (const raw of lines) {
+      const line = raw.trimEnd();
+      if (/^\|.+\|$/.test(line.trim())) {
+        if (list) { html += `</${list}>`; list = null; }
+        tableRows.push(line.trim());
+        continue;
+      }
+      flushTable();
+      const ul = line.match(/^\s*[-*•]\s+(.*)$/);
+      const ol = line.match(/^\s*\d+[.)、]\s+(.*)$/);
+      const h = line.match(/^#{1,4}\s+(.*)$/);
+      if (ul || ol) {
+        const tag = ul ? 'ul' : 'ol';
+        if (list !== tag) { if (list) html += `</${list}>`; html += `<${tag}>`; list = tag; }
+        html += `<li>${inline((ul || ol)[1])}</li>`;
+        continue;
+      }
+      if (list) { html += `</${list}>`; list = null; }
+      if (h) html += `<div class="md-h">${inline(h[1])}</div>`;
+      else if (line.trim()) html += `<p>${inline(line)}</p>`;
+    }
+    flushTable();
+    if (list) html += `</${list}>`;
+    return html;
+  }).join('');
+}
+
+function stringify(v, max = 4000) {
+  if (v === undefined) return '';
+  let s;
+  try { s = typeof v === 'string' ? v : JSON.stringify(v, null, 2); } catch { s = String(v); }
+  return s.length > max ? `${s.slice(0, max)}\n…（已截断）` : s;
+}
+
+function normType(raw) {
+  const t = String(raw || '').toLowerCase();
+  if (/think|reason|plan/.test(t)) return 'thinking';
+  if (/tool_?call|call|invoke|action/.test(t) && !/result/.test(t)) return 'tool_call';
+  if (/result|observation|tool_?output|tool_?response/.test(t)) return 'tool_result';
+  if (/answer|final|reply|message|assistant|content/.test(t)) return 'answer';
+  if (/error|fail/.test(t)) return 'error';
+  if (/done|end|complete|finish/.test(t)) return 'done';
+  if (/start|begin/.test(t)) return 'start';
+  return t || 'info';
+}
+
+/** 规整 agent.event */
+function normEvent(d) {
+  const type = normType(pick(d, 'type', 'kind', 'event', 'phase', 'stage'));
+  return {
+    key: String(pick(d, 'id', 'eventId', 'seq') ?? ''),
+    type,
+    sessionId: pick(d, 'sessionId', 'session_id', 'session.id'),
+    runId: pick(d, 'runId', 'run_id', 'turnId'),
+    tool: pick(d, 'tool', 'toolName', 'name', 'function', 'tool.name', 'call.name'),
+    args: pick(d, 'args', 'arguments', 'input', 'params', 'tool.args', 'call.arguments'),
+    result: pick(d, 'result', 'output', 'observation', 'data', 'response'),
+    ok: d.ok !== false && !d.error && !(d.result && typeof d.result === 'object' && d.result.ok === false),
+    summary: pick(d, 'summary', 'brief'),
+    text: pick(d, 'content', 'text', 'message', 'answer', 'delta', 'thought', 'error'),
+    ms: pick(d, 'durationMs', 'elapsedMs', 'latencyMs'),
+    model: pick(d, 'model'),
+    isDelta: d.delta !== undefined && d.content === undefined && d.answer === undefined,
+  };
+}
+
+export function mountCockpit(el, ctx) {
+  let sessionId = persist.get('heyang-pan.agentSession', '') || '';
+  let turns = [];
+  let running = false;
+  let current = null;
+  let config = null;
+  const api = { running: false };
+
+  el.innerHTML = `
+    <div class="ck-head">
+      <div class="ck-title">
+        <span class="ck-mark">${icon('agent')}</span>
+        <div style="min-width:0">
+          <div class="ck-name">AI 领航驾驶舱</div>
+          <div class="ck-model" data-model><span class="led"></span>正在探测模型…</div>
+        </div>
+      </div>
+      <div class="ck-actions">
+        <button class="icon-btn sm bare" data-ck="new" title="新对话" aria-label="新对话">${icon('plus', 'sm')}</button>
+        <button class="icon-btn sm bare" data-ck="history" title="历史会话" aria-label="历史会话">${icon('clock', 'sm')}</button>
+        <button class="icon-btn sm bare" data-ck="settings" title="模型配置" aria-label="模型配置">${icon('sliders', 'sm')}</button>
+        <button class="icon-btn sm bare hide-mobile" data-ck="full" title="全屏 / 还原" aria-label="全屏 / 还原">${icon('maximize', 'sm')}</button>
+        <button class="icon-btn sm bare" data-ck="close" title="收起驾驶舱" aria-label="收起驾驶舱">${icon('panelClose', 'sm')}</button>
+      </div>
+    </div>
+    <div class="ck-quick" data-quick>
+      ${QUICK.map((q) => `<button type="button" class="chip" data-quick-text="${esc(q.text)}">${icon(q.icon)}${esc(q.text)}</button>`).join('')}
+    </div>
+    <div class="ck-stream" data-stream aria-live="polite"></div>
+    <form class="ck-composer" data-composer>
+      <textarea name="msg" rows="1" placeholder="下达指令，如：搜 Excel 函数课件并测活" aria-label="指令输入"></textarea>
+      <button type="submit" class="btn primary ck-send" aria-label="发送">${icon('send', 'sm')}</button>
+    </form>
+    <div class="ck-foot muted tiny">Agent 只调用工坊真实工具；私密隔舱数据绝不经由 Agent 外发</div>`;
+
+  const streamEl = el.querySelector('[data-stream]');
+  const ta = el.querySelector('textarea[name=msg]');
+  const sendBtn = el.querySelector('.ck-send');
+
+  /* ---------- 模型信息 ---------- */
+  async function loadConfig() {
+    const m = el.querySelector('[data-model]');
+    try {
+      const r = await get('/agent/config');
+      config = (r && r.config) || r || {};
+      const base = String(pick(config, 'baseUrl', 'base_url') || '');
+      const provider = pick(config, 'providerPreset', 'provider') || (base.includes('3425') ? 'magpie' : '');
+      const preset = asList(config, 'presets').find((p) => p.id === provider);
+      const model = pick(config, 'model', 'activeModel', 'resolvedModel') || (preset && preset.defaultModel) || '自动选择';
+      const label = provider === 'magpie' || base.includes(':3425') ? 'Magpie :3425' : provider === 'heyangai' ? '禾杨 AI 网关' : provider === 'byok' ? '自带密钥' : base.replace(/^https?:\/\//, '').slice(0, 28);
+      let conn = pick(config, 'connected', 'online', 'reachable', 'status.ok');
+      if (conn === undefined) {
+        get('/agent/probe', undefined, { timeout: 15000, allowFail: true }).then((r) => {
+          const ok = r && r.ok !== false;
+          const led = m.querySelector('.led');
+          if (led) led.className = `led ${ok ? 'on' : 'warn'}`;
+          const live = pick(r, 'model', 'activeModel', 'resolvedModel');
+          if (ok && live) m.querySelector('.ellipsis').textContent = `${live} · ${label}`;
+          m.title = ok ? '模型已连通' : (pick(r, 'message') || '模型暂未连通，可在号池节点页调整配置');
+        }).catch(() => {});
+      }
+      m.innerHTML = `<span class="led ${conn === false ? 'warn' : 'on'}"></span><span class="ellipsis">${esc(model)} · ${esc(label)}</span>`;
+      m.title = conn === false ? '模型暂未连通，可在号池节点页调整配置' : '模型已就绪';
+    } catch {
+      m.innerHTML = `<span class="led off"></span><span>引擎离线 · 默认 Magpie :3425</span>`;
+    }
+  }
+
+  /* ---------- 渲染 ---------- */
+  function welcome() {
+    return `<div class="ck-welcome">
+      <div class="ck-welcome-mark">${icon('bot', 'xl')}</div>
+      <div class="ck-welcome-title">领航调度官待命</div>
+      <div class="muted small">我能直接调用工坊的真实工具：多源搜盘、批量测活、号池转存换链、本地扫描加工上传、视频合成、资料库巡检补链、推广文案生成、临时区清理与热文件夹接管。</div>
+    </div>`;
+  }
+
+  function stepHtml(s) {
+    const time = s.ms ? `<span class="mono">${(Number(s.ms) / 1000).toFixed(1)}s</span>` : '';
+    if (s.type === 'thinking') {
+      return `<div class="tl-item thinking"><span class="tl-dot"></span><div class="tl-body"><div class="tl-head">${icon('brain', 'sm')}思考${time}</div>${s.text ? `<div class="tl-text">${esc(stringify(s.text, 1200))}</div>` : ''}</div></div>`;
+    }
+    if (s.type === 'tool_call') {
+      const args = s.args && typeof s.args === 'object' ? Object.entries(s.args).slice(0, 6) : [];
+      return `<div class="tl-item tool"><span class="tl-dot"></span><div class="tl-body">
+        <div class="tl-head">${icon('tool', 'sm')}调用工具 <code>${esc(s.tool || 'tool')}</code><span class="muted">${esc(TOOL_NAME[s.tool] || '')}</span></div>
+        ${args.length ? `<div class="tl-args">${args.map(([k, v]) => `<span class="tl-arg"><b>${esc(k)}</b>${esc(stringify(v, 80).replace(/\s+/g, ' '))}</span>`).join('')}</div>` : s.args ? `<div class="tl-text mono">${esc(stringify(s.args, 300))}</div>` : ''}
+      </div></div>`;
+    }
+    if (s.type === 'tool_result') {
+      const summary = s.summary || (typeof s.result === 'string' ? s.result.slice(0, 140) : summarize(s.result));
+      return `<div class="tl-item result ${s.ok ? '' : 'bad'}"><span class="tl-dot"></span><div class="tl-body">
+        <div class="tl-head">${icon(s.ok ? 'okCircle' : 'xCircle', 'sm')}工具回执${s.tool ? ` <code>${esc(s.tool)}</code>` : ''}${time}</div>
+        ${summary ? `<div class="tl-text">${esc(summary)}</div>` : ''}
+        ${s.result !== undefined ? `<details class="tl-details"><summary>查看原始回执</summary><pre class="code">${esc(stringify(s.result))}</pre></details>` : ''}
+      </div></div>`;
+    }
+    if (s.type === 'error') {
+      return `<div class="tl-item result bad"><span class="tl-dot"></span><div class="tl-body"><div class="tl-head">${icon('alert', 'sm')}执行异常</div><div class="tl-text">${esc(stringify(s.text, 600))}</div></div></div>`;
+    }
+    return '';
+  }
+
+  function summarize(r) {
+    if (!r || typeof r !== 'object') return r === undefined ? '' : String(r);
+    if (r.message && typeof r.message === 'string') return r.message;
+    const parts = [];
+    for (const k of ['total', 'count', 'checked', 'alive', 'dead', 'filteredOutCount', 'deletedCount', 'healedCount']) {
+      if (typeof r[k] === 'number') parts.push(`${k} ${r[k]}`);
+    }
+    for (const k of ['items', 'results', 'accounts', 'providers']) {
+      if (Array.isArray(r[k])) parts.push(`${r[k].length} 条${k === 'items' ? '结果' : k === 'accounts' ? '账号' : k === 'providers' ? '网盘' : '回执'}`);
+    }
+    if (r.ok === false) parts.unshift('未成功');
+    return parts.join(' · ');
+  }
+
+  function turnHtml(t) {
+    return `<div class="turn" data-turn="${esc(t.id)}">
+      <div class="msg user"><div class="bubble">${esc(t.user)}</div></div>
+      ${t.steps.length || t.status === 'running' ? `<div class="tl">${t.steps.map(stepHtml).join('')}${t.status === 'running' && !t.answer ? `<div class="tl-item live"><span class="tl-dot"></span><div class="tl-body"><div class="tl-head">${icon('radar', 'sm')}${t.steps.length ? '继续执行' : '思考中'}<span class="typing"><i></i><i></i><i></i></span></div></div></div>` : ''}</div>` : ''}
+      ${t.answer ? `<div class="msg agent"><div class="bubble md">${mdLite(t.answer)}</div><div class="msg-ops"><button class="icon-btn sm bare" data-copy-turn="${esc(t.id)}" title="复制回复" aria-label="复制回复">${icon('copy', 'sm')}</button></div></div>` : ''}
+      ${t.status === 'error' && !t.answer ? `<div class="msg agent"><div class="bubble err">${icon('alert', 'sm')} ${esc(t.error || '执行失败')}</div></div>` : ''}
+    </div>`;
+  }
+
+  function render(scroll = true) {
+    streamEl.innerHTML = turns.length ? turns.map(turnHtml).join('') : welcome();
+    if (scroll) streamEl.scrollTop = streamEl.scrollHeight;
+  }
+
+  function renderTurn(t) {
+    const node = streamEl.querySelector(`[data-turn="${CSS.escape(t.id)}"]`);
+    const nearBottom = streamEl.scrollHeight - streamEl.scrollTop - streamEl.clientHeight < 120;
+    if (!node) { render(); return; }
+    node.outerHTML = turnHtml(t);
+    if (nearBottom) streamEl.scrollTop = streamEl.scrollHeight;
+  }
+
+  function setRunning(v) {
+    running = v;
+    api.running = v;
+    sendBtn.disabled = v;
+    el.classList.toggle('running', v);
+    ctx.onRunning && ctx.onRunning(v);
+  }
+
+  /* ---------- 事件流 ---------- */
+  function addStep(t, ev) {
+    if (ev.key && t.seen.has(ev.key)) return;
+    if (ev.key) t.seen.add(ev.key);
+    if (ev.type === 'answer') {
+      // 支持增量 delta 与整段答案
+      if (ev.text) t.answer = ev.isDelta ? t.answer + String(ev.text) : String(ev.text);
+      return;
+    }
+    if (ev.type === 'done') { finish(t); return; }
+    if (ev.type === 'start' || ev.type === 'info') return;
+    if (ev.type === 'thinking') {
+      const last = t.steps[t.steps.length - 1];
+      if (last && last.type === 'thinking' && !ev.key && ev.text && last.text && String(ev.text).startsWith(String(last.text))) { last.text = ev.text; return; }
+    }
+    t.steps.push(ev);
+  }
+
+  function onAgentEvent(d) {
+    const ev = normEvent(d || {});
+    let t = current;
+    if (ev.sessionId && sessionId && ev.sessionId !== sessionId && (!t || t.sessionId !== ev.sessionId)) return;
+    if (!t) return;
+    if (ev.sessionId && !sessionId) { sessionId = ev.sessionId; persist.set('heyang-pan.agentSession', sessionId); }
+    t.sseCount++;
+    addStep(t, ev);
+    if (ev.type === 'error' && !t.answer) t.error = String(ev.text || '执行失败');
+    renderTurn(t);
+  }
+
+  function finish(t) {
+    if (t.status !== 'running') return;
+    t.status = t.error && !t.answer ? 'error' : 'done';
+    current = null;
+    setRunning(false);
+    renderTurn(t);
+    ctx.onFinished && ctx.onFinished();
+  }
+
+  async function send(text) {
+    const msg = String(text || '').trim();
+    if (!msg) return;
+    if (running) { toast('Agent 正在执行', '请等待当前指令完成', 'warn'); return; }
+    const t = { id: uid(), user: msg, steps: [], answer: '', status: 'running', seen: new Set(), sseCount: 0, sessionId };
+    turns.push(t);
+    current = t;
+    setRunning(true);
+    render();
+    ctx.pulse && ctx.pulse({ kind: 'agent', strength: 2 });
+    try {
+      const res = await post('/agent/chat', { message: msg, sessionId: sessionId || undefined, stream: true }, { timeout: 600000 });
+      const sid = pick(res, 'sessionId', 'session_id', 'session.id');
+      if (sid) { sessionId = sid; t.sessionId = sid; persist.set('heyang-pan.agentSession', sid); }
+      // SSE 未送达时，用响应体中的步骤补全时间轴
+      const steps = asList(res, 'events', 'steps', 'trace', 'timeline');
+      if (steps.length && t.steps.length === 0) steps.forEach((s) => addStep(t, normEvent(s)));
+      const answer = pick(res, 'answer', 'reply', 'content', 'message.content', 'final', 'text');
+      if (answer && !t.answer) t.answer = typeof answer === 'string' ? answer : stringify(answer);
+      if (res && res.ok === false && !t.answer) t.error = pick(res, 'message', 'error') || '执行失败';
+    } catch (err) {
+      t.error = err.message;
+      if (!t.answer) toastError(err, 'Agent 执行失败');
+    }
+    // 留出窗口接收迟到的 SSE 事件
+    setTimeout(() => finish(t), t.answer ? 250 : 900);
+  }
+
+  /* ---------- 历史会话 ---------- */
+  async function openHistory() {
+    let list = [];
+    try { list = asList(await get('/agent/sessions'), 'sessions'); } catch (err) { toastError(err, '读取历史会话失败'); return; }
+    openModal({
+      title: '历史会话',
+      icon: 'clock',
+      body: list.length ? `<div class="list">${list.map((s) => `<div class="list-row" data-sid="${esc(s.id)}">
+        <div class="file-ico">${icon('chat')}</div>
+        <div style="min-width:0"><div class="row-title">${esc(pick(s, 'title', 'summary', 'firstMessage') || '未命名会话')}</div><div class="row-meta"><span>${esc(fmtRel(pick(s, 'updatedAt', 'updated_at', 'createdAt')))}</span>${pick(s, 'messageCount') ? `<span>${esc(s.messageCount)} 条消息</span>` : ''}${s.id === sessionId ? '<span class="badge plain accent">当前</span>' : ''}</div></div>
+        <div class="row-side"><button class="btn xs" data-open-sid="${esc(s.id)}">继续</button><button class="icon-btn sm bare" data-del-sid="${esc(s.id)}" title="删除" aria-label="删除">${icon('trash', 'sm')}</button></div>
+      </div>`).join('')}</div>` : '<div class="empty"><div class="empty-title">暂无历史会话</div></div>',
+      onMount: (m, close) => {
+        m.addEventListener('click', async (e) => {
+          const o = e.target.closest('[data-open-sid]');
+          const d = e.target.closest('[data-del-sid]');
+          if (o) {
+            let s = list.find((x) => String(x.id) === o.dataset.openSid);
+            try { const full = await get(`/agent/sessions/${encodeURIComponent(o.dataset.openSid)}`); s = (full && full.session) || full || s; } catch { /* 使用列表数据 */ }
+            sessionId = o.dataset.openSid;
+            persist.set('heyang-pan.agentSession', sessionId);
+            turns = [];
+            const msgs = asList(s, 'messages');
+            let pending = null;
+            for (const mm of msgs) {
+              const role = pick(mm, 'role');
+              const content = pick(mm, 'content', 'text') || '';
+              if (role === 'user') { pending = { id: uid(), user: String(content), steps: [], answer: '', status: 'done', seen: new Set(), sseCount: 0 }; turns.push(pending); }
+              else if (role === 'assistant' && pending && content) pending.answer = String(content);
+            }
+            render();
+            close();
+            toast('已切换会话', pick(s, 'title') || '', 'ok', 1600);
+          }
+          if (d) {
+            try {
+              await del(`/agent/sessions/${encodeURIComponent(d.dataset.delSid)}`);
+              if (d.dataset.delSid === sessionId) newSession();
+              d.closest('.list-row').remove();
+            } catch (err) { toastError(err); }
+          }
+        });
+      },
+    });
+  }
+
+  function newSession() {
+    sessionId = '';
+    persist.set('heyang-pan.agentSession', '');
+    turns = [];
+    current = null;
+    setRunning(false);
+    render();
+  }
+
+  /* ---------- 交互 ---------- */
+  el.querySelector('[data-composer]').addEventListener('submit', (e) => {
+    e.preventDefault();
+    const v = ta.value;
+    ta.value = '';
+    autosize();
+    send(v);
+  });
+  const autosize = () => { ta.style.height = 'auto'; ta.style.height = `${Math.min(160, ta.scrollHeight)}px`; };
+  ta.addEventListener('input', autosize);
+  ta.addEventListener('keydown', (e) => {
+    if (e.key === 'Enter' && !e.shiftKey && !e.isComposing) { e.preventDefault(); el.querySelector('[data-composer]').requestSubmit(); }
+  });
+  el.querySelector('[data-quick]').addEventListener('click', (e) => {
+    const b = e.target.closest('[data-quick-text]');
+    if (b) send(b.dataset.quickText);
+  });
+  el.addEventListener('click', async (e) => {
+    const b = e.target.closest('[data-ck]');
+    const c = e.target.closest('[data-copy-turn]');
+    if (c) {
+      const t = turns.find((x) => x.id === c.dataset.copyTurn);
+      if (t) { await copyText(t.answer); toast('已复制回复', '', 'ok', 1500); }
+      return;
+    }
+    if (!b) return;
+    const act = b.dataset.ck;
+    if (act === 'new') newSession();
+    if (act === 'history') openHistory();
+    if (act === 'settings') ctx.navigate('pool');
+    if (act === 'full') ctx.toggleFull();
+    if (act === 'close') ctx.close();
+  });
+
+  ctx.bus.on('sse', ({ type, data }) => { if (type === 'agent.event') onAgentEvent(data); });
+  ctx.bus.on('agent:config', loadConfig);
+  ctx.bus.on('cockpit:layout', ({ full }) => {
+    const fb = el.querySelector('[data-ck="full"]');
+    if (fb) fb.innerHTML = icon(full ? 'minimize' : 'maximize', 'sm');
+  });
+
+  render();
+  loadConfig();
+
+  Object.assign(api, {
+    send,
+    focus() { ta.focus({ preventScroll: true }); },
+    reload() { loadConfig(); },
+  });
+  return api;
+}

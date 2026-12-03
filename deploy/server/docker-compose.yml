@@ -1,0 +1,46 @@
+# 禾杨云盘工坊 · 形态 3：云服务器 / VPS 生产部署 (Docker Compose)
+# Copyright (c) 2026 绍兴市柯桥区禾杨智绘软件开发工作室（禾杨智绘） & Merziller（子墨）
+#
+# 启动前请先在同目录或项目根创建 .env 文件并设置强口令：
+#   PAN_ACCESS_TOKEN=请替换为至少32位随机高强度令牌
+#   PAN_MASTER_KEY=请替换为32字节十六进制加密主密钥(可选，不填则持久化在卷内)
+# 启动命令：
+#   docker compose -f deploy/server/docker-compose.yml up -d --build
+
+services:
+  heyang-pan-workbench:
+    build:
+      context: ../..
+      dockerfile: deploy/server/Dockerfile
+    image: heyang-pan-workbench:latest
+    container_name: heyang-pan-workbench-server
+    restart: unless-stopped
+    ports:
+      - "${PAN_PUBLISH_ADDR:-127.0.0.1}:${PORT:-43120}:43120"
+    environment:
+      HOST: "0.0.0.0"
+      PORT: "43120"
+      TZ: "Asia/Shanghai"
+      # 服务器形态强制开启访问令牌鉴权（未设置时拒绝启动，杜绝公网裸奔）
+      PAN_ACCESS_TOKEN: "${PAN_ACCESS_TOKEN:?请先设置强口令环境变量 PAN_ACCESS_TOKEN 后再部署云服务器}"
+      # 服务器形态强制关闭本机四重私密隔离舱（私密舱仅限本机 127.0.0.1 个人设备使用）
+      PAN_DEPLOY_MODE: "server"
+      PAN_DISABLE_ISOLATION: "1"
+      PAN_DATA_DIR: "/data/vault"
+      PAN_HOT_FOLDER: "/data/inbox"
+      PAN_MASTER_KEY: "${PAN_MASTER_KEY:-}"
+    volumes:
+      - pan_vault_data:/data/vault
+      - pan_inbox_data:/data/inbox
+    security_opt:
+      - no-new-privileges:true
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://127.0.0.1:43120/api/health"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 12s
+
+volumes:
+  pan_vault_data:
+  pan_inbox_data:

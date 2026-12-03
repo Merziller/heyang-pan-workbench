@@ -1,0 +1,39 @@
+# 运行时数据与加密保险箱（绝不入仓）
+data/
+*.db
+*.db-wal
+*.db-shm
+*.sqlite
+*.sqlite3
+.vault.key
+vault.key
+.pan-vault*
+
+# 环境变量与本地密钥
+.env
+.env.*
+!.env.example
+rclone.conf
+*.cookie
+*.token
+secrets/
+
+# 临时文件、工作缓存与日志
+.tmp/
+tmp/
+logs/
+*.log
+*.pid
+inbox/
+staging/
+exports/
+
+# 依赖与构建缓存
+node_modules/
+.DS_Store
+Thumbs.db
+desktop.ini
+*.swp
+*.swo
+.vscode/
+.idea/

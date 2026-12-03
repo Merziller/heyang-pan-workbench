@@ -1,0 +1,296 @@
+/* =====================================================================
+   禾杨云盘工坊 · 设计令牌
+   三套世界观皮肤（orbital / depot / prism）× 明暗双境（dark / light）
+   Copyright © 2026 绍兴市柯桥区禾杨智绘软件开发工作室（禾杨智绘） & Merziller（子墨）
+   ===================================================================== */
+
+:root {
+  --font-cjk: "PingFang SC", "HarmonyOS Sans SC", "MiSans", "Microsoft YaHei UI", "Microsoft YaHei", "Noto Sans CJK SC", "Source Han Sans SC", sans-serif;
+  --font-mono: "JetBrains Mono", "Cascadia Mono", "SF Mono", "Consolas", "Menlo", monospace, var(--font-cjk);
+  --icon-stroke: 1.65px;
+  --ease-out: cubic-bezier(.2, .8, .2, 1);
+  --ease-spring: cubic-bezier(.34, 1.4, .5, 1);
+  --dur-fast: 140ms;
+  --dur: 240ms;
+  --dur-slow: 480ms;
+  --stage-h: 150px;
+  --band-bar-h: 60px;
+  --cockpit-w: 388px;
+  --footer-h: 30px;
+  --z-band: 20;
+  --z-dock: 40;
+  --z-cockpit-full: 70;
+  --z-modal: 90;
+  --z-toast: 100;
+}
+
+/* ---------------------------------------------------------------------
+   皮肤 A · 轨道云港 Orbital Cloudport（精密航电调度塔台）
+   --------------------------------------------------------------------- */
+:root[data-skin="orbital"] {
+  --font-display: "Bahnschrift", "DIN Alternate", "D-DIN", "Segoe UI Variable Display", "Segoe UI", var(--font-cjk);
+  --font-body: "Segoe UI Variable Text", "Segoe UI", "Inter", system-ui, var(--font-cjk);
+  --radius-lg: 10px;
+  --radius: 7px;
+  --radius-sm: 4px;
+  --radius-pill: 6px;
+  --tracking-display: .04em;
+  --blur: 14px;
+  --cut: 0px;
+}
+:root[data-skin="orbital"][data-theme="dark"] {
+  color-scheme: dark;
+  --bg: #060B12;
+  --bg-deep: #03070C;
+  --surface: rgba(11, 21, 34, .82);
+  --surface-2: rgba(16, 30, 47, .9);
+  --surface-solid: #0B1522;
+  --surface-hover: rgba(0, 229, 255, .06);
+  --input-bg: rgba(3, 9, 16, .72);
+  --line: rgba(120, 190, 230, .14);
+  --line-2: rgba(0, 229, 255, .32);
+  --text: #E3F2FA;
+  --text-2: #9DB6C8;
+  --text-3: #5F7A8E;
+  --accent: #00E5FF;
+  --accent-2: #10F29A;
+  --accent-soft: rgba(0, 229, 255, .12);
+  --accent-2-soft: rgba(16, 242, 154, .12);
+  --on-accent: #01141A;
+  --warn: #FF8A2B;
+  --warn-soft: rgba(255, 138, 43, .14);
+  --danger: #FF4D6A;
+  --danger-soft: rgba(255, 77, 106, .14);
+  --ok: #10F29A;
+  --shadow: 0 1px 0 rgba(255, 255, 255, .03) inset, 0 10px 30px rgba(0, 0, 0, .35);
+  --shadow-lg: 0 24px 80px rgba(0, 0, 0, .6), 0 0 0 1px rgba(0, 229, 255, .12);
+  --glow: 0 0 18px rgba(0, 229, 255, .35);
+  --bg-art:
+    radial-gradient(1200px 600px at 78% -10%, rgba(0, 229, 255, .08), transparent 60%),
+    radial-gradient(900px 500px at -10% 110%, rgba(16, 242, 154, .06), transparent 60%),
+    linear-gradient(rgba(120, 190, 230, .045) 1px, transparent 1px) 0 0 / 32px 32px,
+    linear-gradient(90deg, rgba(120, 190, 230, .045) 1px, transparent 1px) 0 0 / 32px 32px;
+  --cv-bg: #04090F;
+  --cv-1: #00E5FF;
+  --cv-2: #10F29A;
+  --cv-3: #FF8A2B;
+  --cv-line: rgba(120, 190, 230, .18);
+  --cv-text: #7FA3B8;
+}
+:root[data-skin="orbital"][data-theme="light"] {
+  color-scheme: light;
+  --bg: #F3F7FB;
+  --bg-deep: #E6EEF6;
+  --surface: rgba(255, 255, 255, .86);
+  --surface-2: #F7FAFD;
+  --surface-solid: #FFFFFF;
+  --surface-hover: rgba(0, 102, 255, .05);
+  --input-bg: #FFFFFF;
+  --line: rgba(20, 50, 90, .12);
+  --line-2: rgba(0, 102, 255, .4);
+  --text: #0C1A2B;
+  --text-2: #475B72;
+  --text-3: #8496AA;
+  --accent: #0066FF;
+  --accent-2: #00A870;
+  --accent-soft: rgba(0, 102, 255, .09);
+  --accent-2-soft: rgba(0, 168, 112, .1);
+  --on-accent: #FFFFFF;
+  --warn: #E06A00;
+  --warn-soft: rgba(224, 106, 0, .1);
+  --danger: #E0213F;
+  --danger-soft: rgba(224, 33, 63, .09);
+  --ok: #00A870;
+  --shadow: 0 1px 0 #fff inset, 0 1px 2px rgba(16, 40, 70, .08), 0 6px 18px rgba(16, 40, 70, .06);
+  --shadow-lg: 0 24px 60px rgba(16, 40, 70, .18), 0 0 0 1px rgba(16, 40, 70, .06);
+  --glow: 0 0 0 3px rgba(0, 102, 255, .14);
+  --bg-art:
+    radial-gradient(1000px 500px at 80% -20%, rgba(0, 102, 255, .07), transparent 60%),
+    linear-gradient(rgba(20, 60, 110, .05) 1px, transparent 1px) 0 0 / 24px 24px,
+    linear-gradient(90deg, rgba(20, 60, 110, .05) 1px, transparent 1px) 0 0 / 24px 24px;
+  --cv-bg: #EAF1F8;
+  --cv-1: #0066FF;
+  --cv-2: #00A870;
+  --cv-3: #E06A00;
+  --cv-line: rgba(20, 60, 110, .16);
+  --cv-text: #5A6F86;
+}
+
+/* ---------------------------------------------------------------------
+   皮肤 B · 天工物流枢 Kinetic Depot（瑞士精密工业 × 自动化分拣）
+   --------------------------------------------------------------------- */
+:root[data-skin="depot"] {
+  --font-display: "Bahnschrift SemiBold Condensed", "Bahnschrift Condensed", "Arial Narrow", "Helvetica Neue", "Roboto Condensed", var(--font-cjk);
+  --font-body: "Helvetica Neue", "Arial", "Segoe UI", var(--font-cjk);
+  --radius-lg: 2px;
+  --radius: 2px;
+  --radius-sm: 1px;
+  --radius-pill: 2px;
+  --tracking-display: .02em;
+  --blur: 0px;
+  --cut: 10px;
+}
+:root[data-skin="depot"][data-theme="dark"] {
+  color-scheme: dark;
+  --bg: #101214;
+  --bg-deep: #0A0B0C;
+  --surface: #181B1F;
+  --surface-2: #1F2328;
+  --surface-solid: #181B1F;
+  --surface-hover: #22272D;
+  --input-bg: #0E1012;
+  --line: #2A2F35;
+  --line-2: #FF5A1F;
+  --text: #ECEFF4;
+  --text-2: #A7AEB8;
+  --text-3: #6B737D;
+  --accent: #FF5A1F;
+  --accent-2: #ECEFF4;
+  --accent-soft: rgba(255, 90, 31, .13);
+  --accent-2-soft: rgba(236, 239, 244, .08);
+  --on-accent: #101214;
+  --warn: #FFC21A;
+  --warn-soft: rgba(255, 194, 26, .12);
+  --danger: #FF3B3B;
+  --danger-soft: rgba(255, 59, 59, .13);
+  --ok: #3DDC84;
+  --shadow: 0 0 0 1px #2A2F35;
+  --shadow-lg: 0 0 0 1px #3A4048, 0 30px 70px rgba(0, 0, 0, .65);
+  --glow: 0 0 0 2px rgba(255, 90, 31, .45);
+  --bg-art:
+    linear-gradient(90deg, rgba(255, 255, 255, .025) 1px, transparent 1px) 0 0 / 120px 100%,
+    repeating-linear-gradient(135deg, rgba(255, 255, 255, .012) 0 2px, transparent 2px 6px);
+  --cv-bg: #0C0E10;
+  --cv-1: #FF5A1F;
+  --cv-2: #ECEFF4;
+  --cv-3: #FFC21A;
+  --cv-line: #2A2F35;
+  --cv-text: #8A929C;
+}
+:root[data-skin="depot"][data-theme="light"] {
+  color-scheme: light;
+  --bg: #F4F1EA;
+  --bg-deep: #E9E4D9;
+  --surface: #FBF9F4;
+  --surface-2: #EFEBE2;
+  --surface-solid: #FBF9F4;
+  --surface-hover: #F0ECE3;
+  --input-bg: #FFFFFF;
+  --line: #CFC8BA;
+  --line-2: #E03A1B;
+  --text: #141414;
+  --text-2: #4A4740;
+  --text-3: #8C877C;
+  --accent: #E03A1B;
+  --accent-2: #141414;
+  --accent-soft: rgba(224, 58, 27, .09);
+  --accent-2-soft: rgba(20, 20, 20, .06);
+  --on-accent: #FFFFFF;
+  --warn: #C98A00;
+  --warn-soft: rgba(201, 138, 0, .12);
+  --danger: #C4170F;
+  --danger-soft: rgba(196, 23, 15, .08);
+  --ok: #1E8E4E;
+  --shadow: 0 0 0 1px #CFC8BA;
+  --shadow-lg: 0 0 0 1px #141414, 10px 10px 0 rgba(20, 20, 20, .08);
+  --glow: 0 0 0 2px rgba(224, 58, 27, .35);
+  --bg-art:
+    linear-gradient(90deg, rgba(20, 20, 20, .05) 1px, transparent 1px) 0 0 / 120px 100%;
+  --cv-bg: #EDE9DF;
+  --cv-1: #E03A1B;
+  --cv-2: #141414;
+  --cv-3: #C98A00;
+  --cv-line: #CFC8BA;
+  --cv-text: #6D685E;
+}
+
+/* ---------------------------------------------------------------------
+   皮肤 C · 琉璃星图 Prism Atlas（空间磨砂玻璃 × 极光档案馆）
+   --------------------------------------------------------------------- */
+:root[data-skin="prism"] {
+  --font-display: "Segoe UI Variable Display", "SF Pro Display", "Inter", "Segoe UI", var(--font-cjk);
+  --font-body: "Segoe UI Variable Text", "SF Pro Text", "Inter", "Segoe UI", var(--font-cjk);
+  --radius-lg: 22px;
+  --radius: 14px;
+  --radius-sm: 10px;
+  --radius-pill: 999px;
+  --tracking-display: -.01em;
+  --blur: 22px;
+  --cut: 0px;
+}
+:root[data-skin="prism"][data-theme="dark"] {
+  color-scheme: dark;
+  --bg: #08091A;
+  --bg-deep: #05060F;
+  --surface: rgba(255, 255, 255, .06);
+  --surface-2: rgba(255, 255, 255, .09);
+  --surface-solid: #14152B;
+  --surface-hover: rgba(255, 255, 255, .1);
+  --input-bg: rgba(255, 255, 255, .05);
+  --line: rgba(255, 255, 255, .1);
+  --line-2: rgba(155, 123, 255, .55);
+  --text: #F1F0FF;
+  --text-2: #B5B4D6;
+  --text-3: #7A7AA0;
+  --accent: #9B7BFF;
+  --accent-2: #5CE1E6;
+  --accent-soft: rgba(155, 123, 255, .16);
+  --accent-2-soft: rgba(92, 225, 230, .14);
+  --on-accent: #0B0A1E;
+  --warn: #FFB86B;
+  --warn-soft: rgba(255, 184, 107, .14);
+  --danger: #FF7AA8;
+  --danger-soft: rgba(255, 122, 168, .14);
+  --ok: #5CE1E6;
+  --shadow: inset 0 1px 0 rgba(255, 255, 255, .08), 0 12px 40px rgba(0, 0, 0, .28);
+  --shadow-lg: inset 0 1px 0 rgba(255, 255, 255, .1), 0 40px 100px rgba(0, 0, 0, .55);
+  --glow: 0 0 24px rgba(155, 123, 255, .35);
+  --bg-art:
+    radial-gradient(900px 600px at 15% 0%, rgba(155, 123, 255, .22), transparent 60%),
+    radial-gradient(800px 600px at 95% 20%, rgba(92, 225, 230, .14), transparent 60%),
+    radial-gradient(700px 500px at 60% 110%, rgba(255, 122, 200, .12), transparent 60%);
+  --cv-bg: #08091A;
+  --cv-1: #5CE1E6;
+  --cv-2: #9B7BFF;
+  --cv-3: #FF8AD0;
+  --cv-line: rgba(255, 255, 255, .14);
+  --cv-text: #A7A6CC;
+}
+:root[data-skin="prism"][data-theme="light"] {
+  color-scheme: light;
+  --bg: #F5F7FC;
+  --bg-deep: #EBEFF8;
+  --surface: rgba(255, 255, 255, .72);
+  --surface-2: rgba(255, 255, 255, .86);
+  --surface-solid: #FFFFFF;
+  --surface-hover: rgba(255, 255, 255, .95);
+  --input-bg: rgba(255, 255, 255, .8);
+  --line: rgba(80, 90, 160, .12);
+  --line-2: rgba(110, 86, 230, .45);
+  --text: #1A1B3A;
+  --text-2: #55587A;
+  --text-3: #9195B4;
+  --accent: #6E56E6;
+  --accent-2: #0FA5B0;
+  --accent-soft: rgba(110, 86, 230, .1);
+  --accent-2-soft: rgba(15, 165, 176, .1);
+  --on-accent: #FFFFFF;
+  --warn: #D9822B;
+  --warn-soft: rgba(217, 130, 43, .12);
+  --danger: #D9366E;
+  --danger-soft: rgba(217, 54, 110, .1);
+  --ok: #0FA5B0;
+  --shadow: inset 0 1px 0 rgba(255, 255, 255, .9), 0 8px 30px rgba(70, 80, 160, .08);
+  --shadow-lg: inset 0 1px 0 #fff, 0 30px 80px rgba(70, 80, 160, .2);
+  --glow: 0 0 0 4px rgba(110, 86, 230, .14);
+  --bg-art:
+    radial-gradient(900px 600px at 10% -10%, rgba(155, 123, 255, .18), transparent 60%),
+    radial-gradient(800px 500px at 100% 10%, rgba(92, 225, 230, .2), transparent 60%),
+    radial-gradient(700px 500px at 50% 120%, rgba(255, 170, 220, .18), transparent 60%);
+  --cv-bg: #F5F7FC;
+  --cv-1: #0FA5B0;
+  --cv-2: #6E56E6;
+  --cv-3: #E064A8;
+  --cv-line: rgba(80, 90, 160, .16);
+  --cv-text: #6A6E92;
+}

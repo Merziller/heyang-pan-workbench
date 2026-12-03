@@ -1,0 +1,40 @@
+{
+  "name": "heyang-pan-workbench",
+  "version": "1.0.0",
+  "description": "禾杨云盘工坊 (Heyang CloudDrive Studio) — 全品类多网盘聚合搜源、洗白加工、8+1 号池转存换链、SyncPan 资料库、四重私密隔离舱与真 AI Agent 工作台",
+  "license": "MIT",
+  "author": "绍兴市柯桥区禾杨智绘软件开发工作室（禾杨智绘） & Merziller（子墨） <k26789228@gmail.com>",
+  "type": "module",
+  "main": "./index.js",
+  "engines": {
+    "node": ">=22.13.0"
+  },
+  "bin": {
+    "heyang-pan": "./bin/heyang-pan-cli.mjs",
+    "heyang-pan-mcp": "./bin/heyang-pan-mcp.mjs"
+  },
+  "scripts": {
+    "start": "node ./server/index.mjs",
+    "test": "node --test ./tests/backend.test.mjs",
+    "guard": "node ./scripts/release-guard.mjs"
+  },
+  "dsh": {
+    "bundle": {
+      "patch": "./cordis.patch.yml"
+    },
+    "client": {
+      "platform": "web",
+      "immediately": true
+    }
+  },
+  "keywords": [
+    "heyang",
+    "clouddrive",
+    "netdisk",
+    "pan-relay",
+    "syncpan",
+    "dsh-plugin",
+    "mcp-app",
+    "ai-agent"
+  ]
+}

@@ -1,0 +1,5 @@
+# heyang-pan-workbench DSH Cordis 组合包补丁
+# 安装后在 DSH 左侧栏自动注册「禾杨云盘工坊」完整工作台、/api/pan-workbench/* 路由与对话流工具
+- insert:
+    - id: pan-workbench
+      name: 'heyang-pan-workbench'

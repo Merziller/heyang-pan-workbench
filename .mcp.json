@@ -1,0 +1,12 @@
+{
+  "mcpServers": {
+    "heyang-pan-workbench": {
+      "command": "node",
+      "args": ["./bin/heyang-pan-mcp.mjs"],
+      "env": {
+        "PAN_HOST": "127.0.0.1",
+        "PAN_PORT": "43120"
+      }
+    }
+  }
+}
