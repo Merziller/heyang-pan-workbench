@@ -34,6 +34,7 @@ const SKIP_DIRS = new Set([
   'dist',
   '.next',
   'studio-video',
+  'studio-video-v2',
   'release-media',
 ])
 

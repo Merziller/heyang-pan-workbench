@@ -41,6 +41,25 @@ export function setToken(token) {
   } catch { /* 忽略 */ }
 }
 
+/** 手机扫码携带 ?token=... 自动落盘并立即擦除地址栏参数，防止截图/历史泄露 */
+export function consumeUrlToken() {
+  try {
+    const url = new URL(location.href);
+    const t = (url.searchParams.get('token') || url.searchParams.get('access_token') || '').trim();
+    if (!t) return '';
+    setToken(t);
+    url.searchParams.delete('token');
+    url.searchParams.delete('access_token');
+    const clean = `${url.pathname}${url.search}${url.hash}`;
+    history.replaceState(null, '', clean);
+    return t;
+  } catch {
+    return '';
+  }
+}
+
+consumeUrlToken();
+
 let unauthorizedHandler = null;
 /** 注册 401 处理器（弹出访问令牌输入） */
 export function onUnauthorized(fn) { unauthorizedHandler = fn; }
@@ -125,6 +144,23 @@ export const post = (path, body = {}, opts) => api(path, { ...opts, method: 'POS
 export const put = (path, body = {}, opts) => api(path, { ...opts, method: 'PUT', body });
 export const patch = (path, body = {}, opts) => api(path, { ...opts, method: 'PATCH', body });
 export const del = (path, opts) => api(path, { ...opts, method: 'DELETE' });
+
+export function buildApiUrl(path, query) {
+  return buildUrl(path, query);
+}
+
+/** 本机双保险扫码登录专用客户端封装（桌面弹窗 + 实时官方二维码） */
+export const browserLoginApi = {
+  start: (payload) => post('/pool/browser-login/start', payload, { timeout: 30000 }),
+  status: (sessionId) => get('/pool/browser-login/status', { sessionId }, { timeout: 10000, allowFail: true }),
+  qr: (sessionId, { refresh = false } = {}) => get('/pool/browser-login/qr', { sessionId, refresh: refresh ? '1' : undefined, _t: Date.now() }, { timeout: 15000, allowFail: true }),
+  focus: (sessionId) => post('/pool/browser-login/focus', { sessionId, id: sessionId }, { timeout: 10000, allowFail: true }),
+  extract: (payload) => post('/pool/browser-login/extract', payload, { timeout: 45000, allowFail: true }),
+  cancel: (sessionId) => post('/pool/browser-login/cancel', { sessionId, id: sessionId }, { timeout: 10000, allowFail: true }),
+};
+
+/** 分享链接目录树精准浏览（供 Tab 1 搜盘选文件转存） */
+export const inspectShareApi = (payload) => post('/discover/inspect-share', payload, { timeout: 45000 });
 
 /** 从多种返回结构中取出数组 */
 export function asList(res, ...keys) {

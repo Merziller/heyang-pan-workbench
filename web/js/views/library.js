@@ -6,8 +6,11 @@ import { icon } from '../icons.js';
 import { esc, delegate, toast, toastError, busy, panTag, empty, checkbox, copyText, openModal, confirmDialog, debounce, badge, formData } from '../ui.js';
 import { CATEGORIES, FILTER_PANS, catInfo, panInfo, panId, pick, linkStatus, fmtRel } from '../domain.js';
 import { persist } from '../store.js';
+import { openPromoStudioModal, mountAutopostPane } from '../promo-studio.js';
+import { triggerExternalPush } from '../push-targets.js';
 
 const mem = {
+  subtab: 'library',
   q: '',
   category: 'all',
   pan: '',
@@ -20,12 +23,29 @@ const mem = {
 };
 
 function normLink(l) {
+  const reason = String(pick(l, 'lastReason', 'reason', 'checkReason', 'failReason', 'lastError', 'error') || '');
+  const detailMessage = String(pick(l, 'detailMessage', 'message') || '');
+  const rawStatus = pick(l, 'checkStatus', 'status', 'linkStatus');
+  const rawStatusLow = String(rawStatus ?? '').toLowerCase();
+  const remotePath = String(pick(l, 'remotePath', 'remote_path', 'path') || '');
+  const savedNoShare = Boolean(l.savedNoShare || rawStatusLow === 'saved_no_share' || reason === 'saved_no_share_need_realname');
+  const sourceDeleted = !savedNoShare && Boolean(l.sourceDeleted || reason === 'source_file_deleted_or_empty' || /原文件已.*删|分享.*为空/.test(detailMessage));
+  const status = savedNoShare
+    ? 'saved_no_share'
+    : (l.isVoid || sourceDeleted)
+      ? 'dead'
+      : rawStatus ?? (l.alive === true ? 'alive' : l.alive === false ? 'dead' : undefined);
   return {
     id: pick(l, 'id'),
     provider: panId(pick(l, 'provider', 'pan', 'cloud') || ''),
     url: pick(l, 'shareUrl', 'url', 'link') || '',
+    remotePath,
     passcode: pick(l, 'passcode', 'password', 'pwd') || '',
-    status: l.isVoid ? 'dead' : pick(l, 'checkStatus', 'status', 'linkStatus') ?? (l.alive === true ? 'alive' : l.alive === false ? 'dead' : undefined),
+    status,
+    reason,
+    savedNoShare,
+    sourceDeleted,
+    detailMessage,
     checkedAt: pick(l, 'lastCheckedAt', 'checkedAt'),
     role: pick(l, 'role', 'kind') || '',
   };
@@ -41,7 +61,11 @@ function normItem(x) {
   if (cold === true || (cold && typeof cold === 'object' && ['done', 'ok', 'synced', 'success'].includes(String(cold.status).toLowerCase()))) coldState = 'done';
   else if (cold && typeof cold === 'object' && ['running', 'pending', 'queued'].includes(String(cold.status).toLowerCase())) coldState = 'pending';
   if (links.some((l) => l.provider === 'google')) coldState = 'done';
-  const dead = links.filter((l) => linkStatus(l.status).cls === 'danger').length;
+  const deadLinks = links.filter((l) => !l.savedNoShare && linkStatus(l.status).cls === 'danger');
+  const savedNoShareLinks = links.filter((l) => l.savedNoShare);
+  const dead = deadLinks.length;
+  const sourceDeletedLinks = deadLinks.filter((l) => l.sourceDeleted);
+  const allLinksDead = links.length > 0 && savedNoShareLinks.length === 0 && dead === links.length;
   const aliasesRaw = pick(x, 'aliases', 'alias');
   return {
     raw: x,
@@ -51,26 +75,20 @@ function normItem(x) {
     aliases: Array.isArray(aliasesRaw) ? aliasesRaw : aliasesRaw ? String(aliasesRaw).split(/[,，、]/).map((s) => s.trim()).filter(Boolean) : [],
     tags: Array.isArray(x.tags) ? x.tags : [],
     links,
-    dead: Number(pick(x, 'deadLinkCount', 'deadCount') ?? dead),
+    dead,
+    savedNoShareCount: savedNoShareLinks.length,
+    sourceDeletedCount: sourceDeletedLinks.length,
+    allLinksDead,
+    deadSummary: sourceDeletedLinks.length
+      ? `${sourceDeletedLinks.map((l) => panInfo(l.provider).short).join('、')}原文件已删或分享为空`
+      : deadLinks.length
+        ? `${deadLinks.map((l) => panInfo(l.provider).short).join('、')}链接已失效`
+        : '',
     coldState,
     isDemo: Boolean(pick(x, 'isDemo', 'is_demo', 'demo')),
     updatedAt: pick(x, 'updatedAt', 'updated_at', 'createdAt'),
     note: pick(x, 'summary', 'note', 'description') || '',
   };
-}
-
-/** 本地生成多盘推广文案（后端不可用时兜底） */
-function buildPromo(items) {
-  const lines = [];
-  for (const it of items) {
-    lines.push(`【${it.title}】`);
-    if (it.note) lines.push(it.note);
-    const alive = it.links.filter((l) => linkStatus(l.status).cls !== 'danger' && l.provider !== 'google');
-    for (const l of alive) lines.push(`${panInfo(l.provider).name}：${l.url}${l.passcode ? `  提取码：${l.passcode}` : ''}`);
-    lines.push('');
-  }
-  lines.push('资料由禾杨云盘工坊整理分发 · 链接失效请留言补链');
-  return lines.join('\n');
 }
 
 export default {
@@ -83,49 +101,76 @@ export default {
   mount(el, ctx) {
     const { state } = ctx;
     let loading = false;
+    let autopostInst = null;
 
     el.innerHTML = `
       <div class="view-head">
         <div>
           <div class="eyebrow">${icon('library', 'sm')}Bay 03 · Library &amp; Distribution</div>
-          <h1 class="view-title">多盘资料库 · 推广分发</h1>
-          <p class="view-desc">每份资料聚合多网盘分享链，实时死链预警与 Google Drive 冷备状态一目了然；支持批量导入、别名检索、一键测活补链与多盘推广文案生成。</p>
+          <h1 class="view-title">多盘资料库 · 宣发与群推</h1>
+          <p class="view-desc">每份资料聚合多网盘分享链，实时死链预警与 Google Drive 冷备状态一目了然；内置 7 大平台高定排版模板工坊与合规群机器人定时推送队列。</p>
         </div>
         <div class="view-actions">
-          <button class="btn" data-act="import">${icon('importIco', 'sm')}批量导入</button>
-          <button class="btn" data-act="export">${icon('exportIco', 'sm')}导出</button>
-          <button class="btn secondary" data-act="check-all">${icon('activity', 'sm')}一键批量测活</button>
+          <div class="seg" data-lib-subtab role="tablist" aria-label="资料库子板块">
+            <button type="button" role="tab" data-sub="library" aria-pressed="${mem.subtab === 'library'}">${icon('library', 'sm')}多盘资料库</button>
+            <button type="button" role="tab" data-sub="autopost" aria-pressed="${mem.subtab === 'autopost'}">${icon('send', 'sm')}合规群机器人定时推送</button>
+          </div>
+          <button type="button" class="btn" data-act="import">${icon('importIco', 'sm')}批量导入</button>
+          <button type="button" class="btn" data-act="export">${icon('exportIco', 'sm')}导出</button>
+          <button type="button" class="btn secondary" data-act="check-all">${icon('activity', 'sm')}一键批量测活</button>
+          <button type="button" class="btn ghost" data-act="cleanup-dead" data-cleanup-dead-btn title="一键清理原文件已删或全部链接失效的资料">${icon('broom', 'sm')}一键清理失效资料</button>
+          <button type="button" class="btn ghost" data-act="monetize" title="开通右豹官方多网盘拉新推广资质">${icon('coins', 'sm')}拉新变现</button>
         </div>
       </div>
-      <div data-stats></div>
-      <div class="row mt" style="gap:10px">
-        <div class="search-hero" style="flex:1;min-width:220px;padding:3px 4px 3px 12px;border-color:var(--line)">
-          ${icon('search')}
-          <input name="q" type="search" placeholder="按标题 / 别名 / 标签检索资料库" value="${esc(mem.q)}" style="height:34px;font-size:14px" aria-label="检索资料库" />
+      <div data-pane-library ${mem.subtab === 'library' ? '' : 'hidden'}>
+        <div data-stats></div>
+        <div class="row mt" style="gap:10px">
+          <div class="search-hero" style="flex:1;min-width:220px;padding:3px 4px 3px 12px;border-color:var(--line)">
+            ${icon('search')}
+            <input name="q" type="search" placeholder="按标题 / 别名 / 标签检索资料库" value="${esc(mem.q)}" style="height:34px;font-size:14px" aria-label="检索资料库" />
+          </div>
+          <select class="select" name="category" style="width:auto;min-width:120px" aria-label="品类">
+            ${CATEGORIES.map((c) => `<option value="${c.id}" ${mem.category === c.id ? 'selected' : ''}>${esc(c.id === 'all' ? '全部品类' : c.name)}</option>`).join('')}
+          </select>
+          <select class="select" name="pan" style="width:auto;min-width:120px" aria-label="网盘">
+            <option value="">全部网盘</option>
+            ${[...FILTER_PANS, panInfo('google')].map((p) => `<option value="${p.id}" ${mem.pan === p.id ? 'selected' : ''}>${esc(p.name)}</option>`).join('')}
+          </select>
+          <div class="seg" data-status role="group" aria-label="状态筛选">
+            <button type="button" data-s="all" aria-pressed="${mem.status === 'all'}">全部</button>
+            <button type="button" data-s="dead" aria-pressed="${mem.status === 'dead'}">死链预警</button>
+            <button type="button" data-s="nocold" aria-pressed="${mem.status === 'nocold'}">未冷备</button>
+          </div>
+          <div class="seg" data-viewmode role="group" aria-label="视图">
+            <button type="button" data-v="cards" aria-pressed="${mem.view === 'cards'}" title="卡片墙" aria-label="卡片墙">${icon('grid', 'sm')}</button>
+            <button type="button" data-v="table" aria-pressed="${mem.view === 'table'}" title="精密表格" aria-label="精密表格">${icon('list', 'sm')}</button>
+          </div>
         </div>
-        <select class="select" name="category" style="width:auto;min-width:120px" aria-label="品类">
-          ${CATEGORIES.map((c) => `<option value="${c.id}" ${mem.category === c.id ? 'selected' : ''}>${esc(c.id === 'all' ? '全部品类' : c.name)}</option>`).join('')}
-        </select>
-        <select class="select" name="pan" style="width:auto;min-width:120px" aria-label="网盘">
-          <option value="">全部网盘</option>
-          ${[...FILTER_PANS, panInfo('google')].map((p) => `<option value="${p.id}" ${mem.pan === p.id ? 'selected' : ''}>${esc(p.name)}</option>`).join('')}
-        </select>
-        <div class="seg" data-status role="group" aria-label="状态筛选">
-          <button type="button" data-s="all" aria-pressed="${mem.status === 'all'}">全部</button>
-          <button type="button" data-s="dead" aria-pressed="${mem.status === 'dead'}">死链预警</button>
-          <button type="button" data-s="nocold" aria-pressed="${mem.status === 'nocold'}">未冷备</button>
-        </div>
-        <div class="seg" data-viewmode role="group" aria-label="视图">
-          <button type="button" data-v="cards" aria-pressed="${mem.view === 'cards'}" title="卡片墙" aria-label="卡片墙">${icon('grid', 'sm')}</button>
-          <button type="button" data-v="table" aria-pressed="${mem.view === 'table'}" title="精密表格" aria-label="精密表格">${icon('list', 'sm')}</button>
-        </div>
+        <div data-list class="mt"></div>
+        <div data-dock></div>
       </div>
-      <div data-list class="mt"></div>
-      <div data-dock></div>`;
+      <div data-pane-autopost ${mem.subtab === 'autopost' ? '' : 'hidden'}></div>`;
 
     const listEl = el.querySelector('[data-list]');
     const statsEl = el.querySelector('[data-stats]');
     const dockEl = el.querySelector('[data-dock]');
+    const libPane = el.querySelector('[data-pane-library]');
+    const apPane = el.querySelector('[data-pane-autopost]');
+
+    const switchSubtab = (sub) => {
+      mem.subtab = sub === 'autopost' ? 'autopost' : 'library';
+      el.querySelectorAll('[data-lib-subtab] [data-sub]').forEach((b) => b.setAttribute('aria-pressed', String(b.dataset.sub === mem.subtab)));
+      libPane.hidden = mem.subtab !== 'library';
+      apPane.hidden = mem.subtab !== 'autopost';
+      if (mem.subtab === 'autopost') {
+        if (!autopostInst) autopostInst = mountAutopostPane(apPane, ctx);
+        else autopostInst.reload();
+      }
+    };
+    el.querySelector('[data-lib-subtab]').addEventListener('click', (e) => {
+      const b = e.target.closest('[data-sub]');
+      if (b) switchSubtab(b.dataset.sub);
+    });
 
     function filtered() {
       let list = mem.items;
@@ -139,19 +184,73 @@ export default {
       const items = mem.items;
       const links = items.reduce((s, it) => s + it.links.length, 0);
       const dead = items.reduce((s, it) => s + it.dead, 0);
+      const srcDel = items.reduce((s, it) => s + it.sourceDeletedCount, 0);
+      const allDeadItems = items.filter((it) => it.allLinksDead);
       const cold = items.filter((it) => it.coldState === 'done').length;
       const demo = items.filter((it) => it.isDemo).length;
       statsEl.innerHTML = `<div class="stat-strip">
         <div class="stat"><div class="stat-k">${icon('library', 'sm')}资料总数</div><div class="stat-v">${mem.total || items.length}</div><div class="stat-foot">${demo ? `含演示数据 ${demo} 条` : '真实资料'}</div></div>
         <div class="stat"><div class="stat-k">${icon('link', 'sm')}已铺设链接</div><div class="stat-v">${links}</div><div class="stat-foot">覆盖 ${new Set(items.flatMap((it) => it.links.map((l) => l.provider))).size} 个网盘</div></div>
-        <div class="stat"><div class="stat-k">${icon('alert', 'sm')}死链预警</div><div class="stat-v" style="color:${dead ? 'var(--danger)' : 'inherit'}">${dead}</div><div class="stat-foot">${dead ? '可一键补链' : '链路健康'}</div></div>
+        <div class="stat"><div class="stat-k">${icon('alert', 'sm')}死链预警</div><div class="stat-v" style="color:${dead ? 'var(--danger)' : 'inherit'}">${dead}</div><div class="stat-foot">${srcDel ? `含 ${srcDel} 条原文件已删` : (dead ? '可一键补链或清理' : '链路健康')}</div></div>
         <div class="stat"><div class="stat-k">${icon('snow', 'sm')}冷备覆盖</div><div class="stat-v">${items.length ? Math.round((cold / items.length) * 100) : 0}<small>%</small></div><div class="stat-foot">Google Drive ${cold} 份</div></div>
       </div>`;
+      const cleanBtn = el.querySelector('[data-cleanup-dead-btn]');
+      if (cleanBtn) {
+        const cnt = allDeadItems.length || items.filter((it) => it.dead > 0).length;
+        cleanBtn.className = `btn ${allDeadItems.length ? 'danger' : dead ? 'warn' : 'ghost'}`;
+        cleanBtn.innerHTML = `${icon('broom', 'sm')}一键清理失效资料${cnt ? ` (${cnt})` : ''}`;
+      }
+    }
+
+    function savedNoShareMeta(l, info) {
+      const sig = `${l.reason || ''} ${l.detailMessage || ''}`;
+      if (/ext_forbidden|share_ext_forbidden|禁分享/i.test(sig)) {
+        return {
+          suffix: ' · 已存盘（禁分享后缀）',
+          badgeText: '已存盘（禁分享后缀）',
+          desc: `文件已安全存入您的 ${info.name}；该网盘官方禁止公开分享此类文件后缀（如 .zip/.rar/.exe）`,
+        };
+      }
+      if (!l.reason || /realname|real_name|实名/i.test(sig)) {
+        return {
+          suffix: ' · 已存盘待实名',
+          badgeText: '已存盘待实名',
+          desc: `文件已成功存入您的 ${info.name}，完成 ${info.short} 实名认证后可补建公开分享链`,
+        };
+      }
+      return {
+        suffix: ' · 已存盘未建链',
+        badgeText: '已存盘未建链',
+        desc: `文件已安全存入您的 ${info.name}（建链未成功：${l.detailMessage || l.reason}）`,
+      };
     }
 
     function pansHtml(it) {
       if (!it.links.length) return '<span class="muted small">尚未铺设链接</span>';
-      return it.links.map((l) => panTag(l.provider, { dead: linkStatus(l.status).cls === 'danger', cold: l.provider === 'google', title: `${panInfo(l.provider).name} · ${linkStatus(l.status).text}` })).join('');
+      return it.links.map((l) => {
+        const info = panInfo(l.provider);
+        if (l.savedNoShare) {
+          const m = savedNoShareMeta(l, info);
+          return panTag(l.provider, {
+            savedNoShare: true,
+            suffix: m.suffix,
+            title: `${m.desc}${l.remotePath ? `（网盘目录：${l.remotePath}）` : ''}`,
+          });
+        }
+        return panTag(l.provider, {
+          dead: linkStatus(l.status).cls === 'danger',
+          cold: l.provider === 'google',
+          title: `${info.name} · ${l.sourceDeleted ? '原文件已删 / 分享为空' : linkStatus(l.status).text}${l.detailMessage ? `（${l.detailMessage}）` : ''}`,
+        });
+      }).join('');
+    }
+
+    function deadBadgeHtml(it) {
+      if (it.sourceDeletedCount > 0) {
+        return `<span class="badge danger" title="${esc(it.deadSummary || '原文件已从网盘删除或分享为空')}">${icon('alert', 'sm')}原文件已删${it.sourceDeletedCount > 1 ? ` ${it.sourceDeletedCount}` : ''}</span>`;
+      }
+      if (it.dead > 0) return badge(`死链 ${it.dead}`, 'danger');
+      return badge('链路健康', 'ok');
     }
 
     function coldBadge(it) {
@@ -163,7 +262,7 @@ export default {
     function cardHtml(it) {
       const c = catInfo(it.category);
       const sel = mem.selected.has(it.id);
-      return `<article class="res-card ${sel ? 'selected' : ''}" data-iid="${esc(it.id)}">
+      return `<article class="res-card ${sel ? 'selected' : ''} ${it.allLinksDead ? 'is-all-dead' : ''}" data-iid="${esc(it.id)}">
         ${checkbox({ checked: sel, attrs: `data-pick="${esc(it.id)}"`, label: `选择 ${it.title}` })}
         <div class="rc-top">
           <div class="file-ico c-${esc(c.id)}">${icon(c.icon)}</div>
@@ -175,11 +274,17 @@ export default {
         ${it.aliases.length ? `<div class="row-meta">${icon('tag', 'sm')}<span class="ellipsis">${esc(it.aliases.join(' / '))}</span></div>` : ''}
         <div class="rc-pans">${pansHtml(it)}</div>
         <div class="rc-foot">
-          ${it.dead ? badge(`死链 ${it.dead}`, 'danger') : badge('链路健康', 'ok')}
-          ${coldBadge(it)}
-          <span class="spacer"></span>
-          ${it.dead ? `<button class="btn xs warn" data-act="heal" data-iid="${esc(it.id)}">${icon('heal', 'sm')}补链</button>` : ''}
-          <button class="icon-btn sm bare" data-act="promo-one" data-iid="${esc(it.id)}" title="生成推广文案并复制" aria-label="生成推广文案并复制">${icon('wand', 'sm')}</button>
+          <div class="rc-foot-badges">
+            ${deadBadgeHtml(it)}
+            ${coldBadge(it)}
+          </div>
+          <div class="rc-foot-ops">
+            ${it.dead ? `<button type="button" class="btn xs warn" data-act="heal" data-iid="${esc(it.id)}">${icon('heal', 'sm')}补链</button>` : ''}
+            <button type="button" class="icon-btn sm bare" data-act="promo-one" data-iid="${esc(it.id)}" title="打开爆款推广文案工坊" aria-label="打开爆款推广文案工坊">${icon('wand', 'sm')}</button>
+            <button type="button" class="icon-btn sm bare" data-act="detail" data-iid="${esc(it.id)}" title="编辑资料" aria-label="编辑资料">${icon('sliders', 'sm')}</button>
+            <button type="button" class="icon-btn sm bare" data-act="handoff-one" data-iid="${esc(it.id)}" title="推送外部站点（支持自定义 Webhook / 禾杨 OPC / 自建站）" aria-label="推送外部站点">${icon('send', 'sm')}</button>
+            <button type="button" class="icon-btn sm bare" data-act="remove" data-iid="${esc(it.id)}" title="删除资料" aria-label="删除资料">${icon('trash', 'sm')}</button>
+          </div>
         </div>
       </article>`;
     }
@@ -189,20 +294,22 @@ export default {
       return `<div class="panel"><div class="tbl-wrap" style="max-height:none"><table class="tbl">
         <thead><tr>
           <th style="width:36px">${checkbox({ checked: allSel, attrs: 'data-pick-all', label: '全选' })}</th>
-          <th>资料</th><th>品类</th><th>已铺设网盘</th><th>死链</th><th>冷备</th><th>更新</th><th style="text-align:right">操作</th>
+          <th>资料</th><th>品类</th><th>已铺设网盘</th><th>健康态</th><th>冷备</th><th>更新</th><th style="text-align:right">操作</th>
         </tr></thead>
         <tbody>${list.map((it) => `<tr data-iid="${esc(it.id)}">
           <td>${checkbox({ checked: mem.selected.has(it.id), attrs: `data-pick="${esc(it.id)}"`, label: '选择' })}</td>
           <td style="max-width:320px"><button class="row-title" data-act="detail" data-iid="${esc(it.id)}" style="text-align:left;max-width:100%">${esc(it.title)}</button>${it.aliases.length ? `<div class="tiny muted ellipsis">${esc(it.aliases.join(' / '))}</div>` : ''}</td>
           <td><span class="small">${esc(catInfo(it.category).name)}</span>${it.isDemo ? ' <span class="badge plain warn">演示</span>' : ''}</td>
           <td><div class="row" style="gap:4px">${pansHtml(it)}</div></td>
-          <td class="num">${it.dead ? `<span style="color:var(--danger)">${it.dead}</span>` : '0'}</td>
+          <td>${deadBadgeHtml(it)}</td>
           <td>${coldBadge(it)}</td>
           <td class="small muted">${esc(fmtRel(it.updatedAt))}</td>
           <td style="text-align:right;white-space:nowrap">
-            ${it.dead ? `<button class="btn xs warn" data-act="heal" data-iid="${esc(it.id)}">${icon('heal', 'sm')}补链</button>` : ''}
-            <button class="icon-btn sm bare" data-act="promo-one" data-iid="${esc(it.id)}" title="推广文案" aria-label="推广文案">${icon('wand', 'sm')}</button>
-            <button class="icon-btn sm bare" data-act="remove" data-iid="${esc(it.id)}" title="删除" aria-label="删除">${icon('trash', 'sm')}</button>
+            ${it.dead ? `<button type="button" class="btn xs warn" data-act="heal" data-iid="${esc(it.id)}">${icon('heal', 'sm')}补链</button>` : ''}
+            <button type="button" class="icon-btn sm bare" data-act="promo-one" data-iid="${esc(it.id)}" title="打开爆款推广文案工坊" aria-label="打开爆款推广文案工坊">${icon('wand', 'sm')}</button>
+            <button type="button" class="icon-btn sm bare" data-act="detail" data-iid="${esc(it.id)}" title="编辑" aria-label="编辑">${icon('sliders', 'sm')}</button>
+            <button type="button" class="icon-btn sm bare" data-act="handoff-one" data-iid="${esc(it.id)}" title="推送外部站点（支持自定义 Webhook / 禾杨 OPC / 自建站）" aria-label="推送外部站点">${icon('send', 'sm')}</button>
+            <button type="button" class="icon-btn sm bare" data-act="remove" data-iid="${esc(it.id)}" title="删除" aria-label="删除">${icon('trash', 'sm')}</button>
           </td>
         </tr>`).join('')}</tbody></table></div></div>`;
     }
@@ -214,12 +321,16 @@ export default {
         return;
       }
       const list = filtered();
+      const deadItemsInView = mem.status === 'dead' ? list : [];
+      const deadAlertBar = mem.status === 'dead' && deadItemsInView.length
+        ? `<div class="notice danger mb-s">${icon('alert')}<div style="flex:1;min-width:0"><b>当前筛选出 ${deadItemsInView.length} 份含死链或原文件已删的资料</b><div class="small mt-s">可逐条点「补链」自动换链，或点击右侧「一键清理失效资料」批量清理全失效条目。</div></div><button type="button" class="btn sm danger" data-act="cleanup-dead">${icon('broom', 'sm')}一键清理失效资料</button></div>`
+        : '';
       if (!list.length) {
         listEl.innerHTML = `<div class="panel"><div class="panel-body">${mem.items.length
           ? empty({ ic: 'filter', title: '没有符合筛选条件的资料', desc: '调整关键词、品类、网盘或状态筛选试试。' })
           : empty({ ic: 'library', title: '资料库还是空的', desc: '在「搜盘换链」中一键转存后会自动入库，也可以批量粘贴链接文本 / CSV / JSON 导入。', action: `<div class="row" style="justify-content:center"><button class="btn primary" data-act="import">${icon('importIco', 'sm')}批量导入链接</button><button class="btn ghost" data-act="go-pool">${icon('database', 'sm')}加载演示数据</button></div>` })}</div></div>`;
       } else {
-        listEl.innerHTML = mem.view === 'table' ? tableHtml(list) : `<div class="card-wall">${list.map(cardHtml).join('')}</div>`;
+        listEl.innerHTML = deadAlertBar + (mem.view === 'table' ? tableHtml(list) : `<div class="card-wall">${list.map(cardHtml).join('')}</div>`);
       }
       renderDock();
     }
@@ -227,13 +338,12 @@ export default {
     function renderDock() {
       const n = mem.selected.size;
       if (!n) { dockEl.innerHTML = ''; return; }
-      const opc = state.prefs && state.prefs.opc && state.prefs.opc.enabled && (state.prefs.opc.endpoint || state.prefs.opc.baseUrl);
       dockEl.innerHTML = `<div class="dock">
         <div class="dock-count"><b>${n}</b>份资料已选</div>
         <span class="spacer"></span>
         <button class="btn ghost sm" data-act="clear-sel">取消选择</button>
         <button class="btn sm" data-act="check-sel">${icon('activity', 'sm')}批量测活</button>
-        ${opc ? `<button class="btn sm" data-act="handoff-sel">${icon('send', 'sm')}推送合规包到 OPC</button>` : ''}
+        <button class="btn sm" data-act="handoff-sel" title="推送外部站点（支持自定义 Webhook / 禾杨 OPC / 自建站）">${icon('send', 'sm')}推送外部站点</button>
         <button class="btn sm danger" data-act="remove-sel">${icon('trash', 'sm')}删除</button>
         <button class="btn primary" data-act="promo-sel">${icon('wand', 'sm')}生成多盘推广文案并复制</button>
       </div>`;
@@ -260,29 +370,10 @@ export default {
 
     const findItem = (id) => mem.items.find((x) => x.id === id);
 
-    /* ---------- 推广文案 ---------- */
-    async function promo(items, btn) {
-      await busy(btn, async () => {
-        let text = '';
-        try {
-          const res = await post('/library/promo-copy', { itemIds: items.map((x) => x.id), style: 'clean' });
-          text = typeof res === 'string' ? res : pick(res, 'text', 'content', 'promo', 'copy') || '';
-        } catch { text = ''; }
-        if (!text) text = buildPromo(items);
-        openModal({
-          title: `多盘推广文案 · ${items.length} 份资料`,
-          icon: 'wand',
-          wide: true,
-          body: `<textarea class="textarea" rows="14" data-promo style="font-family:var(--font-body);font-size:13px">${esc(text)}</textarea><div class="muted small mt-s">已自动排除失效链接与冷备私有链；可直接编辑后复制。</div>`,
-          foot: `<button class="btn ghost" data-close>关闭</button><button class="btn primary" data-copy>${icon('copy', 'sm')}复制文案</button>`,
-          onMount: (m) => {
-            m.querySelector('[data-copy]').addEventListener('click', async () => {
-              const ok = await copyText(m.querySelector('[data-promo]').value);
-              toast(ok ? '推广文案已复制' : '复制失败，请手动选择复制', '', ok ? 'ok' : 'warn');
-            });
-          },
-        });
-      });
+    /* ---------- 7 大平台高定排版模板工坊 ---------- */
+    function promo(items) {
+      if (!items || !items.length) { toast('请先选择至少 1 份资料', '', 'warn'); return; }
+      openPromoStudioModal(items, ctx);
     }
 
     /* ---------- 详情 ---------- */
@@ -300,12 +391,16 @@ export default {
             <label class="field"><span>别名（逗号分隔，用于别名搜索）</span><input class="input" name="aliases" value="${esc(it.aliases.join('，'))}" /></label>
           </form>
           <div class="section-label">${icon('link', 'sm')}多盘链接 · ${it.links.length}</div>
-          ${it.links.length ? `<div class="list" style="border:1px solid var(--line);border-radius:var(--radius)">${it.links.map((l) => `<div class="list-row" style="padding:9px 12px">
-            ${panTag(l.provider, { cold: l.provider === 'google' })}
-            <div style="min-width:0"><div class="mono small ellipsis" title="${esc(l.url)}">${esc(l.url || '（私有冷备，无公开链接）')}</div><div class="row-meta">${l.passcode ? `<span class="mono">提取码 ${esc(l.passcode)}</span>` : ''}${l.checkedAt ? `<span>${esc(fmtRel(l.checkedAt))}测活</span>` : ''}</div></div>
-            <div class="row-side">${badge(linkStatus(l.status).text, linkStatus(l.status).cls)}${l.url ? `<button class="icon-btn sm bare" data-copy="${esc(l.url + (l.passcode ? ` 提取码：${l.passcode}` : ''))}" title="复制" aria-label="复制">${icon('copy', 'sm')}</button>` : ''}</div>
-          </div>`).join('')}</div>` : '<div class="muted small">尚未铺设任何链接</div>'}`,
-        foot: `<button class="btn danger" data-del>${icon('trash', 'sm')}删除</button><span class="spacer"></span>${it.dead ? `<button class="btn warn" data-heal>${icon('heal', 'sm')}一键补链</button>` : ''}<button class="btn ghost" data-close>关闭</button><button class="btn primary" data-save>${icon('check', 'sm')}保存</button>`,
+          ${it.links.length ? `<div class="list" style="border:1px solid var(--line);border-radius:var(--radius)">${it.links.map((l) => {
+            const info = panInfo(l.provider);
+            const sm = l.savedNoShare ? savedNoShareMeta(l, info) : null;
+            return `<div class="list-row" style="padding:9px 12px">
+            ${panTag(l.provider, { cold: l.provider === 'google', savedNoShare: l.savedNoShare })}
+            <div style="min-width:0"><div class="mono small ellipsis" title="${esc(l.url || l.remotePath)}">${esc(l.url || (l.savedNoShare ? `已存盘目录：${l.remotePath || '/HeyangPan_Archive'}` : '（私有冷备，无公开链接）'))}</div><div class="row-meta">${l.passcode ? `<span class="mono">提取码 ${esc(l.passcode)}</span>` : ''}${sm ? `<span>${esc(sm.desc)}</span>` : ''}${l.sourceDeleted ? `<span style="color:var(--danger);font-weight:600">原文件已从网盘删除或分享为空</span>` : ''}${l.checkedAt ? `<span>${esc(fmtRel(l.checkedAt))}测活</span>` : ''}</div></div>
+            <div class="row-side">${l.sourceDeleted ? badge('原文件已删', 'danger') : sm ? badge(sm.badgeText, 'muted plain') : badge(linkStatus(l.status).text, linkStatus(l.status).cls)}${l.url ? `<button class="icon-btn sm bare" data-copy="${esc(l.url + (l.passcode ? ` 提取码：${l.passcode}` : ''))}" title="复制" aria-label="复制">${icon('copy', 'sm')}</button>` : ''}</div>
+          </div>`;
+          }).join('')}</div>` : '<div class="muted small">尚未铺设任何链接</div>'}`,
+        foot: `<button type="button" class="btn danger" data-del>${icon('trash', 'sm')}删除</button><button type="button" class="btn ghost" data-handoff title="推送外部站点（支持自定义 Webhook / 禾杨 OPC / 自建站）">${icon('send', 'sm')}推送外部站点</button><span class="spacer"></span>${it.dead ? `<button type="button" class="btn warn" data-heal>${icon('heal', 'sm')}一键补链</button>` : ''}<button type="button" class="btn ghost" data-close>关闭</button><button type="button" class="btn primary" data-save>${icon('check', 'sm')}保存</button>`,
         onMount: (m, close) => {
           m.addEventListener('click', async (e) => {
             const c = e.target.closest('[data-copy]');
@@ -321,6 +416,7 @@ export default {
             } catch (err) { toastError(err, '保存失败'); }
           }));
           m.querySelector('[data-del]').addEventListener('click', async () => { if (await removeItems([it])) close(); });
+          m.querySelector('[data-handoff]').addEventListener('click', (e) => handoff([it], e.currentTarget));
           m.querySelector('[data-heal]')?.addEventListener('click', (e) => heal(it, e.currentTarget).then(close));
         },
       });
@@ -345,11 +441,96 @@ export default {
       await busy(btn, async () => {
         try {
           const res = await post('/library/check-all', ids ? { itemIds: ids } : {}, { timeout: 300000 });
-          const dead = pick(res, 'deadCount', 'dead', 'summary.dead');
+          const dead = Number(pick(res, 'deadCount', 'dead', 'summary.dead') ?? 0);
           const checked = pick(res, 'checkedCount', 'checked', 'total', 'summary.total');
-          toast('批量测活完成', checked !== undefined ? `检测 ${checked} 条链接${dead !== undefined ? `，失效 ${dead} 条` : ''}` : (pick(res, 'message') || '测活已完成'), 'ok');
+          const srcDel = Number(pick(res, 'sourceDeletedCount', 'summary.sourceDeletedCount') ?? 0);
+          const deadHint = srcDel > 0
+            ? `，其中 ${srcDel} 条原文件已删或分享为空（可点「一键清理失效资料」）`
+            : (dead > 0 ? `，失效 ${dead} 条` : '');
+          toast('批量测活完成', checked !== undefined ? `检测 ${checked} 条链接${deadHint}` : (pick(res, 'message') || '测活已完成'), dead > 0 ? 'warn' : 'ok', 4800);
           load();
         } catch (err) { toastError(err, '批量测活失败'); }
+      });
+    }
+
+    function openCleanupDeadModal() {
+      const allDead = mem.items.filter((it) => it.allLinksDead);
+      const partialDead = mem.items.filter((it) => it.dead > 0 && !it.allLinksDead);
+      if (!allDead.length && !partialDead.length) {
+        toast('暂无失效资料需要清理', '当前资料库全部链接健康，可先点击「一键批量测活」巡检', 'ok', 2800);
+        return;
+      }
+      let mode = allDead.length ? 'delete_dead_items' : 'prune_dead_links';
+      openModal({
+        title: `一键清理失效资料 · 发现 ${allDead.length} 份全失效 / ${partialDead.length} 份部分死链`,
+        icon: 'broom',
+        wide: true,
+        body: `
+          <div class="stack" style="gap:12px">
+            <div class="seg" data-cd-mode role="tablist" aria-label="清理模式">
+              <button type="button" role="tab" data-m="delete_dead_items" aria-pressed="${mode === 'delete_dead_items'}" ${allDead.length ? '' : 'disabled'}>删除全部链接已失效的资料 (${allDead.length} 份)</button>
+              <button type="button" role="tab" data-m="prune_dead_links" aria-pressed="${mode === 'prune_dead_links'}">仅剔除所有失效死链（保留有效备链）</button>
+            </div>
+            <div data-cd-preview></div>
+            <div class="tiny muted">${icon('shield', 'sm')} 仅清理资料库中的失效记录，绝不会删除您网盘中任何文件，也绝不触碰私密隔离舱。</div>
+          </div>`,
+        foot: `<button type="button" class="btn ghost" data-close>取消</button><button type="button" class="btn danger" data-cd-go>${icon('broom', 'sm')}确认执行清理</button>`,
+        onMount: (m, close) => {
+          const prevEl = m.querySelector('[data-cd-preview]');
+          const goBtn = m.querySelector('[data-cd-go]');
+          const renderList = () => {
+            const targetList = mode === 'delete_dead_items' ? allDead : [...allDead, ...partialDead];
+            if (!targetList.length) {
+              prevEl.innerHTML = empty({ ic: 'okCircle', title: '此模式下没有需要清理的项目', desc: '请切换另一种清理模式。' });
+              goBtn.disabled = true;
+              return;
+            }
+            goBtn.disabled = false;
+            goBtn.innerHTML = mode === 'delete_dead_items'
+              ? `${icon('broom', 'sm')}确认清除 ${allDead.length} 份全失效资料`
+              : `${icon('broom', 'sm')}确认剔除全部失效死链`;
+            prevEl.innerHTML = `
+              <div class="notice ${mode === 'delete_dead_items' ? 'danger' : 'warn'} mb-s">
+                ${icon('alert')}
+                <div>${mode === 'delete_dead_items'
+                  ? `以下 <b>${allDead.length}</b> 份资料的全部网盘分享链均已失效（含原文件已从网盘删除或分享为空），确认后将从资料库干净清除：`
+                  : `将从以下 <b>${targetList.length}</b> 份资料中剔除全部已失效的死链，完好的有效备用网盘链接会继续保留：`}</div>
+              </div>
+              <div class="list" style="max-height:280px;overflow-y:auto;border:1px solid var(--line);border-radius:var(--radius)">
+                ${targetList.map((it) => `
+                  <div class="list-row" style="padding:9px 12px">
+                    <div class="file-ico">${icon('alert')}</div>
+                    <div style="min-width:0;flex:1">
+                      <div class="row-title">${esc(it.title)}</div>
+                      <div class="row-meta" style="color:var(--danger)">${esc(it.deadSummary || `失效链接 ${it.dead} 条`)}</div>
+                    </div>
+                    <div class="row-side">${it.allLinksDead ? badge('全部失效', 'danger') : badge(`死链 ${it.dead}/${it.links.length}`, 'warn')}</div>
+                  </div>`).join('')}
+              </div>`;
+          };
+          m.querySelector('[data-cd-mode]').addEventListener('click', (e) => {
+            const b = e.target.closest('[data-m]');
+            if (!b || b.disabled) return;
+            mode = b.dataset.m;
+            m.querySelectorAll('[data-cd-mode] [data-m]').forEach((x) => x.setAttribute('aria-pressed', String(x === b)));
+            renderList();
+          });
+          goBtn.addEventListener('click', (e) => busy(e.currentTarget, async () => {
+            try {
+              const res = await post('/library/cleanup-dead', {
+                mode,
+                itemIds: mode === 'delete_dead_items' ? allDead.map((x) => x.id) : undefined,
+              }, { timeout: 60000 });
+              const rmItems = Number(pick(res, 'removedItemsCount', 'deletedItemsCount') ?? 0);
+              const rmLinks = Number(pick(res, 'removedLinksCount', 'deletedLinksCount') ?? 0);
+              for (const id of asList(res, 'removedItemIds')) mem.selected.delete(String(id));
+              toast('失效资料清理完成', rmItems ? `已清除 ${rmItems} 份失效资料（含 ${rmLinks} 条死链）` : (rmLinks ? `已剔除 ${rmLinks} 条失效死链` : '清理已完成'), 'ok', 4200);
+              close();
+              load();
+            } catch (err) { toastError(err, '清理失效资料失败'); }
+          }));
+          renderList();
+        },
       });
     }
 
@@ -365,17 +546,7 @@ export default {
     }
 
     async function handoff(items, btn) {
-      await busy(btn, async () => {
-        let ok = 0;
-        for (const it of items) {
-          try {
-            const r = await post(`/library/${encodeURIComponent(it.id)}/handoff-opc`, {}, { allowFail: true });
-            if (r && r.pushed) ok++;
-            else toast('未推送', (r && (r.reason || r.message)) || '已生成标准交接清单供手工交接', 'warn');
-          } catch (err) { toastError(err, `推送失败：${it.title}`); }
-        }
-        if (ok) toast('已推送合规包到 OPC', `${ok} 份资料`, 'ok');
-      });
+      await triggerExternalPush(items, ctx, btn, load);
     }
 
     /* ---------- 导入 / 导出 ---------- */
@@ -430,8 +601,9 @@ export default {
       openModal({
         title: `导出资料库${ids ? ` · 已选 ${ids.length} 份` : ' · 全部'}`,
         icon: 'exportIco',
-        body: `<div class="grid grid-4">
-          ${[['json', 'JSON', 'doc'], ['syncpan', 'SyncPan', 'layers'], ['csv', 'CSV 表格', 'list'], ['markdown', 'Markdown', 'template']].map(([f, n, ic]) => `<button class="btn lg" data-fmt="${f}" style="flex-direction:column;height:auto;padding:16px">${icon(ic, 'lg')}${n}</button>`).join('')}
+        wide: true,
+        body: `<div class="grid" style="grid-template-columns:repeat(auto-fit,minmax(130px,1fr))">
+          ${[['promo', '推广文案', 'wand'], ['csv', 'CSV 表格', 'list'], ['json', 'JSON', 'doc'], ['syncpan', 'SyncPan', 'layers'], ['markdown', 'Markdown', 'template']].map(([f, n, ic]) => `<button type="button" class="btn lg" data-fmt="${f}" style="flex-direction:column;height:auto;padding:16px">${icon(ic, 'lg')}${n}</button>`).join('')}
         </div><div class="muted small mt">导出内容仅包含资料库公开链接，绝不包含私密隔舱数据与网盘凭据。</div>`,
         onMount: (m) => {
           m.addEventListener('click', (e) => {
@@ -442,8 +614,8 @@ export default {
                 const res = await post('/library/export', { format: b.dataset.fmt, ids });
                 let content = typeof res === 'string' ? res : pick(res, 'content', 'text', 'data');
                 if (content === undefined || typeof content !== 'string') content = JSON.stringify(res, null, 2);
-                const ext = b.dataset.fmt === 'markdown' ? 'md' : b.dataset.fmt === 'syncpan' ? 'json' : b.dataset.fmt;
-                const mime = { json: 'application/json', csv: 'text/csv', md: 'text/markdown' }[ext] || 'text/plain';
+                const ext = b.dataset.fmt === 'markdown' ? 'md' : b.dataset.fmt === 'syncpan' ? 'json' : b.dataset.fmt === 'promo' ? 'txt' : b.dataset.fmt;
+                const mime = { json: 'application/json', csv: 'text/csv', md: 'text/markdown', txt: 'text/plain' }[ext] || 'text/plain';
                 const blob = new Blob([b.dataset.fmt === 'csv' ? '\ufeff' + content : content], { type: `${mime};charset=utf-8` });
                 const a = document.createElement('a');
                 a.href = URL.createObjectURL(blob);
@@ -496,13 +668,16 @@ export default {
     const off = delegate(el, {
       import: openImport,
       export: openExport,
-      'go-pool': () => ctx.navigate('pool'),
+      monetize: () => ctx.openMonetize && ctx.openMonetize(),
+      'go-pool': () => ctx.navigate('settings', { drawer: 'engine', toastTitle: '已打开演示数据与引擎设置' }),
       'check-all': (b) => checkItems(undefined, b),
       'check-sel': (b) => checkItems([...mem.selected], b),
+      'cleanup-dead': openCleanupDeadModal,
       detail: (b) => { const it = findItem(b.dataset.iid); if (it) openDetail(it); },
       heal: (b) => { const it = findItem(b.dataset.iid); if (it) heal(it, b); },
       'promo-one': (b) => { const it = findItem(b.dataset.iid); if (it) promo([it], b); },
       'promo-sel': (b) => promo(selItems(), b),
+      'handoff-one': (b) => { const it = findItem(b.dataset.iid); if (it) handoff([it], b); },
       'handoff-sel': (b) => handoff(selItems(), b),
       remove: (b) => { const it = findItem(b.dataset.iid); if (it) removeItems([it]); },
       'remove-sel': () => removeItems(selItems()),
@@ -512,10 +687,11 @@ export default {
 
     render();
     load();
+    if (mem.subtab === 'autopost') switchSubtab('autopost');
 
     return {
-      unmount() { off(); offRefresh(); },
-      refresh: load,
+      unmount() { off(); offRefresh(); autopostInst && autopostInst.destroy(); },
+      refresh() { load(); autopostInst && autopostInst.reload(); },
       onEvent(type) { if (type === 'library.update') load(); },
     };
   },

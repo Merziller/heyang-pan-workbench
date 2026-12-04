@@ -1,0 +1,18 @@
+{
+  "name": "heyang-pan-workbench",
+  "displayName": "禾杨云盘工坊",
+  "version": "1.0.1",
+  "description": "禾杨云盘工坊 (Heyang CloudDrive Studio) — 多网盘聚合搜源、免登录测活、本地洗白加工上传、8+1 号池轮询换链、已有云盘文件一键建链入库与 SEP-1865 MCP Apps 可视化工作台。",
+  "logo": "assets/icon.png",
+  "author": {
+    "name": "Merziller（子墨） · 绍兴市柯桥区禾杨智绘软件开发工作室（禾杨智绘）",
+    "url": "https://github.com/Merziller/heyang-pan-workbench"
+  },
+  "homepage": "https://github.com/Merziller/heyang-pan-workbench#readme",
+  "repository": "https://github.com/Merziller/heyang-pan-workbench",
+  "suggestedPrompts": [
+    "打开禾杨云盘工坊并巡检 8+1 网盘号池容量与资料库健康状态",
+    "搜索 Python 办公自动化课件并批量免登录测活，把存活链接转存换链",
+    "扫描我的本地素材目录，清洗广告文件并同步上传到多个网盘生成推广文案"
+  ]
+}

@@ -15,14 +15,18 @@ import {
   BaseNetdiskProvider,
   DEFAULT_BROWSER_UA,
   generatePasscode4,
+  isCloudAdFileName,
   mergeCookieString,
   parseCookieMap,
   readFileSlice,
   readHttpResponse,
   sanitizeDiagnosticMessage,
+  streamDownloadToLocal,
   trimTrailingSlash,
   unconfiguredResult,
 } from './base.mjs';
+
+export const BAIDU_NETDISK_DOWNLOAD_UA = 'netdisk;P2SP;3.0.0.8;netdisk;11.12.3;PC;PC-Windows;10.0.19045';
 
 const execFileAsync = promisify(execFile);
 
@@ -79,6 +83,7 @@ export class BaiduPanHttpProvider extends BaseNetdiskProvider {
     return {
       ...super.getCapabilities(),
       uploadLocal: true,
+      downloadDirect: true,
     };
   }
 
@@ -113,6 +118,128 @@ export class BaiduPanHttpProvider extends BaseNetdiskProvider {
     return Boolean(this._resolveAuthMaterial().bduss);
   }
 
+  _extractHeaderValue(raw, name) {
+    const h = raw?.headers;
+    if (!h) return '';
+    if (typeof h.get === 'function') return String(h.get(name) || '').trim();
+    const target = String(name).toLowerCase();
+    for (const [k, v] of Object.entries(h)) {
+      if (String(k).toLowerCase() === target) return String(Array.isArray(v) ? v[0] : v || '').trim();
+    }
+    return '';
+  }
+
+  _extractSetCookiePairs(raw) {
+    const h = raw?.headers;
+    let list = [];
+    if (h && typeof h.getSetCookie === 'function') {
+      list = h.getSetCookie();
+    } else if (h) {
+      const sc = typeof h.get === 'function' ? h.get('set-cookie') : h['set-cookie'] || h['Set-Cookie'];
+      if (Array.isArray(sc)) list = sc;
+      else if (typeof sc === 'string' && sc.trim()) list = [sc];
+    }
+    const out = {};
+    for (const line of list) {
+      const first = String(line || '').split(';')[0];
+      const idx = first.indexOf('=');
+      if (idx <= 0) continue;
+      const k = first.slice(0, idx).trim();
+      const v = first.slice(idx + 1).trim();
+      if (k && v && v.toLowerCase() !== 'deleted') out[k] = v;
+    }
+    return out;
+  }
+
+  /**
+   * 百度网盘子域 SSO 自动自愈：
+   * 当 BDUSS 有效但缺少 pan.baidu.com 域签发的 STOKEN / PANPSC（例如刚从 passport.baidu.com 扫码返回，
+   * 或只填了 BDUSS）导致 /api/quota 等高敏接口报 HTTP 400 / errno -6「用户未登录」时，
+   * 跟随 pan.baidu.com/disk/main 的标准 302 跳转链获取真正的网盘 STOKEN + PANPSC 并通过 onCredentialRotated 原子持久化。
+   */
+  async refreshPanSessionCookies() {
+    const auth = this._resolveAuthMaterial();
+    if (!auth.bduss) return { ok: false, rotated: false, message: '缺少 BDUSS，无法刷新百度网盘子域会话' };
+
+    const jar = new Map(parseCookieMap(auth.cookie));
+    jar.set('BDUSS', auth.bduss);
+    const prevStoken = String(jar.get('STOKEN') || '');
+    const prevPanPsc = String(jar.get('PANPSC') || '');
+    // 先移除可能来自 passport.baidu.com 域的旧 STOKEN，让 pan.baidu.com 走完整 302 链签发网盘专用 STOKEN
+    jar.delete('STOKEN');
+
+    let curUrl = `${this.baseUrl}/disk/main`;
+    let gotPanStoken = false;
+    let gotPanPsc = false;
+    try {
+      for (let hop = 0; hop < 6; hop++) {
+        const cookieHeader = [...jar.entries()].map(([k, v]) => `${k}=${v}`).join('; ');
+        const raw = await this.httpClient(curUrl, {
+          method: 'GET',
+          headers: {
+            Cookie: cookieHeader,
+            'User-Agent': DEFAULT_BROWSER_UA,
+            Accept: 'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8',
+          },
+          redirect: 'manual',
+          timeoutMs: this.timeoutMs,
+        });
+        const status = Number(raw?.status || 0);
+        const setPairs = this._extractSetCookiePairs(raw);
+        let curHost = '';
+        try {
+          curHost = new URL(curUrl).hostname.toLowerCase();
+        } catch {
+          curHost = '';
+        }
+        const isPanHost = curHost === 'pan.baidu.com' || curHost === new URL(this.baseUrl).hostname.toLowerCase();
+        for (const [k, v] of Object.entries(setPairs)) {
+          jar.set(k, v);
+          if (k === 'STOKEN' && isPanHost) gotPanStoken = true;
+          if (k === 'PANPSC') gotPanPsc = true;
+        }
+        // 及时消费/取消响应体避免连接挂起
+        if (raw && typeof raw.body?.cancel === 'function') {
+          await raw.body.cancel().catch(() => {});
+        }
+        const loc = this._extractHeaderValue(raw, 'location');
+        if (status >= 300 && status < 400 && loc) {
+          curUrl = new URL(loc, curUrl).toString();
+        } else {
+          break;
+        }
+      }
+    } catch (err) {
+      return { ok: false, rotated: false, message: sanitizeDiagnosticMessage(err?.message || err) };
+    }
+
+    const nextStoken = String(jar.get('STOKEN') || '').trim();
+    const nextPanPsc = String(jar.get('PANPSC') || '').trim();
+    const changed = Boolean(
+      (gotPanStoken && nextStoken) ||
+      (gotPanPsc && nextPanPsc) ||
+      (nextStoken && nextStoken !== prevStoken) ||
+      (nextPanPsc && nextPanPsc !== prevPanPsc)
+    );
+    if (!changed) {
+      return { ok: false, rotated: false, message: '百度 302 会话刷新未获得新的网盘 STOKEN/PANPSC' };
+    }
+
+    const mergedCookie = [...jar.entries()].map(([k, v]) => `${k}=${v}`).join('; ');
+    this._staticCookie = mergedCookie;
+    this._staticBduss = String(jar.get('BDUSS') || auth.bduss);
+    if (nextStoken) this._staticStoken = nextStoken;
+
+    await this._notifyCredentialRotated({
+      cookie: this._staticCookie,
+      bduss: this._staticBduss,
+      stoken: this._staticStoken,
+      ...(this._cachedBdstoken ? { bdstoken: this._cachedBdstoken } : {}),
+    });
+
+    return { ok: true, rotated: true, hasPanStoken: Boolean(nextStoken), hasPanPsc: Boolean(nextPanPsc) };
+  }
+
   _buildUrl(base, endpointPath, query = {}) {
     const cleanPath = endpointPath.startsWith('/') ? endpointPath : `/${endpointPath}`;
     const url = new URL(`${trimTrailingSlash(base)}${cleanPath}`);
@@ -129,7 +256,7 @@ export class BaiduPanHttpProvider extends BaseNetdiskProvider {
   async _requestJson(
     method,
     endpointPath,
-    { base = this.baseUrl, query = {}, form = null, body = null, headers = {}, extraCookies = {}, timeoutMs } = {}
+    { base = this.baseUrl, query = {}, form = null, body = null, headers = {}, extraCookies = {}, timeoutMs, retrySession = true } = {}
   ) {
     const auth = this._resolveAuthMaterial();
     if (!auth.bduss) return unconfiguredResult('baidu', '未配置百度网盘 BDUSS/STOKEN Cookie');
@@ -165,8 +292,29 @@ export class BaiduPanHttpProvider extends BaseNetdiskProvider {
       });
       const parsed = await readHttpResponse(raw);
       const payload = parsed.json;
-      if (parsed.status === 401 || parsed.status === 403) {
-        return { ok: false, code: 'AUTH_EXPIRED', mode: 'live_http', provider: 'baidu', http_status: parsed.status, message: sanitizeDiagnosticMessage(payload?.errmsg || `百度鉴权失败 HTTP ${parsed.status}`) };
+      const payloadErrno = payload && typeof payload === 'object' ? Number(payload.errno ?? payload.error_code ?? 0) : 0;
+      const errText = String(payload?.errmsg || payload?.show_msg || parsed.text || '');
+      const isHttpAuth =
+        parsed.status === 401 ||
+        parsed.status === 403 ||
+        (parsed.status === 400 && (payloadErrno === -6 || payloadErrno === -9 || /用户未登录|not\s*login/i.test(errText)));
+
+      if (isHttpAuth) {
+        if (retrySession && auth.bduss) {
+          const healed = await this.refreshPanSessionCookies();
+          if (healed.ok) {
+            return this._requestJson(method, endpointPath, { base, query, form, body, headers, extraCookies, timeoutMs, retrySession: false });
+          }
+        }
+        return {
+          ok: false,
+          code: 'AUTH_EXPIRED',
+          mode: 'live_http',
+          provider: 'baidu',
+          errno: payloadErrno || undefined,
+          http_status: parsed.status,
+          message: sanitizeDiagnosticMessage(payload?.errmsg || `百度鉴权失败 HTTP ${parsed.status}`),
+        };
       }
       if (parsed.status === 429) {
         return { ok: false, code: 'RATE_LIMITED', mode: 'live_http', provider: 'baidu', http_status: 429, message: '百度接口触发频控 HTTP 429' };
@@ -176,7 +324,13 @@ export class BaiduPanHttpProvider extends BaseNetdiskProvider {
       }
       const errno = Number(payload.errno ?? payload.error_code ?? 0);
       if (errno !== 0) {
-        const isAuth = errno === -6 || errno === -9;
+        const isAuth = errno === -6 || errno === -9 || /用户未登录|not\s*login/i.test(String(payload.errmsg || ''));
+        if (isAuth && retrySession && auth.bduss) {
+          const healed = await this.refreshPanSessionCookies();
+          if (healed.ok) {
+            return this._requestJson(method, endpointPath, { base, query, form, body, headers, extraCookies, timeoutMs, retrySession: false });
+          }
+        }
         return { ok: false, code: isAuth ? 'AUTH_EXPIRED' : 'BAIDU_API_ERROR', mode: 'live_http', provider: 'baidu', errno, http_status: parsed.status, message: sanitizeDiagnosticMessage(payload.errmsg || payload.show_msg || `百度接口错误 errno=${errno}`), data: payload };
       }
       return { ok: true, code: 'OK', mode: 'live_http', provider: 'baidu', http_status: parsed.status, data: payload, setCookies: parsed.setCookies };
@@ -205,8 +359,24 @@ export class BaiduPanHttpProvider extends BaseNetdiskProvider {
     const d = res.data || {};
     const total = Number(d.total || 0);
     const used = Number(d.used || 0);
-    const free = Number(d.free ?? Math.max(0, total - used));
-    return { ok: true, code: 'OK', mode: 'live_http', provider: 'baidu', authenticated: true, total, used, free, total_capacity: total, use_capacity: used, free_capacity: free, expire: Boolean(d.expire) };
+    // 百度 /api/quota 的 d.free 字段含义为“免费基础空间配额（通常 2TB）”，真实剩余空间必须按 total - used 计算
+    const free = Math.max(0, total - used);
+    const freeTierCapacity = Number(d.free || 0);
+    return {
+      ok: true,
+      code: 'OK',
+      mode: 'live_http',
+      provider: 'baidu',
+      authenticated: true,
+      total,
+      used,
+      free,
+      total_capacity: total,
+      use_capacity: used,
+      free_capacity: free,
+      free_tier_capacity: freeTierCapacity,
+      expire: Boolean(d.expire),
+    };
   }
 
   async listDir({ dir = '/', page = 1, num = 100, order = 'time', desc = 1 } = {}) {
@@ -246,7 +416,33 @@ export class BaiduPanHttpProvider extends BaseNetdiskProvider {
       form: { path: cleanDir, isdir: '1', size: '0', block_list: '[]', rtype: '0' },
     });
     if (!res.ok && res.errno !== -8) return res;
-    return { ok: true, code: 'OK', mode: 'live_http', provider: 'baidu', dir: cleanDir, path: String(res.data?.path || cleanDir), fs_id: res.data?.fs_id ?? '', created: res.ok };
+    let fsId = res.data?.fs_id ?? '';
+    // 若目录已存在（errno=-8）且未返回 fs_id，尝试查父目录反查精确 fs_id 供目录级建链使用
+    if (!fsId && cleanDir !== '/') {
+      try {
+        const lastSlash = cleanDir.lastIndexOf('/');
+        const parentPath = lastSlash <= 0 ? '/' : cleanDir.slice(0, lastSlash);
+        const baseName = cleanDir.slice(lastSlash + 1);
+        const listed = await this.listDir({ dir: parentPath, page: 1, num: 200 });
+        if (listed?.ok && Array.isArray(listed.files)) {
+          const hit = listed.files.find((f) => f.dir && (f.path === cleanDir || f.file_name === baseName));
+          if (hit?.fs_id) fsId = hit.fs_id;
+        }
+      } catch {
+        // 忽略反查瞬态异常
+      }
+    }
+    return {
+      ok: true,
+      code: 'OK',
+      mode: 'live_http',
+      provider: 'baidu',
+      dir: cleanDir,
+      path: String(res.data?.path || cleanDir),
+      fs_id: fsId,
+      fid: fsId ? String(fsId) : '',
+      created: res.ok,
+    };
   }
 
   async deleteFiles({ paths = [], fileIds = [] } = {}) {
@@ -256,7 +452,7 @@ export class BaiduPanHttpProvider extends BaseNetdiskProvider {
     if (list.length === 0) return { ok: true, code: 'OK', mode: 'live_http', provider: 'baidu', deleted_paths: [], skipped: true };
     const bdstoken = await this._ensureBdstoken();
     const res = await this._requestJson('POST', '/api/filemanager', {
-      query: { opera: 'delete', async: 2, onnest: 'fail', ...(bdstoken ? { bdstoken } : {}) },
+      query: { opera: 'delete', async: 0, onnest: 'fail', ...(bdstoken ? { bdstoken } : {}) },
       form: { filelist: JSON.stringify(list) },
     });
     if (!res.ok) return res;
@@ -277,7 +473,29 @@ export class BaiduPanHttpProvider extends BaseNetdiskProvider {
     return { ok: true, code: 'OK', mode: 'live_http', provider: 'baidu', path: safePath, file_name: safeName };
   }
 
-  async transferShareUrl({ shareUrl, passcode = '', toDir = '/HeyangPan_Temp' } = {}) {
+  async moveFiles({ paths = [], items = [], destDir = '/', targetDirPath = '' } = {}) {
+    if (!this.hasCredential()) return unconfiguredResult('baidu');
+    const cleanDest = `/${String(targetDirPath || destDir || '/').replace(/^\/+|\/+$/g, '')}`;
+    const rawItems = Array.isArray(items) && items.length > 0 ? items : paths;
+    const filelist = (Array.isArray(rawItems) ? rawItems : [rawItems])
+      .map((entry) => {
+        const srcPath = typeof entry === 'object' ? String(entry.path || '').trim() : String(entry || '').trim();
+        if (!srcPath) return null;
+        const newname = (typeof entry === 'object' ? String(entry.newname || entry.name || '').trim() : '') || path.posix.basename(srcPath);
+        return { path: srcPath, dest: cleanDest, newname, ondup: 'newcopy' };
+      })
+      .filter(Boolean);
+    if (filelist.length === 0) return { ok: true, code: 'OK', mode: 'live_http', provider: 'baidu', moved_paths: [], skipped: true };
+    const bdstoken = await this._ensureBdstoken();
+    const res = await this._requestJson('POST', '/api/filemanager', {
+      query: { opera: 'move', async: 2, onnest: 'fail', ...(bdstoken ? { bdstoken } : {}) },
+      form: { filelist: JSON.stringify(filelist) },
+    });
+    if (!res.ok) return res;
+    return { ok: true, code: 'OK', mode: 'live_http', provider: 'baidu', moved_paths: filelist.map((f) => f.path), dest: cleanDest, taskid: res.data?.taskid ?? null };
+  }
+
+  async transferShareUrl({ shareUrl, passcode = '', toDir = '/HeyangPan_Temp', selectedFids = [] } = {}) {
     if (!this.hasCredential()) return unconfiguredResult('baidu');
     const parsed = parseBaiduShareUrl(shareUrl);
     if (!parsed.ok) return { ok: false, code: 'INVALID_SHARE_URL', mode: 'live_http', provider: 'baidu', message: '无效的百度网盘分享链接' };
@@ -315,7 +533,14 @@ export class BaiduPanHttpProvider extends BaseNetdiskProvider {
     const shareId = String(listRes.data?.share_id || listRes.data?.shareid || '').trim();
     const uk = String(listRes.data?.uk || listRes.data?.share_uk || '').trim();
     const items = Array.isArray(listRes.data?.list) ? listRes.data.list : [];
-    const fsIds = items.map((it) => it.fs_id).filter((id) => id !== undefined && id !== null);
+    const selList = Array.isArray(selectedFids) ? selectedFids.filter(Boolean) : [];
+    const fsIds =
+      selList.length > 0
+        ? selList
+            .map((s) => (typeof s === 'object' ? s.fs_id ?? s.fid ?? s.fileId : s))
+            .filter((id) => id !== undefined && id !== null && String(id).trim() !== '')
+            .map((id) => (/^\d+$/.test(String(id)) ? Number(id) : id))
+        : items.map((it) => it.fs_id).filter((id) => id !== undefined && id !== null);
     if (!shareId || !uk || fsIds.length === 0) {
       return { ok: false, code: 'BAIDU_SHARE_DETAIL_INCOMPLETE', mode: 'live_http', provider: 'baidu', message: '百度分享页未返回完整文件清单' };
     }
@@ -375,18 +600,19 @@ export class BaiduPanHttpProvider extends BaseNetdiskProvider {
     return { ok: true, code: 'OK', mode: 'live_http', provider: 'baidu', share_id: d.shareid ?? d.share_id ?? '', share_url: shareUrl, passcode: String(d.pwd || effectivePwd || ''), period: Number(period || 0) };
   }
 
-  async uploadLocalFile({ localPath, remoteDir = '/HeyangPan_Archive', baiduPcsBin = '', preferHttp = false, onProgress = null } = {}) {
+  async uploadLocalFile({ localPath, remoteDir = '/HeyangPan_Archive', fileName: overrideFileName = '', baiduPcsBin = '', preferHttp = false, onProgress = null } = {}) {
     if (!this.hasCredential()) return unconfiguredResult('baidu');
     const targetPath = String(localPath || '').trim();
     if (!targetPath || !fs.existsSync(targetPath)) {
       return { ok: false, code: 'FILE_NOT_FOUND', mode: 'live_http', provider: 'baidu', message: `待上传本地文件不存在: ${targetPath}` };
     }
     const cleanRemoteDir = `/${String(remoteDir || '/HeyangPan_Archive').replace(/^\/+|\/+$/g, '')}`;
-    const fileName = path.basename(targetPath);
+    const localBaseName = path.basename(targetPath);
+    const fileName = String(overrideFileName || localBaseName).trim() || localBaseName;
     const remoteFilePath = `${cleanRemoteDir}/${fileName}`;
 
     const explicitBin = String(baiduPcsBin || this.baiduPcsBin || '').trim();
-    if (!preferHttp && explicitBin) {
+    if (!preferHttp && explicitBin && fileName === localBaseName) {
       try {
         const execRes = await this.execFileFn(explicitBin, ['upload', targetPath, cleanRemoteDir], {
           shell: false,
@@ -493,5 +719,333 @@ export class BaiduPanHttpProvider extends BaseNetdiskProvider {
       size: Number(createRes.data?.size || size),
       parts_count: totalParts,
     };
+  }
+
+  /**
+   * 零落盘纯内存分片上传（本地写入 0 B，峰值内存恒定 ~4MB）：
+   * 1. 先以 4MB blockMd5List 调 /api/precreate 探测跨盘秒传（return_type===2 直接秒传）；
+   * 2. 未命中秒传则循环向 readChunk(offset, len) 拉取 4MB 纯内存分片直传 superfile2 -> /api/create 合并！
+   */
+  async uploadFromStreamSource({
+    fileName = '',
+    size = 0,
+    blockMd5List = [],
+    remoteDir = '/HeyangPan_Archive',
+    readChunk = null,
+    onProgress = null,
+  } = {}) {
+    if (!this.hasCredential()) return unconfiguredResult('baidu');
+    const safeName = String(fileName || '').trim();
+    if (!safeName) {
+      return { ok: false, code: 'BAD_REQUEST', mode: 'live_http', provider: 'baidu', message: 'fileName 不能为空' };
+    }
+    if (typeof readChunk !== 'function') {
+      return { ok: false, code: 'BAD_REQUEST', mode: 'live_http', provider: 'baidu', message: 'readChunk 分片读取器不能为空' };
+    }
+    const cleanBlockMd5s = Array.isArray(blockMd5List) ? blockMd5List.map(String).filter(Boolean) : [];
+    if (cleanBlockMd5s.length === 0) {
+      return { ok: false, code: 'BAD_REQUEST', mode: 'live_http', provider: 'baidu', message: '百度零落盘上传需要有效的 4MB blockMd5List' };
+    }
+
+    const totalSize = Math.max(0, Number(size || 0));
+    const chunkSize = 4 * 1024 * 1024;
+    const totalParts = Math.max(1, Math.ceil(totalSize / chunkSize));
+    const normalizedDir = `/${String(remoteDir || '/HeyangPan_Archive').replace(/^\/+|\/+$/g, '')}`;
+    const remoteFilePath = normalizedDir === '/' ? `/${safeName}` : `${normalizedDir}/${safeName}`;
+
+    const bdstoken = await this._ensureBdstoken();
+    const preRes = await this._requestJson('POST', '/api/precreate', {
+      query: { ...(bdstoken ? { bdstoken } : {}) },
+      form: {
+        path: remoteFilePath,
+        size: String(totalSize),
+        isdir: '0',
+        autoinit: '1',
+        rtype: '1',
+        block_list: JSON.stringify(cleanBlockMd5s),
+      },
+    });
+    if (!preRes.ok) return preRes;
+
+    if (Number(preRes.data?.return_type || 0) === 2) {
+      const fsId = preRes.data?.info?.fs_id ?? preRes.data?.fs_id ?? '';
+      if (onProgress) onProgress({ uploadedBytes: totalSize, totalBytes: totalSize, percent: 100 });
+      return {
+        ok: true,
+        code: 'OK',
+        mode: 'live_http',
+        engine: 'baidu_http_pcs_zero_disk',
+        provider: 'baidu',
+        rapid_upload: true,
+        transferMode: 'zero_disk_instant',
+        localDiskPeakBytes: 0,
+        fs_id: fsId,
+        fid: String(fsId),
+        remote_path: String(preRes.data?.info?.path || remoteFilePath),
+        file_name: safeName,
+        size: totalSize,
+        parts_count: totalParts,
+      };
+    }
+
+    const uploadId = String(preRes.data?.uploadid || '').trim();
+    if (!uploadId) {
+      return { ok: false, code: 'BAIDU_PRECREATE_NO_UPLOADID', mode: 'live_http', provider: 'baidu', message: '百度 /api/precreate 未返回 uploadid' };
+    }
+
+    const auth = this._resolveAuthMaterial();
+    const uploadedMd5s = [];
+    let uploadedBytes = 0;
+
+    for (let partseq = 0; partseq < totalParts; partseq++) {
+      const offset = partseq * chunkSize;
+      const len = Math.min(chunkSize, Math.max(0, totalSize - offset));
+      let chunkBuf;
+      try {
+        const rawChunk = len > 0 ? await readChunk(offset, len) : Buffer.alloc(0);
+        chunkBuf = Buffer.isBuffer(rawChunk) ? rawChunk : Buffer.from(rawChunk || []);
+      } catch (err) {
+        return {
+          ok: false,
+          code: 'STREAM_CHUNK_READ_FAILED',
+          mode: 'live_http',
+          provider: 'baidu',
+          partseq,
+          message: sanitizeDiagnosticMessage(err?.message || err || `读取源分片 ${partseq} 失败`),
+        };
+      }
+
+      const superUrl = new URL(`${this.pcsBaseUrl}/rest/2.0/pcs/superfile2`);
+      superUrl.searchParams.set('method', 'upload');
+      superUrl.searchParams.set('app_id', '250528');
+      superUrl.searchParams.set('type', 'tmpfile');
+      superUrl.searchParams.set('path', remoteFilePath);
+      superUrl.searchParams.set('uploadid', uploadId);
+      superUrl.searchParams.set('partseq', String(partseq));
+
+      const partRaw = await this.httpClient(superUrl.toString(), {
+        method: 'POST',
+        headers: {
+          Cookie: auth.cookie,
+          'User-Agent': DEFAULT_BROWSER_UA,
+          'Content-Type': 'application/octet-stream',
+        },
+        body: chunkBuf,
+        timeoutMs: Math.max(this.timeoutMs, 120000),
+      });
+      const partParsed = await readHttpResponse(partRaw);
+      if (!partParsed.ok || (partParsed.json && Number(partParsed.json.error_code ?? 0) !== 0)) {
+        return {
+          ok: false,
+          code: 'UPLOAD_PART_FAILED',
+          mode: 'live_http',
+          provider: 'baidu',
+          partseq,
+          http_status: partParsed.status,
+          message: sanitizeDiagnosticMessage(partParsed.json?.error_msg || `百度零落盘分片 ${partseq} 上传失败 HTTP ${partParsed.status}`),
+        };
+      }
+      uploadedMd5s.push(String(partParsed.json?.md5 || cleanBlockMd5s[partseq] || ''));
+      uploadedBytes += chunkBuf.length;
+      if (onProgress) {
+        onProgress({
+          uploadedBytes,
+          totalBytes: totalSize,
+          percent: totalSize > 0 ? Math.min(99, Math.round((uploadedBytes / totalSize) * 100)) : 99,
+        });
+      }
+    }
+
+    const createRes = await this._requestJson('POST', '/api/create', {
+      query: { ...(bdstoken ? { bdstoken } : {}) },
+      form: {
+        path: remoteFilePath,
+        size: String(totalSize),
+        isdir: '0',
+        rtype: '1',
+        uploadid: uploadId,
+        block_list: JSON.stringify(uploadedMd5s),
+      },
+    });
+    if (!createRes.ok) return createRes;
+    if (onProgress) onProgress({ uploadedBytes: totalSize, totalBytes: totalSize, percent: 100 });
+    return {
+      ok: true,
+      code: 'OK',
+      mode: 'live_http',
+      engine: 'baidu_http_pcs_zero_disk',
+      provider: 'baidu',
+      rapid_upload: false,
+      transferMode: 'zero_disk_stream',
+      localDiskPeakBytes: 0,
+      fs_id: createRes.data?.fs_id ?? '',
+      fid: String(createRes.data?.fs_id ?? ''),
+      remote_path: String(createRes.data?.path || remoteFilePath),
+      file_name: safeName,
+      md5: String(createRes.data?.md5 || ''),
+      size: Number(createRes.data?.size || totalSize),
+      parts_count: totalParts,
+    };
+  }
+
+  /** 递归列出百度临时转存目录下的全部文件 */
+  async listSavedFiles({ dir = '/', savedPaths = [], savedFids = [], cleanAds = true, maxDepth = 4 } = {}) {
+    if (!this.hasCredential()) return unconfiguredResult('baidu');
+    const files = [];
+    const allowPathSet = Array.isArray(savedPaths) && savedPaths.length > 0 ? new Set(savedPaths.map(String)) : null;
+    const allowFidSet = !allowPathSet && Array.isArray(savedFids) && savedFids.length > 0 ? new Set(savedFids.map(String)) : null;
+
+    const walk = async (curDir, prefix, depth, useFilter) => {
+      if (depth > maxDepth) return { ok: true };
+      let page = 1;
+      while (page <= 10) {
+        const listed = await this.listDir({ dir: curDir, page, num: 100 });
+        if (!listed.ok) return listed;
+        for (const f of listed.files || []) {
+          if (useFilter && allowPathSet && !allowPathSet.has(f.path)) continue;
+          if (useFilter && allowFidSet && !allowFidSet.has(String(f.fs_id)) && !allowFidSet.has(String(f.fid))) continue;
+          if (cleanAds && !f.dir && isCloudAdFileName(f.file_name)) continue;
+          const relPath = prefix ? `${prefix}/${f.file_name}` : f.file_name;
+          if (f.dir) {
+            const sub = await walk(f.path, relPath, depth + 1, false);
+            if (!sub.ok) return sub;
+          } else {
+            files.push({
+              fid: String(f.fs_id || f.path),
+              fs_id: f.fs_id,
+              path: String(f.path || ''),
+              file_name: String(f.file_name || ''),
+              relPath,
+              size: Number(f.size || 0),
+            });
+          }
+        }
+        if ((listed.files || []).length < 100) break;
+        page += 1;
+      }
+      return { ok: true };
+    };
+
+    const walked = await walk(String(dir || '/'), '', 0, Boolean(allowPathSet || allowFidSet));
+    if (!walked.ok) return walked;
+    const totalBytes = files.reduce((sum, f) => sum + Number(f.size || 0), 0);
+    return {
+      ok: true,
+      code: 'OK',
+      mode: 'live_http',
+      provider: 'baidu',
+      files,
+      totalBytes,
+    };
+  }
+
+  /** 获取百度网盘高速直链（优先 locateDownload / filemetas dlink，配合 netdisk UA + Cookie） */
+  async getDownloadUrl(fidOrPath) {
+    if (!this.hasCredential()) return unconfiguredResult('baidu');
+    const auth = this._resolveAuthMaterial();
+    let targetPath = '';
+    let targetFsId = '';
+    let fileName = '';
+    let size = 0;
+
+    if (fidOrPath && typeof fidOrPath === 'object') {
+      targetPath = String(fidOrPath.path || '').trim();
+      targetFsId = String(fidOrPath.fs_id || fidOrPath.fid || '').trim();
+      fileName = String(fidOrPath.file_name || '').trim();
+      size = Number(fidOrPath.size || 0);
+    } else {
+      const raw = String(fidOrPath || '').trim();
+      if (raw.startsWith('/')) targetPath = raw;
+      else targetFsId = raw;
+    }
+
+    if (!targetPath && !targetFsId) {
+      return { ok: false, code: 'BAD_REQUEST', mode: 'live_http', provider: 'baidu', message: 'fs_id 或 path 不能为空' };
+    }
+
+    let dlink = '';
+    // 1. 优先尝试 locateDownload（已知 path 时直接定位高速直链）
+    if (targetPath) {
+      const locateRes = await this._requestJson('GET', '/rest/2.0/pcs/file', {
+        base: this.pcsBaseUrl,
+        query: { method: 'locatedownload', path: targetPath, ver: '4.0' },
+        headers: { 'User-Agent': BAIDU_NETDISK_DOWNLOAD_UA },
+      });
+      if (locateRes.ok) {
+        const urls = Array.isArray(locateRes.data?.urls) ? locateRes.data.urls : [];
+        const firstUrl = String(urls[0]?.url || locateRes.data?.dlink || '').trim();
+        if (firstUrl) {
+          dlink = firstUrl;
+          fileName = fileName || path.basename(targetPath);
+        }
+      }
+    }
+
+    // 2. 使用 /api/filemetas?dlink=1 获取 dlink 或反查 path 后再 locateDownload
+    if (!dlink && targetFsId) {
+      const metaRes = await this._requestJson('GET', '/api/filemetas', {
+        query: { dlink: '1', fsids: JSON.stringify([/^\d+$/.test(targetFsId) ? Number(targetFsId) : targetFsId]) },
+      });
+      if (!metaRes.ok) return metaRes;
+      const list = Array.isArray(metaRes.data?.info)
+        ? metaRes.data.info
+        : Array.isArray(metaRes.data?.list)
+          ? metaRes.data.list
+          : [];
+      const info = list[0] || {};
+      dlink = String(info.dlink || '').trim();
+      targetPath = targetPath || String(info.path || '').trim();
+      fileName = fileName || String(info.filename || info.server_filename || path.basename(targetPath || ''));
+      size = size || Number(info.size || 0);
+
+      if (!dlink && targetPath) {
+        const locateRes = await this._requestJson('GET', '/rest/2.0/pcs/file', {
+          base: this.pcsBaseUrl,
+          query: { method: 'locatedownload', path: targetPath, ver: '4.0' },
+          headers: { 'User-Agent': BAIDU_NETDISK_DOWNLOAD_UA },
+        });
+        if (locateRes.ok) {
+          const urls = Array.isArray(locateRes.data?.urls) ? locateRes.data.urls : [];
+          dlink = String(urls[0]?.url || locateRes.data?.dlink || '').trim();
+        }
+      }
+    }
+
+    if (!dlink) {
+      return { ok: false, code: 'BAIDU_DOWNLOAD_URL_MISSING', mode: 'live_http', provider: 'baidu', message: '百度网盘未返回有效文件下载直链' };
+    }
+
+    return {
+      ok: true,
+      code: 'OK',
+      mode: 'live_http',
+      provider: 'baidu',
+      fid: targetFsId || targetPath,
+      path: targetPath,
+      file_name: fileName,
+      size,
+      download_url: dlink,
+      headers: {
+        'User-Agent': BAIDU_NETDISK_DOWNLOAD_UA,
+        Cookie: auth.cookie,
+        Referer: `${this.baseUrl}/disk/main`,
+      },
+    };
+  }
+
+  /** 将百度网盘文件带 netdisk UA + Cookie 流式写盘 */
+  async downloadFileToLocal(fidOrPath, localPath, onProgress = null, opts = {}) {
+    const dlInfo = await this.getDownloadUrl(fidOrPath);
+    if (!dlInfo.ok) return dlInfo;
+    return streamDownloadToLocal({
+      url: dlInfo.download_url,
+      localPath,
+      headers: dlInfo.headers,
+      httpClient: this.httpClient,
+      timeoutMs: Math.max(this.timeoutMs, Number(opts.timeoutMs || 300000)),
+      onProgress,
+      signal: opts.signal || null,
+      provider: 'baidu',
+    });
   }
 }

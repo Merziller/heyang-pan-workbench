@@ -40,6 +40,7 @@ desktop.ini
 
 # 视频渲染工程、成品大体积媒体与打包 tarball（绝不入仓；docs/screenshots/ 保留入仓）
 studio-video/
+studio-video-v2/
 release-media/
 *.tgz
 !docs/screenshots/

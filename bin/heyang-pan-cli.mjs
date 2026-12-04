@@ -25,12 +25,13 @@ import {
   ensureLocalDaemonRunning,
   openUrlInBrowser,
   probeWorkbenchHealth,
+  resolveDefaultDataDir,
 } from '../scripts/start-local.mjs'
 
 const __filename = fileURLToPath(import.meta.url)
 
 function printHelp() {
-  process.stdout.write(`禾杨云盘工坊 (Heyang CloudDrive Studio) CLI v1.0.0
+  process.stdout.write(`禾杨云盘工坊 (Heyang CloudDrive Studio) CLI v1.0.1
 Copyright (c) 2026 绍兴市柯桥区禾杨智绘软件开发工作室（禾杨智绘） & Merziller（子墨）
 
 用法：
@@ -40,6 +41,7 @@ Copyright (c) 2026 绍兴市柯桥区禾杨智绘软件开发工作室（禾杨�
   studio [--open] [--port 43120] [--fg]   启动可视化工作台（默认 Windows 零黑窗后台守护）
   doctor [--json]                         全项环境体检（Node/SQLite/FFmpeg/rclone/服务/Magpie）
   mcp    [--http] [--mcp-port 43121]      启动 MCP Server（默认 Stdio，可选 Streamable HTTP）
+  setup  <dsh|agy|claude|codex|chatgpt|workbuddy> [--json]  输出指定智能体客户端的零错误安装配置
   search <关键词> [--provider ...]        调用本机工坊通道 1 聚合搜盘（云端直转存零占盘）
   pool   [--cleanup] [--json]             查看 8+1 网盘号池水位，或 --cleanup 清理临时转存区
   space  [--json]                         查看通道 2 本地磁盘余量与传完自动删源累计释放空间
@@ -325,7 +327,7 @@ async function cmdStatus() {
 }
 
 function cmdStop() {
-  const pidPath = path.join(process.env.PAN_DATA_DIR || path.join(REPO_ROOT, 'data'), 'workbench.pid')
+  const pidPath = path.join(resolveDefaultDataDir(), 'workbench.pid')
   if (!fs.existsSync(pidPath)) {
     process.stdout.write('未找到后台 PID 文件，无需停止。\n')
     return
@@ -342,6 +344,104 @@ function cmdStop() {
   try {
     fs.unlinkSync(pidPath)
   } catch {}
+}
+
+function cmdSetup(args) {
+  const target = String(args.find((a) => !a.startsWith('-')) || 'all').toLowerCase()
+  const asJson = args.includes('--json')
+  const mcpEntry = path.join(REPO_ROOT, 'bin', 'heyang-pan-mcp.mjs')
+  const mcpEntryPosix = mcpEntry.replace(/\\/g, '/')
+  const repoPosix = REPO_ROOT.replace(/\\/g, '/')
+
+  const configs = {
+    dsh: {
+      client: 'DeepSeek Harness (DSH >= 0.2.2-rc.5)',
+      command: 'dsh plugin --profile desktop add github:Merziller/heyang-pan-workbench',
+      note: '已在 package.json 声明 exports["./client"]、webServer.register 路由与 14 个工具 output.render。',
+    },
+    agy: {
+      client: 'Antigravity (SEP-1865 MCP Apps)',
+      pluginDir: '~/.gemini/config/plugins/heyang-pan-workbench/',
+      mcpConfig: {
+        mcpServers: {
+          'heyang-pan-workbench': {
+            command: 'node',
+            args: [mcpEntryPosix],
+            env: { PAN_HOST: '127.0.0.1', PAN_PORT: '43120' },
+          },
+        },
+      },
+      note: '也可直接将整个仓库复制或软链接至 ~/.gemini/config/plugins/heyang-pan-workbench/（内置 plugin.json + mcp_config.json + assets/icon.png + skills/）。',
+    },
+    claude: {
+      client: 'Claude Code & Claude Desktop',
+      cliCommand: `claude mcp add heyang-pan-workbench -- node "${mcpEntryPosix}"`,
+      desktopConfig: {
+        mcpServers: {
+          'heyang-pan-workbench': {
+            command: 'node',
+            args: [mcpEntryPosix],
+            env: { PAN_HOST: '127.0.0.1', PAN_PORT: '43120' },
+          },
+        },
+      },
+      note: `Claude Code 插件校验命令：claude plugin validate "${repoPosix}"`,
+    },
+    codex: {
+      client: 'OpenAI Codex CLI / Codex App',
+      tomlSnippet: [
+        '[mcp_servers.heyang_pan_workbench]',
+        'command = "node"',
+        `args = ["${mcpEntryPosix}"]`,
+        '',
+        '[mcp_servers.heyang_pan_workbench.env]',
+        'PAN_HOST = "127.0.0.1"',
+        'PAN_PORT = "43120"',
+      ].join('\n'),
+      note: '写入 ~/.codex/config.toml 即可启用 Stdio MCP，同时自动发现仓库 AGENTS.md 与 skills/heyang-pan-workbench/SKILL.md。',
+    },
+    chatgpt: {
+      client: 'ChatGPT Desktop / Connectors (Streamable HTTP MCP)',
+      startCommand: `node "${mcpEntryPosix}" --http --mcp-port 43121`,
+      endpoint: 'http://127.0.0.1:43121/mcp',
+      note: '支持标准 Streamable HTTP (POST/GET/DELETE /mcp + Mcp-Session-Id)。远程接入时配合 HTTPS 反向代理暴露即可。',
+    },
+    workbuddy: {
+      client: 'WorkBuddy (~/.workbuddy/mcp.json)',
+      stdioConfig: {
+        mcpServers: {
+          'heyang-pan-workbench': {
+            command: 'node',
+            args: [mcpEntryPosix],
+            env: { PAN_HOST: '127.0.0.1', PAN_PORT: '43120' },
+            disabled: false,
+          },
+        },
+      },
+      streamableHttpConfig: {
+        mcpServers: {
+          'heyang-pan-workbench': {
+            type: 'streamableHttp',
+            url: 'http://127.0.0.1:43121/mcp',
+            timeout: 30000,
+            disabled: false,
+          },
+        },
+      },
+      note: '支持在 ~/.workbuddy/mcp.json 中使用 Stdio 或 Streamable HTTP 任意一种方式接入，并将 skills/heyang-pan-workbench 同步至 WorkBuddy 技能目录。',
+    },
+  }
+
+  const output = target === 'all' ? configs : configs[target]
+  if (!output) {
+    process.stderr.write(`未知客户端 "${target}"，可选：dsh | agy | claude | codex | chatgpt | workbuddy | all\n`)
+    process.exit(1)
+  }
+  if (asJson) {
+    process.stdout.write(`${JSON.stringify(output, null, 2)}\n`)
+    return
+  }
+  process.stdout.write(`${JSON.stringify(output, null, 2)}\n`)
 }
 
 async function main() {
@@ -381,6 +481,9 @@ async function main() {
       break
     case 'stop':
       cmdStop()
+      break
+    case 'setup':
+      cmdSetup(rest)
       break
     case 'help':
     case '--help':

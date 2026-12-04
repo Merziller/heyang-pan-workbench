@@ -13,8 +13,35 @@
 import { createId, nowIso, safeJsonParse } from '../db/database.mjs';
 import { buildCredentialHint } from '../cloud/vault.mjs';
 import { defaultHttpClient, readHttpResponse, trimTrailingSlash } from '../cloud/base.mjs';
-import { batchProbeShareLinks } from '../cloud/link-checker.mjs';
+import { batchProbeShareLinks, detectNetdiskProvider } from '../cloud/link-checker.mjs';
 import { cleanLocalAdFiles, mergeVideoSeries, scanLocalTarget } from '../media/processor.mjs';
+
+/** Agent 工具到 5 大工位 (B1~B5) 与网盘节点的精准映射表，驱动顶栏三套动态画布实时同步 */
+export const AGENT_TOOL_TOPOLOGY_MAP = Object.freeze({
+  search_resources: { stage: 1, label: '多源搜盘聚合', providers: ['quark', 'baidu', 'uc', 'aliyun'] },
+  toggle_hotfolder: { stage: 1, label: '热文件夹监听调度', providers: ['local'] },
+  check_links: { stage: 2, label: '免登录链接测活', providers: ['quark', 'baidu', 'aliyun'] },
+  scan_local_folder: { stage: 2, label: '本地全品类扫描', providers: ['local'] },
+  list_library: { stage: 2, label: '多盘资料库检索', providers: ['quark', 'baidu'] },
+  check_library_health: { stage: 2, label: '资料库全量测活巡检', providers: ['quark', 'baidu', 'uc', 'aliyun', 'xunlei', 'caiyun'] },
+  clean_local_ads: { stage: 3, label: '广告文件安全清洗', providers: ['local'] },
+  merge_video_series: { stage: 3, label: 'FFmpeg 多集视频合成', providers: ['local'] },
+  cleanup_temp_space: { stage: 3, label: '号池临时区空间清理', providers: ['quark', 'baidu', 'uc', 'xunlei', 'aliyun', 'caiyun'] },
+  set_local_cleanup_policy: { stage: 3, label: '本地删源腾空间策略', providers: ['local'] },
+  ingest_local_upload: { stage: 4, label: '本地多盘直传分拣', providers: ['quark', 'baidu', 'google_drive'] },
+  pool_overview: { stage: 4, label: '全盘号池容量巡检', providers: ['quark', 'baidu', 'uc', 'xunlei', 'aliyun', 'caiyun', 'google_drive'] },
+  watch_and_cycle_folder: { stage: 4, label: '循环腾空间流水线', providers: ['local', 'quark', 'google_drive'] },
+  relay_to_pool: { stage: 5, label: '智能双轨跨盘同步', providers: ['quark', 'baidu'] },
+  generate_promo_copy: { stage: 5, label: '多盘推广文案生成', providers: ['quark', 'baidu'] },
+  batch_rename_cloud_files: { stage: 3, label: '云端批量重命名', providers: ['quark', 'baidu', 'uc', 'aliyun'] },
+  render_platform_promo: { stage: 5, label: '7大平台高定文案排版', providers: ['quark', 'baidu'] },
+  send_test_notification: { stage: 5, label: '多渠道实时通知测试', providers: ['hub'] },
+  export_backup_summary: { stage: 4, label: '备份快照与换机摘要', providers: ['local'] },
+  configure_brand_kit: { stage: 3, label: '品牌配套件策略配置', providers: ['local'] },
+  batch_attach_brand_kit: { stage: 4, label: '云端目录批量附带品牌件', providers: ['quark', 'baidu', 'uc', 'aliyun', 'xunlei', 'caiyun'] },
+  organize_cloud_folder: { stage: 3, label: '云端智能归类整理', providers: ['quark', 'baidu', 'uc', 'aliyun', 'xunlei', 'caiyun', 'google_drive'] },
+  move_cloud_files: { stage: 3, label: '云端文件移动归档', providers: ['quark', 'baidu', 'uc', 'aliyun', 'xunlei', 'caiyun', 'google_drive'] },
+});
 
 export const AGENT_PRESETS = Object.freeze({
   magpie: {
@@ -170,6 +197,12 @@ export class PanAgentRuntime {
     library,
     tasks,
     hotFolder,
+    crossDiskBridge = null,
+    fileManager = null,
+    promoManager = null,
+    brandKit = null,
+    notifier = null,
+    backupManager = null,
     eventBus = null,
     httpClient = null,
     ingestHandler = null,
@@ -183,6 +216,12 @@ export class PanAgentRuntime {
     this.library = library;
     this.tasks = tasks;
     this.hotFolder = hotFolder;
+    this.crossDiskBridge = crossDiskBridge;
+    this.fileManager = fileManager;
+    this.promoManager = promoManager;
+    this.brandKit = brandKit;
+    this.notifier = notifier;
+    this.backupManager = backupManager;
     this.eventBus = eventBus;
     this.httpClient = typeof httpClient === 'function' ? httpClient : defaultHttpClient;
     this.ingestHandler = ingestHandler;
@@ -198,6 +237,87 @@ export class PanAgentRuntime {
         ...payload,
       });
     }
+  }
+
+  _emitTopologyPulse(payload) {
+    if (this.eventBus && typeof this.eventBus.emit === 'function') {
+      const speed = Number(payload.bytesPerSec ?? payload.speedBps ?? 0);
+      this.eventBus.emit('topology.pulse', {
+        timestamp: nowIso(),
+        source: 'agent',
+        agentActive: Boolean(payload.agentActive),
+        phase: payload.phase || (payload.agentActive ? 'active' : 'idle'),
+        sessionId: payload.sessionId || '',
+        toolName: payload.toolName || '',
+        stage: Number(payload.stage || 0),
+        provider: payload.provider || (Array.isArray(payload.providers) && payload.providers[0]) || 'hub',
+        fromProvider: payload.fromProvider || '',
+        toProvider: payload.toProvider || '',
+        providers: Array.isArray(payload.providers) ? payload.providers : [],
+        label: payload.label || '',
+        bytesPerSec: speed,
+        speedBps: speed,
+      });
+    }
+  }
+
+  _resolveToolTopology(toolName, args = {}, result = null) {
+    const meta = AGENT_TOOL_TOPOLOGY_MAP[toolName] || { stage: 2, label: toolName || 'AI 工具调度', providers: ['hub'] };
+    const providerSet = new Set();
+    let fromProvider = '';
+    let toProvider = '';
+
+    if (Array.isArray(args?.providers)) {
+      for (const p of args.providers) if (p) providerSet.add(String(p).toLowerCase());
+    }
+    if (Array.isArray(args?.targetProviders)) {
+      for (const p of args.targetProviders) if (p) providerSet.add(String(p).toLowerCase());
+    }
+    if (args?.coldBackupGoogle) providerSet.add('google_drive');
+    if (args?.provider) providerSet.add(String(args.provider).toLowerCase());
+
+    if (args?.shareUrl || args?.url) {
+      const detected = detectNetdiskProvider(args.shareUrl || args.url);
+      if (detected && detected !== 'unknown') {
+        fromProvider = detected;
+        providerSet.add(detected);
+      }
+    }
+    if (Array.isArray(args?.links)) {
+      for (const l of args.links) {
+        const u = typeof l === 'string' ? l : l?.url || l?.shareUrl;
+        const d = detectNetdiskProvider(u || '');
+        if (d && d !== 'unknown') providerSet.add(d);
+      }
+    }
+    if (result && typeof result === 'object') {
+      if (result.sourceProvider) fromProvider = String(result.sourceProvider).toLowerCase();
+      if (Array.isArray(result.targetProviders)) {
+        for (const p of result.targetProviders) if (p) providerSet.add(String(p).toLowerCase());
+      }
+      if (Array.isArray(result.links)) {
+        for (const l of result.links) if (l?.provider) providerSet.add(String(l.provider).toLowerCase());
+      }
+      if (Array.isArray(result.items)) {
+        for (const it of result.items.slice(0, 12)) {
+          if (it?.provider) providerSet.add(String(it.provider).toLowerCase());
+          if (Array.isArray(it?.providers)) it.providers.forEach((p) => providerSet.add(String(p).toLowerCase()));
+        }
+      }
+    }
+
+    const providers = providerSet.size > 0 ? [...providerSet] : [...meta.providers];
+    if (!toProvider && providers.length > 0) {
+      toProvider = providers.find((p) => p !== fromProvider) || providers[0];
+    }
+    return {
+      stage: meta.stage,
+      label: meta.label,
+      providers,
+      provider: toProvider || providers[0] || 'hub',
+      fromProvider,
+      toProvider,
+    };
   }
 
   _buildTools() {
@@ -252,23 +372,53 @@ export class PanAgentRuntime {
       },
       {
         name: 'relay_to_pool',
-        description: '使用商业推广号池自动转存指定网盘分享链并生成新的推广分享链（带容量熔断与故障切换），可选入库。',
+        description: '使用智能双轨引擎将指定网盘分享链同步到同盘（0流量秒转）或异构多目标网盘（流式跨盘桥接，支持夸克/百度/UC/迅雷/阿里/移动/Google Drive 冷备），自动聚合写入资料库。',
         parameters: {
           type: 'object',
           properties: {
             shareUrl: { type: 'string', description: '源网盘分享链接' },
             passcode: { type: 'string', description: '提取码（可选）' },
             title: { type: 'string', description: '资源标题' },
+            targetProviders: { type: 'array', items: { type: 'string' }, description: '目标网盘列表，如 ["quark","baidu"]' },
+            coldBackupGoogle: { type: 'boolean', description: '是否同时冷备至 Google Drive' },
+            attachBrandKit: { type: 'boolean', description: '可选：单次显式覆盖是否附带已启用的品牌配套件' },
             saveToLibrary: { type: 'boolean', description: '换链成功后是否自动收录到多盘资料库' },
           },
           required: ['shareUrl'],
         },
         execute: async (args = {}) => {
+          const shareUrl = args.shareUrl || args.url || '';
+          const targets = Array.isArray(args.targetProviders) ? args.targetProviders : [];
+          if (this.crossDiskBridge && (targets.length > 0 || args.coldBackupGoogle)) {
+            const bridged = await this.crossDiskBridge.bridgeShareToTargets({
+              shareUrl,
+              passcode: args.passcode || '',
+              targetProviders: targets,
+              coldBackupGoogle: Boolean(args.coldBackupGoogle),
+              title: args.title || '',
+              cleanAds: args.cleanAds !== false,
+              attachBrandKit: args.attachBrandKit,
+            });
+            if (bridged.ok && args.saveToLibrary) {
+              const item = this.library.createItem({
+                title: args.title || bridged.title || '跨盘同步资料',
+                sourceType: bridged.mode === 'same_disk_relay' ? 'relay' : 'cross_disk_bridge',
+                sizeBytes: bridged.sizeBytes || 0,
+                fileCount: bridged.fileCount || 0,
+                googleBackupStatus: bridged.googleBackupStatus || 'none',
+                googleBackupPath: bridged.googleBackupPath || '',
+                links: bridged.links || [],
+              });
+              return { ...bridged, libraryItemId: item.id };
+            }
+            return bridged;
+          }
           const res = await this.pool.relayShareUrl({
-            shareUrl: args.shareUrl || args.url || '',
+            shareUrl,
             passcode: args.passcode || '',
             title: args.title || '',
             cleanAds: args.cleanAds !== false,
+            attachBrandKit: args.attachBrandKit,
           });
           if (res.ok && args.saveToLibrary) {
             const item = this.library.createItem({
@@ -370,14 +520,29 @@ export class PanAgentRuntime {
             health: { type: 'string', description: '健康态: all|healthy|degraded|dead|unchecked' },
           },
         },
-        execute: async (args = {}) =>
-          this.library.listItems({
+        execute: async (args = {}) => {
+          const res = this.library.listItems({
             query: args.query || '',
             category: args.category || 'all',
             provider: args.provider || '',
             health: args.health || '',
             limit: Number(args.limit || 30),
-          }),
+          });
+          return {
+            ...res,
+            items: (res.items || []).map((it) => ({
+              ...it,
+              links: (it.links || []).map((l) => {
+                const copy = { ...l };
+                if (!copy.passcode) {
+                  delete copy.passcode;
+                  copy.noPasscodeRequired = true;
+                }
+                return copy;
+              }),
+            })),
+          };
+        },
       },
       {
         name: 'check_library_health',
@@ -395,18 +560,24 @@ export class PanAgentRuntime {
       },
       {
         name: 'generate_promo_copy',
-        description: '为资料库条目一键生成多网盘推广文案（自动带提取码与平台标注）。',
+        description: '为资料库条目一键生成高转化爆款成品推广文案（自动结合标题、品类、规格与多网盘提取码，支持小红书/QQ群/微信朋友圈/知乎/B站/贴吧/微博 7 平台差异化话术，返回完整正文与 copyBlocks）。',
         parameters: {
           type: 'object',
           properties: {
-            itemIds: { type: 'array', items: { type: 'string' }, description: '可选资料 ID 列表' },
-            style: { type: 'string', description: 'clean | wechat | community' },
+            itemIds: { type: 'array', items: { type: 'string' }, description: '可选资料 ID 列表，不填则取最近资料' },
+            platform: { type: 'string', description: '目标平台：xiaohongshu | qq_group | wechat | zhihu | bilibili | tieba | weibo' },
+            style: { type: 'string', description: '兼容风格参数：clean | wechat | community | xiaohongshu | zhihu | bilibili | tieba | weibo' },
+            tone: { type: 'string', description: '可选语气提示（如 干货种草 / 社群公告 / 专业测评）' },
+            customPrompt: { type: 'string', description: '可选额外卖点或引流尾注说明' },
           },
         },
         execute: async (args = {}) =>
           this.library.generatePromoCopy({
             itemIds: Array.isArray(args.itemIds) ? args.itemIds : [],
-            style: args.style || 'clean',
+            platform: args.platform || '',
+            style: args.style || args.platform || 'community',
+            tone: args.tone || '',
+            customPrompt: args.customPrompt || '',
           }),
       },
       {
@@ -541,6 +712,251 @@ export class PanAgentRuntime {
           return { ok: false, message: '循环热文件夹控制器未挂载' };
         },
       },
+      {
+        name: 'batch_rename_cloud_files',
+        description: '在线预览或真实执行指定网盘账号目录内文件的批量重命名（支持前缀/后缀/查找替换/去广告词/序号重排，默认仅预览 previewOnly=true）。',
+        parameters: {
+          type: 'object',
+          properties: {
+            accountId: { type: 'string', description: '目标网盘账号 ID' },
+            dirId: { type: 'string', description: '目录 ID（夸克/UC/阿里/迅雷/移动）' },
+            dirPath: { type: 'string', description: '目录路径（百度/Google Drive）' },
+            rules: { type: 'object', description: '重命名规则 { prefix, suffix, find, replace, useRegex, stripAds, sequence }' },
+            previewOnly: { type: 'boolean', description: '是否仅预览不落盘（默认 true）' },
+          },
+          required: ['accountId'],
+        },
+        execute: async (args = {}) => {
+          if (!this.fileManager) return { ok: false, message: '在线文件管理器未挂载' };
+          const listed = await this.fileManager.listDirectory({
+            accountId: args.accountId,
+            dirId: args.dirId || '',
+            dirPath: args.dirPath || '/',
+          });
+          if (!listed.ok) return listed;
+          if (args.previewOnly === false) {
+            return this.fileManager.applyBatchRename({ accountId: args.accountId, items: listed.items, rules: args.rules || {} });
+          }
+          return this.fileManager.previewBatchRename({ items: listed.items, rules: args.rules || {} });
+        },
+      },
+      {
+        name: 'render_platform_promo',
+        description: '使用 7 大平台专属高定排版模板（qq_group/tieba/weibo/zhihu/qq_channel/bilibili/xiaohongshu）渲染多网盘推广文案。',
+        parameters: {
+          type: 'object',
+          properties: {
+            platform: { type: 'string', description: '平台：qq_group | tieba | weibo | zhihu | qq_channel | bilibili | xiaohongshu' },
+            templateId: { type: 'string', description: '可选自定义模板 ID' },
+            itemIds: { type: 'array', items: { type: 'string' }, description: '可选资料 ID 列表' },
+            extraHashtags: { type: 'array', items: { type: 'string' }, description: '可选附加话题标签' },
+          },
+        },
+        execute: async (args = {}) => {
+          if (!this.promoManager) return { ok: false, message: '排版模板工坊未挂载' };
+          return this.promoManager.renderPromo({
+            platform: args.platform || 'qq_group',
+            templateId: args.templateId || '',
+            itemIds: Array.isArray(args.itemIds) ? args.itemIds : [],
+            extraHashtags: Array.isArray(args.extraHashtags) ? args.extraHashtags : [],
+          });
+        },
+      },
+      {
+        name: 'send_test_notification',
+        description: '向已配置的多渠道通知推送（企微/钉钉/飞书/Server酱/PushPlus/自定义Webhook）发送一条实时测试通知。',
+        parameters: {
+          type: 'object',
+          properties: {
+            channel: { type: 'string', description: '可选指定渠道：wecom|dingtalk|feishu|serverchan|pushplus|custom_webhook' },
+            title: { type: 'string', description: '测试通知标题' },
+            message: { type: 'string', description: '测试通知正文' },
+          },
+        },
+        execute: async (args = {}) => {
+          if (!this.notifier) return { ok: false, message: '通知引擎未挂载' };
+          return this.notifier.sendTest({
+            channel: args.channel || '',
+            title: args.title || undefined,
+            message: args.message || '',
+          });
+        },
+      },
+      {
+        name: 'export_backup_summary',
+        description: '生成当前商业资料库、号池节点、搜索源、排版模板与定时推送任务的备份快照统计摘要（不含任何明文凭据与私密隔离舱数据）。',
+        parameters: { type: 'object', properties: {} },
+        execute: async () => {
+          if (!this.backupManager) return { ok: false, message: '备份迁移引擎未挂载' };
+          const res = this.backupManager.exportBackup({ includeCredentials: false });
+          return {
+            ok: res.ok,
+            filename: res.filename,
+            schema: res.backup?.schema,
+            exportedAt: res.backup?.exportedAt,
+            checksumSha256: res.backup?.checksumSha256,
+            counts: res.backup?.counts,
+            includesCredentials: false,
+          };
+        },
+      },
+      {
+        name: 'configure_brand_kit',
+        description: '查询或配置「可控品牌配套件（Brand Kit，如群二维码/海报/文本说明卡）」的全局开关、放置策略与资产列表；默认关闭，传 {} 只读查看，严禁用于私密隔离舱。',
+        parameters: {
+          type: 'object',
+          properties: {
+            enabled: { type: 'boolean', description: '总开关（默认 false）' },
+            placement: { type: 'string', description: '放置位置：root_pinned（默认00_置顶根目录）| root_original | subfolder' },
+            subfolderName: { type: 'string', description: 'subfolder 模式子目录名称（默认 00_官方说明与福利）' },
+            applyOnRelay: { type: 'boolean', description: 'Tab 1 转存换链与跨盘桥接生成分享链前是否自动附带' },
+            applyOnLocalIngest: { type: 'boolean', description: 'Tab 2 本地上传与热文件夹是否自动附带' },
+            skipGoogleColdBackup: { type: 'boolean', description: '是否跳过 Google Drive 纯冷备（默认 true）' },
+            replaceSamePrefix: { type: 'boolean', description: '批量换新群码时是否覆盖目标目录旧同前缀文件' },
+            addTextCard: {
+              type: 'object',
+              description: '可选：顺手在线创建一张文本说明卡 { fileName, displayName, content, pinnedPrefix }',
+            },
+            addLocalFile: {
+              type: 'object',
+              description: '可选：顺手登记本地安全格式图片/PDF 文件 { localPath, displayName, pinnedPrefix }',
+            },
+          },
+        },
+        execute: async (args = {}) => {
+          if (!this.brandKit) return { ok: false, message: '品牌配套件引擎未挂载' };
+          const patch = {};
+          for (const k of [
+            'enabled',
+            'placement',
+            'subfolderName',
+            'pinnedPrefix',
+            'applyOnRelay',
+            'applyOnLocalIngest',
+            'skipGoogleColdBackup',
+            'replaceSamePrefix',
+          ]) {
+            if (args[k] !== undefined) patch[k] = args[k];
+          }
+          let state = Object.keys(patch).length > 0 ? this.brandKit.updateConfig(patch) : this.brandKit.getState();
+          if (!state.ok) return state;
+
+          const addedAssets = [];
+          if (args.addTextCard && typeof args.addTextCard === 'object') {
+            const added = this.brandKit.addAsset({ kind: 'text_card', ...args.addTextCard });
+            if (!added.ok) return added;
+            addedAssets.push(added.asset);
+          }
+          if (args.addLocalFile && typeof args.addLocalFile === 'object') {
+            const added = this.brandKit.addAsset({ kind: 'local_file', ...args.addLocalFile });
+            if (!added.ok) return added;
+            addedAssets.push(added.asset);
+          }
+          state = this.brandKit.getState();
+          return { ...state, addedAssets };
+        },
+      },
+      {
+        name: 'batch_attach_brand_kit',
+        description: '创建异步任务，一键将最新已启用的品牌配套件（群二维码/海报/说明卡）批量投放到指定网盘账号的多个已有历史云端目录（支持替换旧群码）。',
+        parameters: {
+          type: 'object',
+          properties: {
+            accountId: { type: 'string', description: '目标网盘账号 ID' },
+            folders: {
+              type: 'array',
+              items: {
+                type: 'object',
+                properties: {
+                  fid: { type: 'string' },
+                  path: { type: 'string' },
+                  name: { type: 'string' },
+                },
+              },
+              description: '待投放的云端历史目录列表 [{ fid, path, name }]',
+            },
+            assetIds: { type: 'array', items: { type: 'string' }, description: '可选：仅投放指定资产 ID 列表' },
+            placement: { type: 'string', description: '可选：覆盖放置方式 root_pinned|root_original|subfolder' },
+            subfolderName: { type: 'string', description: '可选：subfolder 模式单次覆盖子目录名' },
+            replaceSamePrefix: { type: 'boolean', description: '可选：是否覆盖目录内同前缀/同名旧件' },
+          },
+          required: ['accountId', 'folders'],
+        },
+        execute: async (args = {}) => {
+          if (!this.fileManager) return { ok: false, message: '在线文件管理器未挂载' };
+          return this.fileManager.createBatchAttachBrandKitTask({
+            accountId: args.accountId,
+            folders: Array.isArray(args.folders) ? args.folders : [],
+            assetIds: Array.isArray(args.assetIds) ? args.assetIds : null,
+            placement: args.placement || '',
+            subfolderName: args.subfolderName || '',
+            replaceSamePrefix: args.replaceSamePrefix,
+          });
+        },
+      },
+      {
+        name: 'organize_cloud_folder',
+        description: '对指定云盘账号的目录执行智能整理归类（自动新建文件夹并归拢散落剧集/课件或按类型分类，自动跳过系统保护目录；默认 dryRun=true 先预览，确认后 dryRun=false 真实执行）。',
+        parameters: {
+          type: 'object',
+          properties: {
+            accountId: { type: 'string', description: '目标云盘账号 ID' },
+            dirId: { type: 'string', description: '目录 ID（默认根目录）' },
+            dirPath: { type: 'string', description: '目录路径（百度/Google Drive 适用，默认 /）' },
+            strategy: { type: 'string', description: 'by_series（按剧名/系列归拢）| by_type（按文件类型）| custom_folder（归入自定义文件夹）' },
+            targetFolderName: { type: 'string', description: 'strategy=custom_folder 时的目标新建文件夹名' },
+            selectedFids: { type: 'array', items: { type: 'string' }, description: '可选：仅整理指定文件 ID 列表' },
+            dryRun: { type: 'boolean', description: 'true 仅预览分组计划，false 真实建目录并移动归档' },
+          },
+          required: ['accountId'],
+        },
+        execute: async (args = {}) => {
+          if (!this.fileManager) return { ok: false, message: '在线文件管理器未挂载' };
+          return this.fileManager.organizeDirectory({
+            accountId: args.accountId,
+            dirId: args.dirId || '',
+            dirPath: args.dirPath || '/',
+            strategy: args.strategy || 'by_series',
+            targetFolderName: args.targetFolderName || '',
+            selectedFids: Array.isArray(args.selectedFids) ? args.selectedFids : [],
+            dryRun: args.dryRun !== false,
+          });
+        },
+      },
+      {
+        name: 'move_cloud_files',
+        description: '将指定云盘账号中的一批文件或目录移动到指定目标文件夹（自动拦截系统受保护目录）。',
+        parameters: {
+          type: 'object',
+          properties: {
+            accountId: { type: 'string', description: '目标云盘账号 ID' },
+            items: {
+              type: 'array',
+              items: {
+                type: 'object',
+                properties: {
+                  fid: { type: 'string' },
+                  path: { type: 'string' },
+                  name: { type: 'string' },
+                },
+              },
+              description: '待移动条目列表 [{ fid, path, name }]',
+            },
+            targetDirId: { type: 'string', description: '目标文件夹 ID' },
+            targetDirPath: { type: 'string', description: '目标文件夹路径（百度/Google Drive）' },
+          },
+          required: ['accountId', 'items'],
+        },
+        execute: async (args = {}) => {
+          if (!this.fileManager) return { ok: false, message: '在线文件管理器未挂载' };
+          return this.fileManager.moveEntries({
+            accountId: args.accountId,
+            items: Array.isArray(args.items) ? args.items : [],
+            targetDirId: args.targetDirId || '',
+            targetDirPath: args.targetDirPath || '',
+          });
+        },
+      },
     ];
   }
 
@@ -552,42 +968,177 @@ export class PanAgentRuntime {
     }));
   }
 
+  _resolveRawProfiles(raw = {}) {
+    const existingProfiles = raw.profiles && typeof raw.profiles === 'object' ? raw.profiles : {};
+    const legacyPreset = raw.providerPreset && AGENT_PRESETS[raw.providerPreset] ? raw.providerPreset : 'magpie';
+    const normModels = (arr) =>
+      Array.isArray(arr)
+        ? [...new Set(arr.map((m) => String(typeof m === 'object' && m !== null ? m.id || m.name || '' : m || '').trim()).filter(Boolean))]
+        : [];
+    const out = {};
+    for (const key of Object.keys(AGENT_PRESETS)) {
+      const def = AGENT_PRESETS[key];
+      const saved = existingProfiles[key] && typeof existingProfiles[key] === 'object' ? existingProfiles[key] : null;
+      if (saved) {
+        out[key] = {
+          baseUrl: String(saved.baseUrl ?? def.baseUrl).trim(),
+          model: String(saved.model ?? (key === 'magpie' ? '' : def.defaultModel)).trim(),
+          apiKeyEnc: String(saved.apiKeyEnc || ''),
+          apiKeyMasked: String(saved.apiKeyMasked || saved.apiKeyHint || ''),
+          availableModels: normModels(saved.availableModels),
+          connected: typeof saved.connected === 'boolean' ? saved.connected : null,
+          lastTestedAt: String(saved.lastTestedAt || ''),
+        };
+      } else if (key === legacyPreset && (raw.baseUrl || raw.model || raw.apiKeyEnc)) {
+        out[key] = {
+          baseUrl: String(raw.baseUrl || def.baseUrl).trim(),
+          model: String(raw.model || '').trim(),
+          apiKeyEnc: String(raw.apiKeyEnc || ''),
+          apiKeyMasked: String(raw.apiKeyMasked || raw.apiKeyHint || ''),
+          availableModels: normModels(raw.availableModels),
+          connected: typeof raw.connected === 'boolean' ? raw.connected : null,
+          lastTestedAt: String(raw.lastTestedAt || ''),
+        };
+      } else {
+        out[key] = {
+          baseUrl: def.baseUrl,
+          model: key === 'magpie' ? '' : def.defaultModel,
+          apiKeyEnc: '',
+          apiKeyMasked: '',
+          availableModels: [],
+          connected: null,
+          lastTestedAt: '',
+        };
+      }
+    }
+    return out;
+  }
+
   getConfig() {
     const raw = this.db.getPreference('agent') || {};
+    const activePreset = raw.providerPreset && AGENT_PRESETS[raw.providerPreset] ? raw.providerPreset : 'magpie';
+    const rawProfiles = this._resolveRawProfiles(raw);
+    const activeSlot = rawProfiles[activePreset] || rawProfiles.magpie;
+
+    const publicProfiles = {};
+    for (const [k, slot] of Object.entries(rawProfiles)) {
+      publicProfiles[k] = {
+        baseUrl: slot.baseUrl || AGENT_PRESETS[k].baseUrl,
+        model: slot.model || '',
+        hasApiKey: Boolean(slot.apiKeyEnc),
+        apiKeyHint: slot.apiKeyMasked || '',
+        apiKeyMasked: slot.apiKeyMasked || '',
+        availableModels: Array.isArray(slot.availableModels) ? [...slot.availableModels] : [],
+        connected: typeof slot.connected === 'boolean' ? slot.connected : null,
+        lastTestedAt: slot.lastTestedAt || '',
+      };
+    }
+
     return {
-      providerPreset: raw.providerPreset || 'magpie',
-      baseUrl: raw.baseUrl || AGENT_PRESETS.magpie.baseUrl,
-      model: raw.model || '',
-      hasApiKey: Boolean(raw.apiKeyEnc),
-      apiKeyHint: raw.apiKeyHint || '',
+      providerPreset: activePreset,
+      baseUrl: activeSlot.baseUrl || AGENT_PRESETS[activePreset].baseUrl || AGENT_PRESETS.magpie.baseUrl,
+      model: activeSlot.model || '',
+      hasApiKey: Boolean(activeSlot.apiKeyEnc),
+      apiKeyHint: activeSlot.apiKeyMasked || '',
+      apiKeyMasked: activeSlot.apiKeyMasked || '',
+      availableModels: Array.isArray(activeSlot.availableModels) ? [...activeSlot.availableModels] : [],
+      connected: typeof activeSlot.connected === 'boolean' ? activeSlot.connected : null,
+      lastTestedAt: activeSlot.lastTestedAt || '',
       temperature: Number(raw.temperature ?? 0.2),
       maxSteps: Number(raw.maxSteps || 6),
+      profiles: publicProfiles,
       presets: Object.values(AGENT_PRESETS),
     };
   }
 
+  saveConfig(patch = {}) {
+    return this.updateConfig(patch);
+  }
+
   updateConfig(patch = {}) {
     const current = this.db.getPreference('agent') || {};
-    const presetKey = patch.providerPreset && AGENT_PRESETS[patch.providerPreset] ? patch.providerPreset : current.providerPreset || 'magpie';
+    const profiles = this._resolveRawProfiles(current);
+    const presetKey =
+      patch.providerPreset && AGENT_PRESETS[patch.providerPreset]
+        ? patch.providerPreset
+        : current.providerPreset && AGENT_PRESETS[current.providerPreset]
+          ? current.providerPreset
+          : 'magpie';
     const preset = AGENT_PRESETS[presetKey];
 
-    let nextBaseUrl = patch.baseUrl !== undefined ? String(patch.baseUrl).trim() : current.baseUrl || preset.baseUrl;
+    // 可选同时保存其他槽位传入的 profiles 补丁（绝不丢失任何非当前槽位的加密密钥与已探测模型列表）
+    if (patch.profiles && typeof patch.profiles === 'object') {
+      for (const [k, pSlot] of Object.entries(patch.profiles)) {
+        if (!AGENT_PRESETS[k] || !pSlot || typeof pSlot !== 'object') continue;
+        const prev = profiles[k];
+        let nextEnc = prev.apiKeyEnc || '';
+        let nextMask = prev.apiKeyMasked || '';
+        if (pSlot.clearApiKey === true) {
+          nextEnc = '';
+          nextMask = '';
+        } else if (typeof pSlot.apiKey === 'string' && pSlot.apiKey.trim()) {
+          const cleanK = pSlot.apiKey.trim();
+          nextEnc = this.vault.encrypt(cleanK);
+          nextMask = buildCredentialHint(cleanK);
+        }
+        profiles[k] = {
+          baseUrl: pSlot.baseUrl !== undefined ? trimTrailingSlash(String(pSlot.baseUrl).trim()) : prev.baseUrl,
+          model: pSlot.model !== undefined ? String(pSlot.model).trim() : prev.model,
+          apiKeyEnc: nextEnc,
+          apiKeyMasked: nextMask,
+          availableModels: Array.isArray(pSlot.availableModels)
+            ? [...new Set(pSlot.availableModels.map((x) => String(x || '').trim()).filter(Boolean))]
+            : prev.availableModels || [],
+          connected: typeof pSlot.connected === 'boolean' ? pSlot.connected : prev.connected ?? null,
+          lastTestedAt: pSlot.lastTestedAt !== undefined ? String(pSlot.lastTestedAt || '') : prev.lastTestedAt || '',
+        };
+      }
+    }
+
+    const prevSlot = profiles[presetKey];
+    let nextBaseUrl =
+      patch.baseUrl !== undefined
+        ? String(patch.baseUrl).trim()
+        : prevSlot.baseUrl || preset.baseUrl;
     if (!nextBaseUrl && preset.baseUrl) nextBaseUrl = preset.baseUrl;
 
-    let apiKeyEnc = current.apiKeyEnc || '';
-    let apiKeyHint = current.apiKeyHint || '';
-    if (patch.apiKey !== undefined) {
+    let apiKeyEnc = prevSlot.apiKeyEnc || '';
+    let apiKeyMasked = prevSlot.apiKeyMasked || '';
+    if (patch.clearApiKey === true) {
+      apiKeyEnc = '';
+      apiKeyMasked = '';
+    } else if (patch.apiKey !== undefined) {
       const k = String(patch.apiKey || '').trim();
-      apiKeyEnc = k ? this.vault.encrypt(k) : '';
-      apiKeyHint = k ? buildCredentialHint(k) : '';
+      if (k) {
+        apiKeyEnc = this.vault.encrypt(k);
+        apiKeyMasked = buildCredentialHint(k);
+      } else if (patch.providerPreset === undefined || patch.providerPreset === current.providerPreset) {
+        // 明确在当前槽传空串 apiKey="" 且非切槽动作时清空（兼容历史单测）
+        apiKeyEnc = '';
+        apiKeyMasked = '';
+      }
     }
+
+    const nextModel = patch.model !== undefined ? String(patch.model).trim() : prevSlot.model || '';
+    const finalSlot = {
+      baseUrl: trimTrailingSlash(nextBaseUrl || ''),
+      model: nextModel,
+      apiKeyEnc,
+      apiKeyMasked,
+      availableModels: Array.isArray(prevSlot.availableModels) ? [...prevSlot.availableModels] : [],
+      connected: typeof prevSlot.connected === 'boolean' ? prevSlot.connected : null,
+      lastTestedAt: prevSlot.lastTestedAt || '',
+    };
+    profiles[presetKey] = finalSlot;
 
     const updated = {
       providerPreset: presetKey,
-      baseUrl: trimTrailingSlash(nextBaseUrl || AGENT_PRESETS.magpie.baseUrl),
-      model: patch.model !== undefined ? String(patch.model).trim() : current.model || '',
-      apiKeyEnc,
-      apiKeyHint,
+      baseUrl: finalSlot.baseUrl || AGENT_PRESETS.magpie.baseUrl,
+      model: finalSlot.model,
+      apiKeyEnc: finalSlot.apiKeyEnc,
+      apiKeyHint: finalSlot.apiKeyMasked,
+      apiKeyMasked: finalSlot.apiKeyMasked,
+      profiles,
       temperature: patch.temperature !== undefined ? Math.max(0, Math.min(1.5, Number(patch.temperature))) : Number(current.temperature ?? 0.2),
       maxSteps: patch.maxSteps !== undefined ? Math.max(1, Math.min(12, Number(patch.maxSteps))) : Number(current.maxSteps || 6),
     };
@@ -597,8 +1148,8 @@ export class PanAgentRuntime {
 
   _getAuthHeaders(rawConfig) {
     const headers = { 'Content-Type': 'application/json', Accept: 'application/json' };
-    let apiKey = '';
-    if (rawConfig.apiKeyEnc) {
+    let apiKey = String(rawConfig.rawApiKey || '').trim();
+    if (!apiKey && rawConfig.apiKeyEnc) {
       try {
         apiKey = this.vault.decrypt(rawConfig.apiKeyEnc);
       } catch {
@@ -614,51 +1165,143 @@ export class PanAgentRuntime {
     return headers;
   }
 
-  /** 探测当前模型网关连通性与可用模型列表 */
-  async probeModelGateway({ overrideConfig = null } = {}) {
-    const raw = { ...(this.db.getPreference('agent') || {}), ...(overrideConfig || {}) };
-    const baseUrl = trimTrailingSlash(raw.baseUrl || AGENT_PRESETS.magpie.baseUrl);
-    const headers = this._getAuthHeaders(raw);
+  /**
+   * 探测指定预设槽位或当前激活槽位的模型网关连通性与可用模型列表：
+   * - 严格按槽位隔离持久化 `profiles[targetPreset].availableModels` / `connected` / `lastTestedAt`；
+   * - 绝不覆盖当前全局激活槽 `providerPreset`，也绝不污染另外两个预设槽！
+   */
+  async probeModelGateway({ overrideConfig = null, persistToSlot = true } = {}) {
+    const current = this.db.getPreference('agent') || {};
+    const profiles = this._resolveRawProfiles(current);
+    const activePreset = current.providerPreset && AGENT_PRESETS[current.providerPreset] ? current.providerPreset : 'magpie';
+    const reqPreset = String(overrideConfig?.providerPreset || overrideConfig?.provider || '').trim().toLowerCase();
+    const targetPreset = reqPreset && AGENT_PRESETS[reqPreset] ? reqPreset : activePreset;
+    const slot = profiles[targetPreset] || profiles.magpie;
+    const presetMeta = AGENT_PRESETS[targetPreset];
+
+    const effectiveBaseUrl = trimTrailingSlash(
+      String(overrideConfig?.baseUrl !== undefined ? overrideConfig.baseUrl : slot.baseUrl || presetMeta.baseUrl || '').trim()
+    );
+    const effectiveModel = String(overrideConfig?.model !== undefined ? overrideConfig.model : slot.model || '').trim();
+    const rawApiKey = typeof overrideConfig?.apiKey === 'string' && overrideConfig.apiKey.trim()
+      ? overrideConfig.apiKey.trim()
+      : '';
+    const effectiveApiKeyEnc = rawApiKey ? '' : (overrideConfig?.apiKeyEnc || slot.apiKeyEnc || '');
+
+    const persistSlotResult = (okFlag, modelsArr) => {
+      if (!persistToSlot) return this.getConfig();
+      const testedAt = nowIso();
+      const dedupModels = [...new Set((modelsArr || []).map((x) => String(x || '').trim()).filter(Boolean))];
+      profiles[targetPreset] = {
+        ...slot,
+        availableModels: okFlag ? dedupModels : (slot.availableModels || []),
+        connected: Boolean(okFlag),
+        lastTestedAt: testedAt,
+      };
+      this.db.setPreference('agent', {
+        ...current,
+        providerPreset: activePreset,
+        profiles,
+      });
+      return this.getConfig();
+    };
+
+    if (!effectiveBaseUrl) {
+      const cfg = persistSlotResult(false, []);
+      return {
+        ok: false,
+        reachable: false,
+        preset: targetPreset,
+        providerPreset: targetPreset,
+        baseUrl: '',
+        models: [],
+        availableModels: [],
+        selectedModel: effectiveModel,
+        connected: false,
+        lastTestedAt: cfg.profiles[targetPreset]?.lastTestedAt || '',
+        profiles: cfg.profiles,
+        config: cfg,
+        message: '请先填写模型网关 Base URL（例如 https://api.openai.com/v1）',
+      };
+    }
+
+    const headers = this._getAuthHeaders({ baseUrl: effectiveBaseUrl, rawApiKey, apiKeyEnc: effectiveApiKeyEnc });
     try {
-      const res = await this.httpClient(`${baseUrl}/models`, {
+      const res = await this.httpClient(`${effectiveBaseUrl}/models`, {
         method: 'GET',
         headers,
-        timeoutMs: 5000,
+        timeoutMs: 8000,
       });
       const parsed = await readHttpResponse(res);
       if (!parsed.ok) {
-        return { ok: false, reachable: false, baseUrl, status: parsed.status, models: [], selectedModel: raw.model || '', message: `模型网关返回 HTTP ${parsed.status}` };
+        const cfg = persistSlotResult(false, []);
+        return {
+          ok: false,
+          reachable: false,
+          preset: targetPreset,
+          providerPreset: targetPreset,
+          baseUrl: effectiveBaseUrl,
+          status: parsed.status,
+          models: [],
+          availableModels: [],
+          selectedModel: effectiveModel,
+          connected: false,
+          lastTestedAt: cfg.profiles[targetPreset]?.lastTestedAt || '',
+          profiles: cfg.profiles,
+          config: cfg,
+          message: `模型网关返回 HTTP ${parsed.status}`,
+        };
       }
       const rawList = Array.isArray(parsed.json?.data)
         ? parsed.json.data
         : Array.isArray(parsed.json?.models)
           ? parsed.json.models
           : [];
-      const models = rawList.map((m) => String(m.id || m.name || m)).filter(Boolean);
+      const models = [...new Set(rawList.map((m) => String(m?.id || m?.name || m || '').trim()).filter(Boolean))];
       const preferred =
-        raw.model ||
-        models.find((id) => id === 'gptfree-pool/gpt-6-luna') ||
-        models.find((id) => /gpt-6-luna|free/i.test(id)) ||
-        models[0] ||
-        AGENT_PRESETS.magpie.defaultModel;
+        effectiveModel ||
+        (targetPreset === 'magpie'
+          ? models.find((id) => id === 'gptfree-pool/gpt-6-luna') || models.find((id) => /gpt-6-luna|free/i.test(id)) || models[0] || AGENT_PRESETS.magpie.defaultModel
+          : models[0] || presetMeta.defaultModel || '');
 
+      const cfg = persistSlotResult(true, models);
       return {
         ok: true,
         reachable: true,
-        baseUrl,
+        preset: targetPreset,
+        providerPreset: targetPreset,
+        baseUrl: effectiveBaseUrl,
         models,
+        availableModels: models,
         selectedModel: preferred,
+        connected: true,
+        lastTestedAt: cfg.profiles[targetPreset]?.lastTestedAt || '',
+        profiles: cfg.profiles,
+        config: cfg,
       };
     } catch (err) {
+      const cfg = persistSlotResult(false, []);
       return {
         ok: false,
         reachable: false,
-        baseUrl,
+        preset: targetPreset,
+        providerPreset: targetPreset,
+        baseUrl: effectiveBaseUrl,
         models: [],
-        selectedModel: raw.model || AGENT_PRESETS.magpie.defaultModel,
-        message: `无法连接模型网关 (${baseUrl}): ${String(err?.message || err)}`,
+        availableModels: [],
+        selectedModel: effectiveModel || (targetPreset === 'magpie' ? AGENT_PRESETS.magpie.defaultModel : ''),
+        connected: false,
+        lastTestedAt: cfg.profiles[targetPreset]?.lastTestedAt || '',
+        profiles: cfg.profiles,
+        config: cfg,
+        message: `无法连接模型网关 (${effectiveBaseUrl}): ${String(err?.message || err)}`,
       };
     }
+  }
+
+  /** 按指定槽位独立测试连通性（POST /api/agent/test），不覆盖全局激活槽，只更新目标槽 availableModels/connected */
+  async testSlotConnection(input = {}) {
+    return this.probeModelGateway({ overrideConfig: input || {}, persistToSlot: true });
   }
 
   listSessions({ limit = 30 } = {}) {
@@ -781,6 +1424,9 @@ export class PanAgentRuntime {
       '你是《禾杨云盘工坊》的真 AI 领航调度官，用简洁专业的简体中文回答用户问题并真实调度工具完成网盘业务操作。',
       '安全红线：绝对禁止尝试读取、泄露或外发本机私密隔离舱数据；严禁凭空编造网盘链接、空间容量或执行结果。',
       '输出规范：最终回答请仅使用纯简体中文与标准 Markdown（标题、无序列表、粗体），严禁输出 <badge>、<escape>、<row>、<grid>、<box>、<title> 等任何 XML/HTML/JSX 伪标签。',
+      '推广文案输出铁律：当用户请求生成、润色或输出推广文案/种草笔记/社群发帖文案时，必须将完整成品推广文案原样包裹在 ```promo 代码块中呈现（每套风格或每份资料独立一块，保留吸引人开头、核心卖点、多网盘领取链接及话题标签），方便前端渲染一键复制卡片；严禁把成品文案压缩成“两条链接+统计表”！',
+      '无提取码铁律：夸克等免提取码链接只要工具结果未返回非空 passcode（或标有 noPasscodeRequired: true），严禁在文案中出现“提取码”三个字（绝不允许写“提取码：资料库未提供 / 无 / 暂无 / 免填”），直接输出干净链接即可；仅当工具明确返回非空提取码（如百度 4 位码）时才附带“提取码：xxxx”。',
+      '文案质感铁律：严禁往成品推广文案里塞入“并非本次核验 / 不代表实时更新 / 请支持正版 / 仅限授权范围 / 免责声明”等扫兴浇冷水废话，保持自然、高转化、拿来就能直接发小红书/微信群/朋友圈的精致质感。',
     ].join('\n');
 
     const reactToolsBrief = this._tools
@@ -838,184 +1484,260 @@ export class PanAgentRuntime {
     const trace = [];
     let finalAnswer = '';
 
-    for (let step = 0; step < maxSteps; step++) {
-      this._emit({
+    try {
+      this._emitTopologyPulse({
+        agentActive: true,
+        phase: 'thinking',
         sessionId: sid,
-        type: 'thinking',
-        step: step + 1,
-        model: activeModel,
-        mode: useNativeTools ? 'native_tools' : 'react_json_fallback',
-        message: `第 ${step + 1} 轮分析中...`,
+        toolName: '',
+        stage: 1,
+        provider: 'hub',
+        providers: ['quark', 'baidu', 'uc', 'aliyun'],
+        label: 'AI 领航规划调度',
+        bytesPerSec: 0,
       });
 
-      let res;
-      try {
-        res = await this._callChatCompletions({
-          baseUrl,
-          headers,
+      for (let step = 0; step < maxSteps; step++) {
+        this._emit({
+          sessionId: sid,
+          type: 'thinking',
+          step: step + 1,
           model: activeModel,
-          messages,
-          temperature,
-          tools: useNativeTools ? openAiTools : null,
+          mode: useNativeTools ? 'native_tools' : 'react_json_fallback',
+          message: `第 ${step + 1} 轮分析中...`,
         });
-      } catch (err) {
-        const errMsg = `无法连接 AI 模型网关 (${baseUrl})：${String(err?.message || err)}。请在「模型设置」确认本机 Magpie (:3425) 已启动或切换到 api.heyangai.com / BYOK。`;
-        this._emit({ sessionId: sid, type: 'error', message: errMsg });
-        return { ok: false, sessionId: sid, model: activeModel, error: errMsg, trace };
-      }
+        this._emitTopologyPulse({
+          agentActive: true,
+          phase: 'thinking',
+          sessionId: sid,
+          toolName: '',
+          stage: step === 0 ? 1 : 2,
+          provider: 'hub',
+          providers: ['quark', 'baidu', 'uc', 'aliyun'],
+          label: `第 ${step + 1} 轮推理规划`,
+          bytesPerSec: 0,
+        });
 
-      // 降级路径 A：上游返回 400/422/500 明确拒绝 tools 参数 -> 自动切严格 JSON ReAct 重试
-      if (!res.ok && useNativeTools && (res.status === 400 || res.status === 422 || res.status === 500)) {
-        const errBody = String(res.text || '').toLowerCase();
-        if (/tool|function|unsupported|not supported|invalid/i.test(errBody) || res.status === 400) {
+        let res;
+        try {
+          res = await this._callChatCompletions({
+            baseUrl,
+            headers,
+            model: activeModel,
+            messages,
+            temperature,
+            tools: useNativeTools ? openAiTools : null,
+          });
+        } catch (err) {
+          const errMsg = `无法连接 AI 模型网关 (${baseUrl})：${String(err?.message || err)}。请在「模型设置」确认本机 Magpie (:3425) 已启动或切换到 api.heyangai.com / BYOK。`;
+          this._emit({ sessionId: sid, type: 'error', message: errMsg });
+          return { ok: false, sessionId: sid, model: activeModel, error: errMsg, trace };
+        }
+
+        // 降级路径 A：上游返回 400/422/500 明确拒绝 tools 参数 -> 自动切严格 JSON ReAct 重试
+        if (!res.ok && useNativeTools && (res.status === 400 || res.status === 422 || res.status === 500)) {
+          const errBody = String(res.text || '').toLowerCase();
+          if (/tool|function|unsupported|not supported|invalid/i.test(errBody) || res.status === 400) {
+            useNativeTools = false;
+            messages[0] = { role: 'system', content: reactSystemPrompt };
+            this._emit({ sessionId: sid, type: 'thinking', step: step + 1, message: '模型不支持原生 tools 字段，已自动切换为严格 JSON ReAct 工具模式' });
+            step--;
+            continue;
+          }
+        }
+
+        if (!res.ok || !res.json) {
+          const errMsg = `模型接口异常 HTTP ${res.status}：${String(res.json?.error?.message || res.text || '').slice(0, 240)}`;
+          this._emit({ sessionId: sid, type: 'error', message: errMsg });
+          return { ok: false, sessionId: sid, model: activeModel, error: errMsg, trace };
+        }
+
+        const choice = res.json?.choices?.[0];
+        const msg = choice?.message || {};
+        const cleaned = sanitizeModelOutput(msg.content || '');
+        if (cleaned.thinking) {
+          this._emit({ sessionId: sid, type: 'thinking', step: step + 1, content: cleaned.thinking });
+        }
+
+        // 情况 1：原生 OpenAI tool_calls
+        if (Array.isArray(msg.tool_calls) && msg.tool_calls.length > 0) {
+          messages.push({
+            role: 'assistant',
+            content: cleaned.content || '',
+            tool_calls: msg.tool_calls,
+          });
+
+          for (const tc of msg.tool_calls) {
+            const toolName = String(tc.function?.name || '').trim();
+            const rawArgStr = sanitizeModelOutput(tc.function?.arguments || '{}').content;
+            const parsedArgs = safeJsonParse(rawArgStr, {});
+            const tool = this._tools.find((t) => t.name === toolName);
+            const preTopo = this._resolveToolTopology(toolName, parsedArgs, null);
+
+            this._emit({ sessionId: sid, type: 'tool_call', step: step + 1, toolName, arguments: parsedArgs, label: preTopo.label, stage: preTopo.stage });
+            this._emitTopologyPulse({
+              agentActive: true,
+              phase: 'tool_call',
+              sessionId: sid,
+              toolName,
+              ...preTopo,
+              bytesPerSec: 0,
+            });
+
+            let toolResult;
+            if (!tool) {
+              toolResult = { ok: false, error: `未知或受限工具: ${toolName}` };
+            } else {
+              try {
+                toolResult = await tool.execute(parsedArgs);
+              } catch (e) {
+                toolResult = { ok: false, error: String(e?.message || e) };
+              }
+            }
+
+            const postTopo = this._resolveToolTopology(toolName, parsedArgs, toolResult);
+            this._saveMessage({ sessionId: sid, role: 'tool', content: JSON.stringify(toolResult), toolName, toolResult });
+            this._emit({ sessionId: sid, type: 'tool_result', step: step + 1, toolName, result: toolResult, label: postTopo.label, stage: postTopo.stage });
+            this._emitTopologyPulse({
+              agentActive: true,
+              phase: 'tool_result',
+              sessionId: sid,
+              toolName,
+              ...postTopo,
+              label: `${postTopo.label} · 已完成`,
+              bytesPerSec: Number(toolResult?.sizeBytes || 0),
+            });
+            trace.push({ step: step + 1, mode: 'native', toolName, arguments: parsedArgs, result: toolResult });
+
+            messages.push({
+              role: 'tool',
+              tool_call_id: tc.id || createId('call'),
+              name: toolName,
+              content: JSON.stringify(toolResult).slice(0, 12000),
+            });
+          }
+          continue;
+        }
+
+        // 情况 2：ReAct JSON 文本工具调用解析（直接命中或降级命中）
+        const reactCall = parseReactToolCall(cleaned.content, toolNames);
+        if (reactCall) {
+          const tool = this._tools.find((t) => t.name === reactCall.name);
+          const preTopo = this._resolveToolTopology(reactCall.name, reactCall.arguments, null);
+          this._emit({ sessionId: sid, type: 'tool_call', step: step + 1, mode: 'react', toolName: reactCall.name, arguments: reactCall.arguments, label: preTopo.label, stage: preTopo.stage });
+          this._emitTopologyPulse({
+            agentActive: true,
+            phase: 'tool_call',
+            sessionId: sid,
+            toolName: reactCall.name,
+            ...preTopo,
+            bytesPerSec: 0,
+          });
+
+          let toolResult;
+          try {
+            toolResult = await tool.execute(reactCall.arguments);
+          } catch (e) {
+            toolResult = { ok: false, error: String(e?.message || e) };
+          }
+
+          const postTopo = this._resolveToolTopology(reactCall.name, reactCall.arguments, toolResult);
+          this._saveMessage({ sessionId: sid, role: 'tool', content: JSON.stringify(toolResult), toolName: reactCall.name, toolResult });
+          this._emit({ sessionId: sid, type: 'tool_result', step: step + 1, mode: 'react', toolName: reactCall.name, result: toolResult, label: postTopo.label, stage: postTopo.stage });
+          this._emitTopologyPulse({
+            agentActive: true,
+            phase: 'tool_result',
+            sessionId: sid,
+            toolName: reactCall.name,
+            ...postTopo,
+            label: `${postTopo.label} · 已完成`,
+            bytesPerSec: Number(toolResult?.sizeBytes || 0),
+          });
+          trace.push({ step: step + 1, mode: 'react', toolName: reactCall.name, arguments: reactCall.arguments, result: toolResult });
+
+          messages.push({ role: 'assistant', content: cleaned.content });
+          messages.push({
+            role: 'user',
+            content: `[工具 ${reactCall.name} 真实执行结果]\n${JSON.stringify(toolResult).slice(0, 12000)}\n请基于以上真实结果继续，若无需再调用其他工具，请直接用清晰简洁的简体中文向用户汇报（严禁输出 <badge>/<escape> 等伪标签）。`,
+          });
+          continue;
+        }
+
+        // 降级路径 B：上游 HTTP 200 但静默丢弃了 tools 字段（模型回复“未提供/暂不可调用某工具”），自动切 ReAct 内联工具清单原地重试！
+        if (
+          useNativeTools &&
+          !silentDropRetried &&
+          trace.length === 0 &&
+          (SILENT_TOOLS_DROP_RE.test(cleaned.content) || toolNames.some((n) => userText.includes(n)))
+        ) {
+          silentDropRetried = true;
           useNativeTools = false;
           messages[0] = { role: 'system', content: reactSystemPrompt };
-          this._emit({ sessionId: sid, type: 'thinking', step: step + 1, message: '模型不支持原生 tools 字段，已自动切换为严格 JSON ReAct 工具模式' });
+          this._emit({
+            sessionId: sid,
+            type: 'thinking',
+            step: step + 1,
+            message: '检测到上游模型未接收原生 tools 定义，已自动切换为严格 JSON ReAct 内联工具模式重试',
+          });
           step--;
           continue;
         }
-      }
 
-      if (!res.ok || !res.json) {
-        const errMsg = `模型接口异常 HTTP ${res.status}：${String(res.json?.error?.message || res.text || '').slice(0, 240)}`;
-        this._emit({ sessionId: sid, type: 'error', message: errMsg });
-        return { ok: false, sessionId: sid, model: activeModel, error: errMsg, trace };
-      }
-
-      const choice = res.json?.choices?.[0];
-      const msg = choice?.message || {};
-      const cleaned = sanitizeModelOutput(msg.content || '');
-      if (cleaned.thinking) {
-        this._emit({ sessionId: sid, type: 'thinking', step: step + 1, content: cleaned.thinking });
-      }
-
-      // 情况 1：原生 OpenAI tool_calls
-      if (Array.isArray(msg.tool_calls) && msg.tool_calls.length > 0) {
-        messages.push({
-          role: 'assistant',
-          content: cleaned.content || '',
-          tool_calls: msg.tool_calls,
-        });
-
-        for (const tc of msg.tool_calls) {
-          const toolName = String(tc.function?.name || '').trim();
-          const rawArgStr = sanitizeModelOutput(tc.function?.arguments || '{}').content;
-          const parsedArgs = safeJsonParse(rawArgStr, {});
-          const tool = this._tools.find((t) => t.name === toolName);
-
-          this._emit({ sessionId: sid, type: 'tool_call', step: step + 1, toolName, arguments: parsedArgs });
-          let toolResult;
-          if (!tool) {
-            toolResult = { ok: false, error: `未知或受限工具: ${toolName}` };
-          } else {
-            try {
-              toolResult = await tool.execute(parsedArgs);
-            } catch (e) {
-              toolResult = { ok: false, error: String(e?.message || e) };
-            }
-          }
-
-          this._saveMessage({ sessionId: sid, role: 'tool', content: JSON.stringify(toolResult), toolName, toolResult });
-          this._emit({ sessionId: sid, type: 'tool_result', step: step + 1, toolName, result: toolResult });
-          trace.push({ step: step + 1, mode: 'native', toolName, arguments: parsedArgs, result: toolResult });
-
-          messages.push({
-            role: 'tool',
-            tool_call_id: tc.id || createId('call'),
-            name: toolName,
-            content: JSON.stringify(toolResult).slice(0, 12000),
+        // 纠偏路径 C：ReAct 模式下若模型误以为需要原生工具接口而拒答，自动提示其直接输出纯 JSON 文本指令重试 1 次
+        if (
+          !useNativeTools &&
+          !reactNudgeRetried &&
+          trace.length === 0 &&
+          (SILENT_TOOLS_DROP_RE.test(cleaned.content) || toolNames.some((n) => userText.includes(n)))
+        ) {
+          reactNudgeRetried = true;
+          this._emit({
+            sessionId: sid,
+            type: 'thinking',
+            step: step + 1,
+            message: '模型误判缺少函数接口，已自动纠偏提示输出严格 JSON 调度指令...',
           });
-        }
-        continue;
-      }
-
-      // 情况 2：ReAct JSON 文本工具调用解析（直接命中或降级命中）
-      const reactCall = parseReactToolCall(cleaned.content, toolNames);
-      if (reactCall) {
-        const tool = this._tools.find((t) => t.name === reactCall.name);
-        this._emit({ sessionId: sid, type: 'tool_call', step: step + 1, mode: 'react', toolName: reactCall.name, arguments: reactCall.arguments });
-
-        let toolResult;
-        try {
-          toolResult = await tool.execute(reactCall.arguments);
-        } catch (e) {
-          toolResult = { ok: false, error: String(e?.message || e) };
+          messages.push({ role: 'assistant', content: cleaned.content });
+          messages.push({
+            role: 'user',
+            content:
+              '提示：本宿主不依赖原生函数接口，而是直接解析你回复的 JSON 文本并代你执行！请立刻仅回复一行合法 JSON（例如 {"tool":"pool_overview","arguments":{}}），不要附加其他解释。',
+          });
+          continue;
         }
 
-        this._saveMessage({ sessionId: sid, role: 'tool', content: JSON.stringify(toolResult), toolName: reactCall.name, toolResult });
-        this._emit({ sessionId: sid, type: 'tool_result', step: step + 1, mode: 'react', toolName: reactCall.name, result: toolResult });
-        trace.push({ step: step + 1, mode: 'react', toolName: reactCall.name, arguments: reactCall.arguments, result: toolResult });
-
-        messages.push({ role: 'assistant', content: cleaned.content });
-        messages.push({
-          role: 'user',
-          content: `[工具 ${reactCall.name} 真实执行结果]\n${JSON.stringify(toolResult).slice(0, 12000)}\n请基于以上真实结果继续，若无需再调用其他工具，请直接用清晰简洁的简体中文向用户汇报（严禁输出 <badge>/<escape> 等伪标签）。`,
-        });
-        continue;
+        // 情况 3：最终回答
+        finalAnswer = cleaned.content || '已完成处理。';
+        break;
       }
 
-      // 降级路径 B：上游 HTTP 200 但静默丢弃了 tools 字段（模型回复“未提供/暂不可调用某工具”），自动切 ReAct 内联工具清单原地重试！
-      if (
-        useNativeTools &&
-        !silentDropRetried &&
-        trace.length === 0 &&
-        (SILENT_TOOLS_DROP_RE.test(cleaned.content) || toolNames.some((n) => userText.includes(n)))
-      ) {
-        silentDropRetried = true;
-        useNativeTools = false;
-        messages[0] = { role: 'system', content: reactSystemPrompt };
-        this._emit({
-          sessionId: sid,
-          type: 'thinking',
-          step: step + 1,
-          message: '检测到上游模型未接收原生 tools 定义，已自动切换为严格 JSON ReAct 内联工具模式重试',
-        });
-        step--;
-        continue;
+      if (!finalAnswer) {
+        finalAnswer = trace.length > 0 ? `已完成 ${trace.length} 次工具调用，请查看上方执行明细。` : '未能生成有效回答，请重试。';
       }
 
-      // 纠偏路径 C：ReAct 模式下若模型误以为需要原生工具接口而拒答，自动提示其直接输出纯 JSON 文本指令重试 1 次
-      if (
-        !useNativeTools &&
-        !reactNudgeRetried &&
-        trace.length === 0 &&
-        (SILENT_TOOLS_DROP_RE.test(cleaned.content) || toolNames.some((n) => userText.includes(n)))
-      ) {
-        reactNudgeRetried = true;
-        this._emit({
-          sessionId: sid,
-          type: 'thinking',
-          step: step + 1,
-          message: '模型误判缺少函数接口，已自动纠偏提示输出严格 JSON 调度指令...',
-        });
-        messages.push({ role: 'assistant', content: cleaned.content });
-        messages.push({
-          role: 'user',
-          content:
-            '提示：本宿主不依赖原生函数接口，而是直接解析你回复的 JSON 文本并代你执行！请立刻仅回复一行合法 JSON（例如 {"tool":"pool_overview","arguments":{}}），不要附加其他解释。',
-        });
-        continue;
-      }
+      this._saveMessage({ sessionId: sid, role: 'assistant', content: finalAnswer });
+      this._emit({ sessionId: sid, type: 'answer', model: activeModel, content: finalAnswer, toolCount: trace.length });
 
-      // 情况 3：最终回答
-      finalAnswer = cleaned.content || '已完成处理。';
-      break;
+      return {
+        ok: true,
+        sessionId: sid,
+        model: activeModel,
+        mode: useNativeTools ? 'native_tools' : 'react_json_fallback',
+        answer: finalAnswer,
+        trace,
+      };
+    } finally {
+      this._emitTopologyPulse({
+        agentActive: false,
+        phase: 'idle',
+        sessionId: sid,
+        toolName: '',
+        stage: 0,
+        provider: 'hub',
+        providers: [],
+        label: '引擎在线',
+        bytesPerSec: 0,
+      });
     }
-
-    if (!finalAnswer) {
-      finalAnswer = trace.length > 0 ? `已完成 ${trace.length} 次工具调用，请查看上方执行明细。` : '未能生成有效回答，请重试。';
-    }
-
-    this._saveMessage({ sessionId: sid, role: 'assistant', content: finalAnswer });
-    this._emit({ sessionId: sid, type: 'answer', model: activeModel, content: finalAnswer, toolCount: trace.length });
-
-    return {
-      ok: true,
-      sessionId: sid,
-      model: activeModel,
-      mode: useNativeTools ? 'native_tools' : 'react_json_fallback',
-      answer: finalAnswer,
-      trace,
-    };
   }
 }

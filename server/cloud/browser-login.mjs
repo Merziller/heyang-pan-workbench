@@ -12,9 +12,13 @@ import fs from 'node:fs';
 import net from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
-import { spawn } from 'node:child_process';
+import { execFile, spawn } from 'node:child_process';
+import { promisify } from 'node:util';
 import { createId, nowIso } from '../db/database.mjs';
+import { buildCredentialHint } from './vault.mjs';
 import { delay, sanitizeDiagnosticMessage } from './base.mjs';
+
+const execFileAsync = promisify(execFile);
 
 export const BROWSER_LOGIN_PROVIDERS = Object.freeze(['quark', 'baidu', 'uc', 'xunlei', 'aliyun', 'caiyun']);
 
@@ -63,12 +67,13 @@ export const PROVIDER_LOGIN_GUIDES = Object.freeze(
     {
       provider: 'baidu',
       name: '百度网盘',
-      loginUrl: 'https://pan.baidu.com/',
+      loginUrl: 'https://passport.baidu.com/v2/?login&tpl=netdisk&u=https%3A%2F%2Fpan.baidu.com%2Fdisk%2Fmain',
+      homeUrl: 'https://pan.baidu.com/',
       authType: 'cookie',
       credentialLabel: '百度 Cookie（含 BDUSS / STOKEN）',
       hint: '粘贴百度网盘完整 Cookie（需包含 BDUSS 与 STOKEN）',
       supportsBrowserLogin: true,
-      browserLoginLabel: '打开百度网盘官网，手机百度网盘扫码一键自动导入',
+      browserLoginLabel: '直达百度账号官方扫码登录页，手机百度 App / 百度网盘扫码一键自动导入',
       requiredFields: [
         {
           key: 'BDUSS',
@@ -188,12 +193,13 @@ export const PROVIDER_LOGIN_GUIDES = Object.freeze(
     {
       provider: 'aliyun',
       name: '阿里云盘',
-      loginUrl: 'https://www.alipan.com/',
+      loginUrl: 'https://www.alipan.com/sign/in',
+      homeUrl: 'https://www.alipan.com/',
       authType: 'oauth_refresh_token',
       credentialLabel: '阿里云盘 refresh_token',
       hint: '粘贴阿里云盘 refresh_token（扫码一键登录可自动提取）',
       supportsBrowserLogin: true,
-      browserLoginLabel: '打开阿里云盘官网，手机阿里云盘扫码一键自动提取令牌',
+      browserLoginLabel: '直达阿里云盘官方扫码登录页，手机阿里云盘扫码一键自动提取令牌',
       requiredFields: [
         {
           key: 'refresh_token',
@@ -268,41 +274,49 @@ export const PROVIDER_LOGIN_GUIDES = Object.freeze(
     {
       provider: 'google_drive',
       name: 'Google Drive',
-      loginUrl: 'https://drive.google.com/',
-      authType: 'rclone_remote_or_oauth',
-      credentialLabel: 'rclone remote 名称（如 gdrive:）',
-      hint: '填写 rclone remote 名称（例如 gdrive:），角色建议选「冷备通道」',
+      loginUrl: 'https://console.cloud.google.com/apis/credentials?hl=zh-CN',
+      authType: 'oauth2_or_service_account',
+      credentialLabel: 'Google 官方 OAuth 2.0 / Service Account（免装 rclone）',
+      hint: '推荐使用「Google 官方 OAuth 2.0 一键安全直连」（免装任何第三方工具），亦兼容 Service Account JSON 或 rclone remote',
       supportsBrowserLogin: false,
-      browserLoginLabel: 'Google Drive 大空间冷备请通过标准 rclone config 授权',
+      supportsGoogleOAuth: true,
+      browserLoginLabel: '推荐使用内置 Google 官方 OAuth 2.0 一键直连（无需安装 rclone）',
       requiredFields: [
         {
-          key: 'remote',
-          label: 'rclone 远端名称（例如 gdrive:）',
+          key: 'client_id',
+          label: 'Google Cloud OAuth Client ID（桌面应用类型）',
           required: true,
           httpOnly: false,
-          description: '通过 rclone config 绑定 Google Drive OAuth 后填写你的 remote 名称即可，凭据由本机 rclone 安全管理。',
+          description: '在 Google Cloud Console 创建“桌面应用”OAuth 客户端 ID，下载 credentials.json 导入或粘贴 Client ID / Secret，即可免装 rclone 官方直连。',
+        },
+        {
+          key: 'client_secret',
+          label: 'Google Cloud OAuth Client Secret',
+          required: false,
+          httpOnly: false,
+          description: '与 Client ID 成对使用，工坊走标准 Loopback PKCE 官方授权换取 refresh_token 并以 AES-256-GCM 加密存库。',
         },
       ],
       steps: [
         {
           step: 1,
-          title: '安装 rclone 命令行工具',
-          detail: 'Windows 用户可在终端运行 winget install Rclone.Rclone（macOS 可用 brew install rclone），安装后重启工坊即可自动探测。',
+          title: '在 Google Cloud 启用 Drive API 并创建 OAuth 凭据',
+          detail: '访问 Google Cloud Console → 启用 Google Drive API → 创建「OAuth 客户端 ID（桌面应用）」并下载 credentials.json（或直接使用 Service Account JSON）。',
         },
         {
           step: 2,
-          title: '运行 rclone config 绑定 Google Drive',
-          detail: '终端输入 rclone config → 输入 n 新建 remote（命名如 gdrive）→ 类型选 drive → 按提示在浏览器完成 Google 官方 OAuth 授权。',
+          title: '在工坊导入凭据并点击「打开 Google 官方安全授权页」',
+          detail: '回到「04 号池节点」点击 Google Drive 添加，导入 credentials.json 或粘贴 Client ID/Secret，点击按钮在浏览器完成 Google 官方登录授权。',
         },
         {
           step: 3,
-          title: '回到工坊填写 remote 名称保存',
-          detail: '在凭据输入框填写 gdrive:（与你刚才创建的 remote 同名），保存后点击「探活」即可实时读取 Google Drive 总空间与剩余空间。',
+          title: '自动加密入库并探活（亦保留 rclone 可选兼容）',
+          detail: '授权回调后工坊自动加密保存 refresh_token 并探活真实空间，全程纯官方 REST API v3 免装第三方 CLI；若已装 rclone 仍可切到 rclone 兼容模式。',
         },
       ],
-      consoleScript: 'rclone config',
-      consoleScriptType: 'terminal_command',
-      tips: 'Google Drive 通道专为大空间冷备与私密隔舱独立备份设计，支持断点续传与 rclone check 完整性校验。',
+      consoleScript: 'https://console.cloud.google.com/apis/library/drive.googleapis.com?hl=zh-CN',
+      consoleScriptType: 'url',
+      tips: 'Google 官方 OAuth 2.0 直连纯走官方 Drive API v3（支持 8MB 断点续传与零落盘内存分片），零第三方依赖、零风控；rclone 保留为可选兼容模式。',
     },
   ].map((g) => ({
     ...g,
@@ -405,20 +419,32 @@ function cookieMatchesDomain(cookieDomain = '', suffixes = []) {
   return suffixes.some((s) => d === s || d.endsWith(`.${s}`));
 }
 
-function buildCookieHeaderFromCdp(cookies = [], domainSuffixes = []) {
+function buildCookieHeaderFromCdp(cookies = [], domainSuffixes = [], { preferExactHosts = [] } = {}) {
   const map = new Map();
+  const domainByName = new Map();
+  const priorityByName = new Map();
+  const preferred = (Array.isArray(preferExactHosts) ? preferExactHosts : []).map((h) => String(h || '').trim().toLowerCase().replace(/^\./, '')).filter(Boolean);
+
   for (const c of cookies || []) {
     if (!c || !c.name) continue;
     if (domainSuffixes.length > 0 && !cookieMatchesDomain(c.domain, domainSuffixes)) continue;
     const val = String(c.value ?? '');
     if (!val) continue;
-    // 更具体的子域优先覆盖同名 cookie，或保留较长有效值
-    if (!map.has(c.name) || val.length >= String(map.get(c.name)).length) {
+    const normDom = String(c.domain || '').trim().toLowerCase().replace(/^\./, '');
+    let prio = 1;
+    if (preferred.some((h) => normDom === h)) prio = 100;
+    else if (preferred.some((h) => normDom.endsWith(`.${h}`))) prio = 60;
+    else if (normDom.includes('passport.')) prio = 0;
+
+    const prevPrio = priorityByName.get(c.name) ?? -1;
+    if (!map.has(c.name) || prio > prevPrio || (prio === prevPrio && val.length >= String(map.get(c.name)).length)) {
       map.set(c.name, val);
+      domainByName.set(c.name, normDom);
+      priorityByName.set(c.name, prio);
     }
   }
   const cookieHeader = [...map.entries()].map(([k, v]) => `${k}=${v}`).join('; ');
-  return { map, cookieHeader };
+  return { map, domainByName, cookieHeader };
 }
 
 function safeParseJsonObject(raw) {
@@ -433,14 +459,24 @@ function safeParseJsonObject(raw) {
   }
 }
 
+function encodeCaiyunBasicToken(account = '', rawToken = '') {
+  const acc = String(account || '').trim();
+  const tok = String(rawToken || '').trim();
+  if (!acc || !tok) return '';
+  if (/^Basic\s+/i.test(tok) || /^Bearer\s+/i.test(tok)) return tok;
+  return `Basic ${Buffer.from(`pc:${acc}:${tok}`, 'utf8').toString('base64')}`;
+}
+
 /**
- * 纯函数：根据网盘类型从本机 CDP 抓到的 cookies 与页面 storage 中提取登录凭据。
+ * 纯函数：根据网盘类型从本机 CDP 抓到的 cookies、页面 storage 与请求头快照中提取登录凭据。
  * 绝不输出任何明文日志。
  */
-export function extractProviderCredential({ provider, cookies = [], storage = null, force = false } = {}) {
+export function extractProviderCredential({ provider, cookies = [], storage = null, capturedHeaders = null, pageUrl = '', force = false } = {}) {
   const pid = String(provider || '').trim().toLowerCase();
   const ls = storage?.localStorage && typeof storage.localStorage === 'object' ? storage.localStorage : {};
   const ss = storage?.sessionStorage && typeof storage.sessionStorage === 'object' ? storage.sessionStorage : {};
+  const headers = capturedHeaders && typeof capturedHeaders === 'object' ? capturedHeaders : {};
+  const curUrl = String(pageUrl || storage?.url || '').trim().toLowerCase();
 
   if (pid === 'quark') {
     const { map, cookieHeader } = buildCookieHeaderFromCdp(cookies, ['quark.cn']);
@@ -462,15 +498,25 @@ export function extractProviderCredential({ provider, cookies = [], storage = nu
   }
 
   if (pid === 'baidu') {
-    const { map, cookieHeader } = buildCookieHeaderFromCdp(cookies, ['baidu.com']);
+    const { map, domainByName, cookieHeader } = buildCookieHeaderFromCdp(cookies, ['baidu.com'], {
+      preferExactHosts: ['pan.baidu.com'],
+    });
     const bduss = String(map.get('BDUSS') || '').trim();
     const stoken = String(map.get('STOKEN') || '').trim();
-    if (bduss.length >= 12 && (stoken.length >= 8 || force)) {
-      const matchedKeys = ['BDUSS', 'STOKEN'].filter((k) => map.has(k));
+    const stokenDomain = String(domainByName.get('STOKEN') || '').toLowerCase();
+    const panPsc = String(map.get('PANPSC') || '').trim();
+    const isPanStoken =
+      stoken.length >= 8 &&
+      (stokenDomain === 'pan.baidu.com' ||
+        (stokenDomain !== 'passport.baidu.com' && !stokenDomain.endsWith('.passport.baidu.com') && (Boolean(panPsc) || curUrl.includes('pan.baidu.com/disk'))));
+    const hasReadySession = bduss.length >= 12 && (isPanStoken || (Boolean(panPsc) && stoken.length >= 8) || force);
+
+    if (hasReadySession) {
+      const matchedKeys = ['BDUSS', 'STOKEN', 'PANPSC'].filter((k) => map.has(k));
       return {
         detected: true,
         provider: 'baidu',
-        credential: { cookie: cookieHeader, bduss, stoken },
+        credential: { cookie: cookieHeader, bduss, stoken: isPanStoken || panPsc ? stoken : '' },
         matchedKeys,
         summary: `已捕获百度网盘会话 (${matchedKeys.join(' + ')})`,
       };
@@ -478,7 +524,9 @@ export function extractProviderCredential({ provider, cookies = [], storage = nu
     return {
       detected: false,
       provider: 'baidu',
-      reason: bduss ? '已检测到 BDUSS，正在等待网盘主页签发 STOKEN…' : '等待百度网盘扫码登录（尚未检测到 BDUSS）',
+      reason: bduss
+        ? '已检测到百度主账号 BDUSS，正在等待自动跳转至 pan.baidu.com 主页签发网盘专用 STOKEN…'
+        : '等待百度网盘扫码登录（尚未检测到 BDUSS）',
     };
   }
 
@@ -526,6 +574,28 @@ export function extractProviderCredential({ provider, cookies = [], storage = nu
   }
 
   if (pid === 'xunlei') {
+    // 一并提取官方网页已合法签发的 captcha_token（localStorage.captcha_* 或请求头 X-Captcha-Token）
+    let captchaToken = String(headers['x-captcha-token'] || '').trim();
+    let captchaExpiresAtMs = captchaToken ? Date.now() + 25 * 60 * 1000 : 0;
+    for (const store of [ls, ss]) {
+      for (const [ck, cv] of Object.entries(store)) {
+        if (!/^captcha_/i.test(ck)) continue;
+        const capObj = safeParseJsonObject(cv);
+        const tok = String(capObj?.token || capObj?.captcha_token || '').trim();
+        if (tok.length >= 12) {
+          captchaToken = tok;
+          const expRaw = Number(capObj?.expires_at || 0);
+          const expIn = Number(capObj?.expires_in || 0);
+          if (expRaw > 1e12) captchaExpiresAtMs = expRaw;
+          else if (expRaw > 1e9) captchaExpiresAtMs = expRaw * 1000;
+          else if (expIn > 0) captchaExpiresAtMs = Date.now() + expIn * 1000;
+          else captchaExpiresAtMs = Date.now() + 25 * 60 * 1000;
+          break;
+        }
+      }
+      if (captchaToken) break;
+    }
+
     for (const [k, raw] of Object.entries(ls)) {
       if (!/credential|token/i.test(k) && !String(raw || '').includes('refresh_token')) continue;
       const parsed = safeParseJsonObject(raw);
@@ -534,19 +604,44 @@ export function extractProviderCredential({ provider, cookies = [], storage = nu
       const accessToken = String(parsed.access_token || '').trim();
       if (refreshToken.length >= 12 || (force && accessToken.length >= 12)) {
         const clientMatch = /^credentials_([A-Za-z0-9_-]+)$/.exec(k);
-        const deviceId = String(ls.deviceid || parsed.device_id || '').trim();
+        const deviceId = String(ls.deviceid || headers['x-device-id'] || parsed.device_id || '').trim();
+        const rawCid = String(parsed.client_id || headers['x-client-id'] || clientMatch?.[1] || 'Xqp0kJBXWhwaTpB6').trim();
+        const clientId = rawCid === 'Xqp0kJBXWhwatpB6' ? 'Xqp0kJBXWhwaTpB6' : rawCid;
+        let expiresAtMs = 0;
+        const parsedExpAt = Number(parsed.expires_at || parsed.expires_at_ms || 0);
+        const parsedExpIn = Number(parsed.expires_in || 0);
+        if (parsedExpAt > 1e12) expiresAtMs = parsedExpAt;
+        else if (parsedExpAt > 1e9) expiresAtMs = parsedExpAt * 1000;
+        else if (parsedExpIn > 0) expiresAtMs = Date.now() + parsedExpIn * 1000;
+        else if (accessToken) expiresAtMs = Date.now() + 2 * 3600 * 1000;
+
+        const captchaSign = String(headers['x-xl-captcha-sign'] || '').trim();
+        const captchaTimestamp = String(headers['x-xl-captcha-timestamp'] || '').trim();
+        const clientVersion = String(headers['x-xl-client-version'] || '').trim();
+        const packageName = String(headers['x-xl-package-name'] || '').trim();
+
         return {
           detected: true,
           provider: 'xunlei',
           credential: {
             refresh_token: refreshToken,
             access_token: accessToken,
-            client_id: String(parsed.client_id || clientMatch?.[1] || '').trim(),
+            client_id: clientId,
             device_id: deviceId,
             user_id: String(parsed.sub || parsed.user_id || '').trim(),
+            ...(expiresAtMs ? { expires_at_ms: expiresAtMs } : {}),
+            ...(captchaToken ? { captcha_token: captchaToken, captcha_expires_at_ms: captchaExpiresAtMs } : {}),
+            ...(captchaSign ? { captcha_sign: captchaSign } : {}),
+            ...(captchaTimestamp ? { captcha_timestamp: captchaTimestamp } : {}),
+            ...(clientVersion ? { client_version: clientVersion } : {}),
+            ...(packageName ? { package_name: packageName } : {}),
           },
-          matchedKeys: [refreshToken ? 'refresh_token' : 'access_token'],
-          summary: '已捕获迅雷云盘 OAuth 令牌',
+          matchedKeys: [
+            refreshToken ? 'refresh_token' : 'access_token',
+            ...(captchaToken ? ['captcha_token'] : []),
+            ...(captchaSign ? ['captcha_sign'] : []),
+          ],
+          summary: captchaToken ? '已捕获迅雷云盘 OAuth 与会话风控令牌' : '已捕获迅雷云盘 OAuth 令牌',
         };
       }
     }
@@ -556,42 +651,163 @@ export function extractProviderCredential({ provider, cookies = [], storage = nu
   if (pid === 'caiyun') {
     const { map, cookieHeader } = buildCookieHeaderFromCdp(cookies, ['139.com']);
     const orchestoken = String(map.get('ORCHES-C-TOKEN') || '').trim();
+    const orchesAccount = String(map.get('ORCHES-C-ACCOUNT') || '').trim();
+    const orchesEnc = String(map.get('ORCHES-I-ACCOUNT-ENCRYPT') || '').trim();
+    const orchesSimplify = String(map.get('ORCHES-I-ACCOUNT-SIMPLIFY') || '').trim();
+    const cookieAuth = String(map.get('authorization') || map.get('Authorization') || '').trim();
+
     let authToken = '';
-    for (const store of [ls, ss]) {
-      for (const [k, v] of Object.entries(store)) {
-        const str = String(v || '').trim();
-        if (/^Basic\s+[A-Za-z0-9+/=]{12,}$/i.test(str)) {
-          authToken = str;
-          break;
-        }
-        if (/auth/i.test(k)) {
-          const parsed = safeParseJsonObject(str);
-          const candidate = String(parsed?.authorization || parsed?.auth_token || parsed?.token || '').trim();
-          if (/^Basic\s+[A-Za-z0-9+/=]{12,}$/i.test(candidate)) {
-            authToken = candidate;
-            break;
-          }
-        }
-      }
-      if (authToken) break;
+    let account = orchesAccount;
+    const matchedKeys = [];
+
+    // 1. 最优先：CDP Network.enable 实时拦截的 *.139.com 请求头 Authorization
+    const capturedAuth = String(headers.authorization || '').trim();
+    if (/^(?:Basic|Bearer)\s+[A-Za-z0-9+/=._-]{12,}$/i.test(capturedAuth)) {
+      authToken = capturedAuth;
+      matchedKeys.push('Network:Authorization');
     }
 
-    if (authToken || (orchestoken.length >= 8 && (map.has('ORCHES-I-ACCOUNT-ENCRYPT') || force))) {
+    // 2. 次优先：页面 Vue Store (window.MCloudVM.$store.state.auth)
+    const vueAuth = storage?.vueAuth && typeof storage.vueAuth === 'object' ? storage.vueAuth : null;
+    if (vueAuth) {
+      if (!account && vueAuth.accountPhone) account = String(vueAuth.accountPhone).trim();
+      const vueRawAuth = String(vueAuth.authorization || '').trim();
+      if (!authToken && /^(?:Basic|Bearer)\s+[A-Za-z0-9+/=._-]{12,}$/i.test(vueRawAuth)) {
+        authToken = vueRawAuth;
+        matchedKeys.push('VueStore:Authorization');
+      } else if (!authToken && account && (vueAuth.token || vueAuth.authToken)) {
+        authToken = encodeCaiyunBasicToken(account, vueAuth.token || vueAuth.authToken);
+        if (authToken) matchedKeys.push('VueStore:BasicToken');
+      }
+    }
+
+    // 3. 页面 localStorage / sessionStorage
+    if (!authToken) {
+      for (const store of [ls, ss]) {
+        for (const [k, v] of Object.entries(store)) {
+          const str = String(v || '').trim();
+          if (/^(?:Basic|Bearer)\s+[A-Za-z0-9+/=._-]{12,}$/i.test(str)) {
+            authToken = str;
+            matchedKeys.push(`Storage:${k}`);
+            break;
+          }
+          if (/auth|token|user|login/i.test(k)) {
+            const parsed = safeParseJsonObject(str);
+            const candidate = String(parsed?.authorization || parsed?.auth_token || parsed?.authToken || parsed?.token || '').trim();
+            if (!account && (parsed?.account || parsed?.accountPhone)) {
+              account = String(parsed.account || parsed.accountPhone).trim();
+            }
+            if (/^(?:Basic|Bearer)\s+[A-Za-z0-9+/=._-]{12,}$/i.test(candidate)) {
+              authToken = candidate;
+              matchedKeys.push(`Storage:${k}`);
+              break;
+            }
+          }
+        }
+        if (authToken) break;
+      }
+    }
+
+    // 4. Cookie 中的 authorization 或 ORCHES-C-TOKEN + ORCHES-C-ACCOUNT / ENCRYPT / SIMPLIFY
+    if (!authToken && /^(?:Basic|Bearer)\s+[A-Za-z0-9+/=._-]{12,}$/i.test(decodeURIComponent(cookieAuth || ''))) {
+      authToken = decodeURIComponent(cookieAuth);
+      matchedKeys.push('Cookie:authorization');
+    }
+    if (!authToken && orchestoken.length >= 8 && account) {
+      authToken = encodeCaiyunBasicToken(account, orchestoken);
+      if (authToken) matchedKeys.push('ORCHES-C-TOKEN+ACCOUNT');
+    }
+
+    const hasOrchesSession =
+      orchestoken.length >= 8 &&
+      (Boolean(orchesEnc) || Boolean(orchesAccount) || Boolean(orchesSimplify) || force);
+
+    // 严禁仅凭神策分析 sajs 等普通 Cookie 判定移动云盘登录成功；必须拿到真实 Basic/Bearer Authorization 或 ORCHES-C-TOKEN 会话
+    if (authToken || hasOrchesSession) {
+      const credObj = {
+        auth_token: authToken || orchestoken,
+        cookie: cookieHeader,
+        ...(account ? { account } : {}),
+        ...(headers['mcloud-skey'] ? { mcloud_skey: String(headers['mcloud-skey']).trim() } : {}),
+        ...(headers['mcloud-client'] ? { mcloud_client: String(headers['mcloud-client']).trim() } : {}),
+        ...(headers['mcloud-channel'] ? { mcloud_channel: String(headers['mcloud-channel']).trim() } : {}),
+        ...(headers['x-deviceinfo'] ? { x_deviceinfo: String(headers['x-deviceinfo']).trim() } : {}),
+      };
       return {
         detected: true,
         provider: 'caiyun',
-        credential: {
-          auth_token: authToken || orchestoken,
-          cookie: cookieHeader,
-        },
-        matchedKeys: [authToken ? 'Authorization' : 'ORCHES-C-TOKEN'],
+        credential: credObj,
+        matchedKeys: matchedKeys.length > 0 ? matchedKeys : [authToken ? 'Authorization' : 'ORCHES-C-TOKEN'],
         summary: '已捕获移动云盘登录会话',
       };
     }
-    return { detected: false, provider: 'caiyun', reason: '等待中国移动云盘登录完成（尚未检测到 Authorization / 会话 Cookie）' };
+    return {
+      detected: false,
+      provider: 'caiyun',
+      reason: '等待中国移动云盘登录完成（尚未检测到 Authorization 请求头或 ORCHES-C-TOKEN 会话；若已进入文件主页请点击一次任意文件夹或点击「立即提取」）',
+    };
   }
 
   return { detected: false, provider: pid, reason: `暂不支持 ${pid} 的浏览器扫码提取` };
+}
+
+const SITE_MULTI_PART_TLDS = new Set([
+  'com.cn',
+  'net.cn',
+  'org.cn',
+  'gov.cn',
+  'edu.cn',
+  'ac.cn',
+  'co.uk',
+  'org.uk',
+  'co.jp',
+  'com.hk',
+  'com.tw',
+]);
+
+function deriveSiteRegistrableDomain(hostname = '') {
+  const h = String(hostname || '').trim().toLowerCase().replace(/^\.+/, '').replace(/^\[|\]$/g, '');
+  if (!h || /^\d{1,3}(?:\.\d{1,3}){3}$/.test(h) || h.includes(':')) return h;
+  const parts = h.split('.').filter(Boolean);
+  if (parts.length <= 2) return h;
+  const lastTwo = parts.slice(-2).join('.');
+  if (SITE_MULTI_PART_TLDS.has(lastTwo) && parts.length >= 3) {
+    return parts.slice(-3).join('.');
+  }
+  return lastTwo;
+}
+
+function isPrivateOrLoopbackSiteHost(hostname = '') {
+  const h = String(hostname || '').trim().toLowerCase().replace(/^\[|\]$/g, '');
+  if (!h) return true;
+  if (h === 'localhost' || h.endsWith('.localhost') || h === '::1' || h === '0.0.0.0') return true;
+  if (/^127\./.test(h) || /^10\./.test(h) || /^192\.168\./.test(h) || /^169\.254\./.test(h)) return true;
+  const m172 = /^172\.(\d{1,3})\./.exec(h);
+  if (m172 && Number(m172[1]) >= 16 && Number(m172[1]) <= 31) return true;
+  if (/^(?:fc|fd|fe80)/i.test(h)) return true;
+  return false;
+}
+
+/**
+ * 纯函数：从本机 CDP 全量 Cookie（含 HttpOnly）中提取目标站点主域与精确域的 Cookie 请求头。
+ * 绝不输出任何明文日志。
+ */
+export function extractCustomSiteCookies({ cookies = [], targetHosts = [] } = {}) {
+  const rawHosts = (Array.isArray(targetHosts) ? targetHosts : [targetHosts])
+    .map((h) => String(h || '').trim().toLowerCase().replace(/^\[|\]$/g, ''))
+    .filter(Boolean);
+  const domainSuffixes = [...new Set(rawHosts.map((h) => deriveSiteRegistrableDomain(h)).filter(Boolean))];
+  const { map, cookieHeader } = buildCookieHeaderFromCdp(cookies, domainSuffixes, {
+    preferExactHosts: rawHosts,
+  });
+  const cookieNames = [...map.keys()].slice(0, 8);
+  return {
+    cookieHeader,
+    cookieCount: map.size,
+    cookieNames,
+    cookieHint: cookieHeader ? buildCredentialHint(cookieHeader) : '',
+    matchedDomains: domainSuffixes,
+  };
 }
 
 const PROVIDER_STORAGE_HOSTS = Object.freeze({
@@ -600,8 +816,404 @@ const PROVIDER_STORAGE_HOSTS = Object.freeze({
   caiyun: ['yun.139.com', '139.com'],
 });
 
+const PROVIDER_PAGE_HOSTS = Object.freeze({
+  quark: ['quark.cn'],
+  baidu: ['baidu.com'],
+  uc: ['uc.cn'],
+  aliyun: ['alipan.com', 'aliyundrive.com'],
+  xunlei: ['xunlei.com'],
+  caiyun: ['139.com'],
+});
+
+function psSingleQuote(str) {
+  return `'${String(str || '').replace(/'/g, "''")}'`;
+}
+
+function quoteWinCmdArg(arg) {
+  const s = String(arg ?? '');
+  if (!s) return '""';
+  if (!/[\s"&|<>^()]/.test(s)) return s;
+  return `"${s.replace(/(\\*)"/g, '$1$1\\"').replace(/(\\+)$/, '$1$1')}"`;
+}
+
+export const LOGIN_WINDOW_BOUNDS = Object.freeze({
+  left: 140,
+  top: 70,
+  width: 1240,
+  height: 820,
+});
+
+/**
+ * Windows 交互桌面前台强拉起浏览器：
+ * 1. 优先通过 WScript.Shell.Run(cmd, 1, false)（1 = SW_SHOWNORMAL）强制以正常显示窗口启动，彻底脱离父进程隐藏属性继承；
+ * 2. 若 COM 对象不可用则自动降级为 Start-Process -WindowStyle Normal -PassThru；
+ * 3. 同时只读探测当前线程所属 Windows Desktop 名称（Default 为交互桌面，非 Default 为后台隔离桌面）。
+ */
+export async function launchVisibleBrowserWindows({ executablePath, args = [], execFileFn = execFileAsync } = {}) {
+  const cmdLine = [quoteWinCmdArg(executablePath), ...args.map(quoteWinCmdArg)].join(' ');
+  const argListExpr = args.map((a) => psSingleQuote(a)).join(', ');
+  const psCommand = `
+$ErrorActionPreference = 'SilentlyContinue'
+$desktopName = 'Default'
+try {
+  Add-Type -TypeDefinition @"
+using System;
+using System.Text;
+using System.Runtime.InteropServices;
+public static class HeyangDesktopProbe {
+  [DllImport("user32.dll")] public static extern IntPtr GetThreadDesktop(uint dwThreadId);
+  [DllImport("kernel32.dll")] public static extern uint GetCurrentThreadId();
+  [DllImport("user32.dll", CharSet=CharSet.Unicode)] public static extern bool GetUserObjectInformation(IntPtr hObj, int nIndex, StringBuilder pvInfo, int nLength, out int lpnLengthNeeded);
+  public static string Name() {
+    IntPtr d = GetThreadDesktop(GetCurrentThreadId());
+    var sb = new StringBuilder(256);
+    int n = 0;
+    if (GetUserObjectInformation(d, 2, sb, 256, out n) && sb.Length > 0) return sb.ToString();
+    return "Default";
+  }
+}
+"@
+  $desktopName = [HeyangDesktopProbe]::Name()
+} catch {}
+
+$mode = 'win32_wscript'
+$pidVal = 0
+try {
+  $ws = New-Object -ComObject WScript.Shell
+  [void]$ws.Run(${psSingleQuote(cmdLine)}, 1, $false)
+} catch {
+  $mode = 'win32_start_process'
+  $argList = @(${argListExpr})
+  $p = Start-Process -FilePath ${psSingleQuote(executablePath)} -ArgumentList $argList -WindowStyle Normal -PassThru
+  if ($p) { $pidVal = [int]$p.Id }
+}
+@{ ok = $true; pid = $pidVal; launchMode = $mode; desktopName = $desktopName } | ConvertTo-Json -Compress
+`;
+
+  const { stdout } = await execFileFn(
+    'powershell.exe',
+    ['-NoProfile', '-NonInteractive', '-WindowStyle', 'Hidden', '-Command', psCommand],
+    { windowsHide: true, timeout: 15000 }
+  );
+  const lines = String(stdout || '')
+    .trim()
+    .split(/\r?\n/)
+    .map((l) => l.trim())
+    .filter(Boolean);
+  const lastLine = lines[lines.length - 1] || '{}';
+  let parsed = {};
+  try {
+    parsed = JSON.parse(lastLine);
+  } catch {
+    const pidMatch = /(\d+)/.exec(lastLine);
+    parsed = { pid: pidMatch ? Number(pidMatch[1]) : 0 };
+  }
+  const desktopName = String(parsed.desktopName || 'Default');
+  return {
+    pid: Number(parsed.pid || 0),
+    launchMode: String(parsed.launchMode || 'win32_wscript'),
+    desktopName,
+    desktopIsolated: desktopName.toLowerCase() !== 'default',
+  };
+}
+
+/**
+ * 通过 Win32 EnumWindows 精确查找目标临时浏览器的真正主窗口（Chrome_WidgetWin_1，避开 50x50 输入法指示器幽灵窗），
+ * 并使用 AllowSetForegroundWindow + AttachThreadInput + ShowWindow(SW_RESTORE) + TOPMOST/NOTOPMOST + SetForegroundWindow 强置顶，
+ * 返回 { ok, focused, windowVisible, isForeground, pid, hwnd, windowTitle, rect, desktopName, desktopIsolated }。
+ */
+export async function focusBrowserWindowWindows({ pid = 0, port = 0, profileDir = '', bounds = LOGIN_WINDOW_BOUNDS, execFileFn = execFileAsync } = {}) {
+  const safePid = Math.max(0, Number(pid || 0));
+  const safePort = Math.max(0, Number(port || 0));
+  const safeProfile = String(profileDir || '').trim();
+  const bLeft = Number(bounds?.left ?? LOGIN_WINDOW_BOUNDS.left);
+  const bTop = Number(bounds?.top ?? LOGIN_WINDOW_BOUNDS.top);
+  const bWidth = Number(bounds?.width ?? LOGIN_WINDOW_BOUNDS.width);
+  const bHeight = Number(bounds?.height ?? LOGIN_WINDOW_BOUNDS.height);
+
+  const psScript = `
+$ErrorActionPreference = 'SilentlyContinue'
+[Console]::OutputEncoding = [System.Text.Encoding]::UTF8
+Add-Type -TypeDefinition @"
+using System;
+using System.Text;
+using System.Collections.Generic;
+using System.Runtime.InteropServices;
+
+[StructLayout(LayoutKind.Sequential)]
+public struct HeyangRect {
+  public int Left;
+  public int Top;
+  public int Right;
+  public int Bottom;
+}
+
+public class HeyangWinCandidate {
+  public long Hwnd;
+  public uint Pid;
+  public string ClassName;
+  public string Title;
+  public bool Visible;
+  public int Left;
+  public int Top;
+  public int Width;
+  public int Height;
+  public int Score;
+}
+
+public static class HeyangWin32FocusV2 {
+  public delegate bool EnumWindowsProc(IntPtr hWnd, IntPtr lParam);
+  [DllImport("user32.dll")] public static extern bool EnumWindows(EnumWindowsProc lpEnumFunc, IntPtr lParam);
+  [DllImport("user32.dll")] public static extern uint GetWindowThreadProcessId(IntPtr hWnd, out uint pid);
+  [DllImport("user32.dll", CharSet=CharSet.Unicode)] public static extern int GetWindowText(IntPtr hWnd, StringBuilder lpString, int nMaxCount);
+  [DllImport("user32.dll", CharSet=CharSet.Unicode)] public static extern int GetClassName(IntPtr hWnd, StringBuilder lpClassName, int nMaxCount);
+  [DllImport("user32.dll")] public static extern bool IsWindowVisible(IntPtr hWnd);
+  [DllImport("user32.dll")] public static extern bool GetWindowRect(IntPtr hWnd, out HeyangRect rect);
+  [DllImport("user32.dll")] public static extern IntPtr GetWindow(IntPtr hWnd, uint uCmd);
+  [DllImport("user32.dll")] public static extern bool ShowWindow(IntPtr hWnd, int nCmdShow);
+  [DllImport("user32.dll")] public static extern bool SetForegroundWindow(IntPtr hWnd);
+  [DllImport("user32.dll")] public static extern bool BringWindowToTop(IntPtr hWnd);
+  [DllImport("user32.dll")] public static extern bool SetWindowPos(IntPtr hWnd, IntPtr hWndInsertAfter, int X, int Y, int cx, int cy, uint uFlags);
+  [DllImport("user32.dll")] public static extern IntPtr GetForegroundWindow();
+  [DllImport("user32.dll")] public static extern bool AttachThreadInput(uint idAttach, uint idAttachTo, bool fAttach);
+  [DllImport("user32.dll")] public static extern bool AllowSetForegroundWindow(int dwProcessId);
+  [DllImport("user32.dll")] public static extern IntPtr GetThreadDesktop(uint dwThreadId);
+  [DllImport("kernel32.dll")] public static extern uint GetCurrentThreadId();
+  [DllImport("user32.dll", CharSet=CharSet.Unicode)] public static extern bool GetUserObjectInformation(IntPtr hObj, int nIndex, StringBuilder pvInfo, int nLength, out int lpnLengthNeeded);
+
+  public static string GetDesktopName() {
+    IntPtr d = GetThreadDesktop(GetCurrentThreadId());
+    var sb = new StringBuilder(256);
+    int n = 0;
+    if (GetUserObjectInformation(d, 2, sb, 256, out n) && sb.Length > 0) return sb.ToString();
+    return "Default";
+  }
+
+  public static HeyangWinCandidate FindBestBrowserWindow(HashSet<uint> pids) {
+    HeyangWinCandidate best = null;
+    EnumWindows((h, l) => {
+      uint p = 0;
+      GetWindowThreadProcessId(h, out p);
+      if (!pids.Contains(p)) return true;
+      var clsSb = new StringBuilder(128);
+      GetClassName(h, clsSb, 128);
+      string cls = clsSb.ToString();
+      // 严禁命中输入法浮窗 / Tooltip / 消息窗
+      if (!cls.StartsWith("Chrome_WidgetWin_", StringComparison.OrdinalIgnoreCase)) return true;
+      IntPtr owner = GetWindow(h, 4);
+      if (owner != IntPtr.Zero) return true;
+      var titleSb = new StringBuilder(256);
+      GetWindowText(h, titleSb, 256);
+      string title = titleSb.ToString().Trim();
+      bool vis = IsWindowVisible(h);
+      HeyangRect r;
+      GetWindowRect(h, out r);
+      int w = Math.Max(0, r.Right - r.Left);
+      int ht = Math.Max(0, r.Bottom - r.Top);
+
+      int score = 0;
+      if (cls.Equals("Chrome_WidgetWin_1", StringComparison.OrdinalIgnoreCase)) score += 100;
+      if (vis) score += 60;
+      if (title.Length > 0) score += 50;
+      if (title.IndexOf("Edge", StringComparison.OrdinalIgnoreCase) >= 0 || title.IndexOf("Chrome", StringComparison.OrdinalIgnoreCase) >= 0) score += 40;
+      if (w >= 300 && ht >= 200) score += 40;
+      if (w < 100 || ht < 100) score -= 80;
+
+      if (best == null || score > best.Score) {
+        best = new HeyangWinCandidate {
+          Hwnd = h.ToInt64(),
+          Pid = p,
+          ClassName = cls,
+          Title = title,
+          Visible = vis,
+          Left = r.Left,
+          Top = r.Top,
+          Width = w,
+          Height = ht,
+          Score = score
+        };
+      }
+      return true;
+    }, IntPtr.Zero);
+    return best;
+  }
+}
+"@
+
+$desktopName = [HeyangWin32FocusV2]::GetDesktopName()
+$pidSet = New-Object System.Collections.Generic.HashSet[uint32]
+if (${safePid} -gt 0) { [void]$pidSet.Add([uint32]${safePid}) }
+$wmi = Get-CimInstance Win32_Process -Filter "Name='msedge.exe' OR Name='chrome.exe'"
+foreach ($w in $wmi) {
+  $cmd = [string]$w.CommandLine
+  if ((${safePort} -gt 0 -and $cmd -like "*--remote-debugging-port=${safePort}*") -or (${psSingleQuote(safeProfile)} -and $cmd -like "*${safeProfile.replace(/'/g, "''")}*")) {
+    [void]$pidSet.Add([uint32]$w.ProcessId)
+  }
+}
+
+$best = $null
+if ($pidSet.Count -gt 0) {
+  $best = [HeyangWin32FocusV2]::FindBestBrowserWindow($pidSet)
+}
+
+if (-not $best -or $best.Hwnd -eq 0) {
+  @{ ok = $false; focused = $false; windowVisible = $false; isForeground = $false; pid = 0; hwnd = 0; windowTitle = ''; desktopName = $desktopName; desktopIsolated = ($desktopName -ne 'Default') } | ConvertTo-Json -Compress
+  exit 0
+}
+
+$hwnd = [IntPtr]$best.Hwnd
+$fg = [HeyangWin32FocusV2]::GetForegroundWindow()
+$curTid = [HeyangWin32FocusV2]::GetCurrentThreadId()
+$fgPid = [uint32]0
+$fgTid = [uint32]0
+if ($fg -ne [IntPtr]::Zero) { $fgTid = [HeyangWin32FocusV2]::GetWindowThreadProcessId($fg, [ref]$fgPid) }
+$tgtPid = [uint32]0
+$tgtTid = [HeyangWin32FocusV2]::GetWindowThreadProcessId($hwnd, [ref]$tgtPid)
+
+[void][HeyangWin32FocusV2]::AllowSetForegroundWindow(-1)
+if ($fgTid -ne 0 -and $fgTid -ne $curTid) { [void][HeyangWin32FocusV2]::AttachThreadInput($curTid, $fgTid, $true) }
+if ($tgtTid -ne 0 -and $tgtTid -ne $curTid) { [void][HeyangWin32FocusV2]::AttachThreadInput($curTid, $tgtTid, $true) }
+
+[void][HeyangWin32FocusV2]::ShowWindow($hwnd, 9)
+# 0x0040 = SWP_SHOWWINDOW（不使用 NOMOVE/NOSIZE，确保落在主屏可见区域 (140,70,1240,820)）
+[void][HeyangWin32FocusV2]::SetWindowPos($hwnd, [IntPtr](-1), ${bLeft}, ${bTop}, ${bWidth}, ${bHeight}, 0x0040)
+[void][HeyangWin32FocusV2]::SetWindowPos($hwnd, [IntPtr](-2), ${bLeft}, ${bTop}, ${bWidth}, ${bHeight}, 0x0040)
+[void][HeyangWin32FocusV2]::BringWindowToTop($hwnd)
+$setFg = [HeyangWin32FocusV2]::SetForegroundWindow($hwnd)
+
+if ($tgtTid -ne 0 -and $tgtTid -ne $curTid) { [void][HeyangWin32FocusV2]::AttachThreadInput($curTid, $tgtTid, $false) }
+if ($fgTid -ne 0 -and $fgTid -ne $curTid) { [void][HeyangWin32FocusV2]::AttachThreadInput($curTid, $fgTid, $false) }
+
+$afterRect = New-Object HeyangRect
+[void][HeyangWin32FocusV2]::GetWindowRect($hwnd, [ref]$afterRect)
+$visAfter = [HeyangWin32FocusV2]::IsWindowVisible($hwnd)
+$fgAfter = [HeyangWin32FocusV2]::GetForegroundWindow()
+
+$obj = @{
+  ok = [bool]$visAfter
+  focused = [bool]($setFg -or ([int64]$fgAfter -eq [int64]$hwnd) -or $visAfter)
+  windowVisible = [bool]$visAfter
+  isForeground = ([int64]$fgAfter -eq [int64]$hwnd)
+  pid = [int]$best.Pid
+  hwnd = [int64]$best.Hwnd
+  className = [string]$best.ClassName
+  windowTitle = [string]$best.Title
+  desktopName = [string]$desktopName
+  desktopIsolated = ($desktopName -ne 'Default')
+  rect = @{
+    left = [int]$afterRect.Left
+    top = [int]$afterRect.Top
+    right = [int]$afterRect.Right
+    bottom = [int]$afterRect.Bottom
+    width = [int]($afterRect.Right - $afterRect.Left)
+    height = [int]($afterRect.Bottom - $afterRect.Top)
+  }
+}
+$obj | ConvertTo-Json -Compress -Depth 4
+`;
+  try {
+    const { stdout } = await execFileFn(
+      'powershell.exe',
+      ['-NoProfile', '-NonInteractive', '-WindowStyle', 'Hidden', '-Command', psScript],
+      { windowsHide: true, timeout: 12000 }
+    );
+    const lines = String(stdout || '')
+      .trim()
+      .split(/\r?\n/)
+      .map((l) => l.trim())
+      .filter(Boolean);
+    const lastJson = lines[lines.length - 1] || '{}';
+    const parsed = JSON.parse(lastJson);
+    const desktopName = String(parsed.desktopName || 'Default');
+    return {
+      ok: Boolean(parsed.ok && Number(parsed.hwnd || 0) !== 0),
+      focused: Boolean(parsed.focused || parsed.ok),
+      windowVisible: Boolean(parsed.windowVisible ?? parsed.ok),
+      isForeground: Boolean(parsed.isForeground),
+      pid: Number(parsed.pid || 0),
+      hwnd: Number(parsed.hwnd || 0),
+      className: String(parsed.className || 'Chrome_WidgetWin_1'),
+      windowTitle: String(parsed.windowTitle || ''),
+      rect: parsed.rect || null,
+      desktopName,
+      desktopIsolated: desktopName.toLowerCase() !== 'default',
+    };
+  } catch (err) {
+    return {
+      ok: false,
+      focused: false,
+      windowVisible: false,
+      isForeground: false,
+      pid: 0,
+      hwnd: 0,
+      windowTitle: '',
+      rect: null,
+      desktopName: '',
+      desktopIsolated: false,
+      message: sanitizeDiagnosticMessage(err?.message || err),
+    };
+  }
+}
+
+/** 兜底强杀指定临时 CDP 端口或 profile 目录对应的残留 Windows 浏览器进程 */
+async function killBrowserProcessesWindows({ pid = 0, port = 0, profileDir = '', execFileFn = execFileAsync } = {}) {
+  const safePid = Math.max(0, Number(pid || 0));
+  const safePort = Math.max(0, Number(port || 0));
+  const safeProfile = String(profileDir || '').trim();
+  const psScript = `
+$ErrorActionPreference = 'SilentlyContinue'
+$pids = New-Object System.Collections.Generic.HashSet[int]
+if (${safePid} -gt 0) { [void]$pids.Add(${safePid}) }
+$wmi = Get-CimInstance Win32_Process -Filter "Name='msedge.exe' OR Name='chrome.exe'"
+foreach ($w in $wmi) {
+  $cmd = [string]$w.CommandLine
+  if ((${safePort} -gt 0 -and $cmd -like "*--remote-debugging-port=${safePort}*") -or (${psSingleQuote(safeProfile)} -and $cmd -like "*${safeProfile.replace(/'/g, "''")}*")) {
+    [void]$pids.Add([int]$w.ProcessId)
+  }
+}
+foreach ($id in $pids) {
+  Stop-Process -Id $id -Force -ErrorAction SilentlyContinue
+}
+`;
+  try {
+    await execFileFn(
+      'powershell.exe',
+      ['-NoProfile', '-NonInteractive', '-WindowStyle', 'Hidden', '-Command', psScript],
+      { windowsHide: true, timeout: 8000 }
+    );
+  } catch {
+    // ignore cleanup errors
+  }
+}
+
+/** 检查临时浏览器对应的 Windows 进程是否仍在运行 */
+async function isBrowserAliveWindows({ pid = 0, port = 0, execFileFn = execFileAsync } = {}) {
+  const safePid = Math.max(0, Number(pid || 0));
+  const safePort = Math.max(0, Number(port || 0));
+  const psScript = `
+$ErrorActionPreference = 'SilentlyContinue'
+$alive = $false
+if (${safePid} -gt 0 -and (Get-Process -Id ${safePid} -ErrorAction SilentlyContinue)) { $alive = $true }
+if (-not $alive -and ${safePort} -gt 0) {
+  $w = Get-CimInstance Win32_Process -Filter "Name='msedge.exe' OR Name='chrome.exe'" | Where-Object { $_.CommandLine -like "*--remote-debugging-port=${safePort}*" } | Select-Object -First 1
+  if ($w) { $alive = $true }
+}
+if ($alive) { Write-Output '1' } else { Write-Output '0' }
+`;
+  try {
+    const { stdout } = await execFileFn(
+      'powershell.exe',
+      ['-NoProfile', '-NonInteractive', '-WindowStyle', 'Hidden', '-Command', psScript],
+      { windowsHide: true, timeout: 5000 }
+    );
+    return String(stdout || '').trim().endsWith('1');
+  } catch {
+    return false;
+  }
+}
+
 /** 原生零依赖 CDP 单次命令发送器（仅连接 127.0.0.1 loopback WebSocket） */
-async function sendCdpCommand(wsUrl, method, params = {}, timeoutMs = 4000) {
+async function sendCdpCommand(wsUrl, method, params = {}, timeoutMs = 4500) {
   const WebSocketCtor = globalThis.WebSocket;
   if (typeof WebSocketCtor !== 'function') {
     throw new Error('当前 Node 运行时不支持原生 WebSocket，无法连接本地 CDP');
@@ -655,10 +1267,9 @@ async function sendCdpCommand(wsUrl, method, params = {}, timeoutMs = 4000) {
   });
 }
 
-/** 通过本机 127.0.0.1 CDP 快照读取临时浏览器全部 Cookie 与（按需）当前页只读 Storage */
-export async function defaultCdpSnapshotReader({ port, provider }) {
+async function fetchCdpTargets(port, timeoutMs = 3500) {
   const ctrl = new AbortController();
-  const timer = setTimeout(() => ctrl.abort(), 3500);
+  const timer = setTimeout(() => ctrl.abort(), timeoutMs);
   let targets = [];
   let versionInfo = null;
   try {
@@ -671,10 +1282,236 @@ export async function defaultCdpSnapshotReader({ port, provider }) {
   } finally {
     clearTimeout(timer);
   }
-
   const pageTargets = Array.isArray(targets) ? targets.filter((t) => t && t.type === 'page' && t.webSocketDebuggerUrl) : [];
+  return { pageTargets, versionInfo };
+}
+
+function selectPrimaryPageTarget(pageTargets = [], provider = '') {
+  if (!pageTargets.length) return null;
+  const hosts = PROVIDER_PAGE_HOSTS[provider] || [];
+  const byHost = pageTargets.find((t) => hosts.some((h) => String(t.url || '').toLowerCase().includes(h)));
+  if (byHost) return byHost;
+  const nonBlank = pageTargets.find((t) => {
+    const u = String(t.url || '').toLowerCase();
+    return u.startsWith('http://') || u.startsWith('https://');
+  });
+  return nonBlank || pageTargets[0];
+}
+
+/** 通过 CDP Browser.setWindowBounds + Page.bringToFront 将登录窗口摆放到主屏可见区并前置 */
+async function bringCdpWindowToFront({ port, provider = '', bounds = LOGIN_WINDOW_BOUNDS } = {}) {
+  if (!port) return { ok: false };
+  try {
+    const { pageTargets, versionInfo } = await fetchCdpTargets(port, 2500);
+    const target = selectPrimaryPageTarget(pageTargets, provider);
+    const browserWs = versionInfo?.webSocketDebuggerUrl || '';
+    if (browserWs && target?.id) {
+      const winInfo = await sendCdpCommand(browserWs, 'Browser.getWindowForTarget', { targetId: target.id }, 2500).catch(() => null);
+      if (winInfo?.windowId) {
+        await sendCdpCommand(
+          browserWs,
+          'Browser.setWindowBounds',
+          {
+            windowId: winInfo.windowId,
+            bounds: {
+              windowState: 'normal',
+              left: Number(bounds?.left ?? LOGIN_WINDOW_BOUNDS.left),
+              top: Number(bounds?.top ?? LOGIN_WINDOW_BOUNDS.top),
+              width: Number(bounds?.width ?? LOGIN_WINDOW_BOUNDS.width),
+              height: Number(bounds?.height ?? LOGIN_WINDOW_BOUNDS.height),
+            },
+          },
+          2500
+        ).catch(() => {});
+      }
+    }
+    if (target?.webSocketDebuggerUrl) {
+      await sendCdpCommand(target.webSocketDebuggerUrl, 'Page.bringToFront', {}, 2500).catch(() => {});
+    }
+    return { ok: Boolean(target) };
+  } catch {
+    return { ok: false };
+  }
+}
+
+async function dispatchCdpClick(wsUrl, x, y) {
+  const cx = Math.round(Number(x || 0));
+  const cy = Math.round(Number(y || 0));
+  if (cx <= 0 || cy <= 0) return false;
+  await sendCdpCommand(wsUrl, 'Input.dispatchMouseEvent', { type: 'mouseMoved', x: cx, y: cy, button: 'none', clickCount: 0 }, 2500).catch(() => {});
+  await sendCdpCommand(wsUrl, 'Input.dispatchMouseEvent', { type: 'mousePressed', x: cx, y: cy, button: 'left', clickCount: 1 }, 2500);
+  await sendCdpCommand(wsUrl, 'Input.dispatchMouseEvent', { type: 'mouseReleased', x: cx, y: cy, button: 'left', clickCount: 1 }, 2500);
+  return true;
+}
+
+/** 复用单条 CDP WebSocket 会话执行连续多条命令（避免频繁重连与孤立世界句柄失效） */
+async function withCdpSession(wsUrl, fn, timeoutMs = 12000) {
+  const WebSocketCtor = globalThis.WebSocket;
+  if (typeof WebSocketCtor !== 'function') {
+    throw new Error('当前 Node 运行时不支持原生 WebSocket');
+  }
+  const ws = new WebSocketCtor(wsUrl);
+  let nextId = 1;
+  const pending = new Map();
+
+  const cleanupAll = (err) => {
+    for (const entry of pending.values()) {
+      clearTimeout(entry.timer);
+      entry.reject(err);
+    }
+    pending.clear();
+    try {
+      ws.close();
+    } catch {
+      // ignore
+    }
+  };
+
+  await new Promise((resolve, reject) => {
+    const t = setTimeout(() => reject(new Error('CDP WebSocket 连接超时')), Math.min(4500, timeoutMs));
+    ws.addEventListener('open', () => {
+      clearTimeout(t);
+      resolve();
+    });
+    ws.addEventListener('error', () => {
+      clearTimeout(t);
+      reject(new Error('无法连接本地 CDP WebSocket'));
+    });
+    ws.addEventListener('message', (ev) => {
+      try {
+        const msg = JSON.parse(String(ev.data || '{}'));
+        if (msg.id && pending.has(msg.id)) {
+          const entry = pending.get(msg.id);
+          pending.delete(msg.id);
+          clearTimeout(entry.timer);
+          if (msg.error) entry.reject(new Error(msg.error.message || 'CDP 命令失败'));
+          else entry.resolve(msg.result || {});
+        }
+      } catch {
+        // ignore
+      }
+    });
+    ws.addEventListener('close', () => {
+      cleanupAll(new Error('CDP WebSocket 已关闭'));
+    });
+  });
+
+  const send = (method, params = {}, cmdTimeoutMs = 4500) =>
+    new Promise((resolve, reject) => {
+      const id = nextId++;
+      const timer = setTimeout(() => {
+        pending.delete(id);
+        reject(new Error(`CDP ${method} 超时`));
+      }, cmdTimeoutMs);
+      pending.set(id, { resolve, reject, timer });
+      ws.send(JSON.stringify({ id, method, params }));
+    });
+
+  try {
+    return await fn(send);
+  } finally {
+    cleanupAll(new Error('CDP session closed'));
+  }
+}
+
+/**
+ * 迅雷云盘跨域同站 iframe (`i.xunlei.com`) 零竞态精准扫码探测与切换：
+ * - 通过 Page.getFrameTree + Page.createIsolatedWorld 直接读写真实登录子帧 DOM；
+ * - 若未重定向完成或仍处于加载态，返回 loading，绝不盲点坐标、绝不提前锁死、绝不误返手机号登录页；
+ * - 仅在检测到 `.xluweb-login-change__code`（切至扫码按钮）时点击切换，切后等待二维码真正渲染出 `naturalWidth >= 60` 再返回精确坐标。
+ */
+async function probeAndEnsureXunleiFrameQr(wsUrl) {
+  try {
+    return await withCdpSession(wsUrl, async (send) => {
+      const findXunleiFrame = async () => {
+        const { frameTree } = await send('Page.getFrameTree', {});
+        const frames = [];
+        const walk = (node) => {
+          if (!node) return;
+          if (node.frame) frames.push(node.frame);
+          for (const child of node.childFrames || []) walk(child);
+        };
+        walk(frameTree);
+        return frames.find((f) => String(f.url || '').includes('i.xunlei.com')) || null;
+      };
+
+      const xlFrame = await findXunleiFrame();
+      if (!xlFrame?.id) return { status: 'loading', reason: 'xunlei_iframe_not_mounted' };
+
+      const { executionContextId } = await send('Page.createIsolatedWorld', {
+        frameId: xlFrame.id,
+        worldName: 'heyang_xunlei_qr_probe',
+      });
+
+      const inspectQrInFrame = async () => {
+        const res = await send('Runtime.evaluate', {
+          contextId: executionContextId,
+          expression: `(() => {
+            const imgs = [...document.querySelectorAll('img, canvas')];
+            for (const el of imgs) {
+              const r = el.getBoundingClientRect();
+              if (r.width < 100 || r.width > 340 || r.height < 100 || r.height > 340) continue;
+              const ratio = r.width / Math.max(1, r.height);
+              if (ratio < 0.82 || ratio > 1.22) continue;
+              const srcAttr = String(el.getAttribute('src') || '');
+              if (el.tagName === 'IMG' && (!el.complete || el.naturalWidth < 60)) continue;
+              if (el.tagName === 'CANVAS' || srcAttr.startsWith('data:image/') || /qr|code/i.test(srcAttr + ' ' + String(el.className || ''))) {
+                return { status: 'qr_ready', qrRect: { x: r.left, y: r.top, w: r.width, h: r.height } };
+              }
+            }
+            const sw = document.querySelector('.xluweb-login-change__code') || document.querySelector('.xlucommon-login-icon-code');
+            if (sw) {
+              const sr = sw.getBoundingClientRect();
+              if (sr.width >= 16 && sr.height >= 16) {
+                return { status: 'need_switch' };
+              }
+            }
+            const bodyTxt = (document.body?.innerText || '').trim();
+            if (/扫码登录|打开手机迅雷/.test(bodyTxt)) {
+              return { status: 'qr_loading' };
+            }
+            return { status: 'loading' };
+          })()`,
+          returnByValue: true,
+        });
+        return res?.result?.value || { status: 'loading' };
+      };
+
+      let state = await inspectQrInFrame();
+      if (state.status === 'qr_ready') return state;
+
+      if (state.status === 'need_switch') {
+        await send('Runtime.evaluate', {
+          contextId: executionContextId,
+          expression: `(() => {
+            const sw = document.querySelector('.xluweb-login-change__code') || document.querySelector('.xlucommon-login-icon-code');
+            if (sw) { sw.click(); return true; }
+            return false;
+          })()`,
+          returnByValue: true,
+        });
+
+        // 切至扫码后轮询等待真实二维码图像渲染完毕（最多 3.2 秒）
+        for (let i = 0; i < 6; i++) {
+          await delay(i === 0 ? 800 : 480);
+          state = await inspectQrInFrame();
+          if (state.status === 'qr_ready') return state;
+        }
+      }
+
+      return state;
+    });
+  } catch {
+    return { status: 'loading', reason: 'xunlei_frame_navigating' };
+  }
+}
+
+/** 通过本机 127.0.0.1 CDP 快照读取临时浏览器全部 Cookie 与（按需）当前页只读 Storage */
+export async function defaultCdpSnapshotReader({ port, provider }) {
+  const { pageTargets, versionInfo } = await fetchCdpTargets(port, 3500);
   const browserWs = versionInfo?.webSocketDebuggerUrl || '';
-  const primaryWs = pageTargets[0]?.webSocketDebuggerUrl || browserWs;
+  const primaryPage = selectPrimaryPageTarget(pageTargets, provider);
+  const primaryWs = primaryPage?.webSocketDebuggerUrl || browserWs;
   if (!primaryWs) {
     return { ready: false, cookies: [], storage: null };
   }
@@ -694,11 +1531,23 @@ export async function defaultCdpSnapshotReader({ port, provider }) {
   const storageHosts = PROVIDER_STORAGE_HOSTS[provider];
   if (storageHosts && pageTargets.length > 0) {
     const matchedTarget =
-      pageTargets.find((t) => storageHosts.some((h) => String(t.url || '').toLowerCase().includes(h))) || pageTargets[0];
+      pageTargets.find((t) => storageHosts.some((h) => String(t.url || '').toLowerCase().includes(h))) || primaryPage;
     if (matchedTarget?.webSocketDebuggerUrl) {
       const expr = `(() => {
         const dump = (s) => { const o = {}; try { for (let i = 0; i < s.length; i++) { const k = s.key(i); o[k] = s.getItem(k); } } catch {} return o; };
-        return { url: location.href, localStorage: dump(window.localStorage), sessionStorage: dump(window.sessionStorage) };
+        let vueAuth = null;
+        try {
+          const auth = window.MCloudVM && window.MCloudVM.$store && window.MCloudVM.$store.state && window.MCloudVM.$store.state.auth;
+          if (auth && typeof auth === 'object') {
+            vueAuth = {
+              accountPhone: String(auth.accountPhone || auth.account || ''),
+              token: String(auth.token || ''),
+              authToken: String(auth.authToken || ''),
+              authorization: String(auth.authorization || ''),
+            };
+          }
+        } catch {}
+        return { url: location.href, localStorage: dump(window.localStorage), sessionStorage: dump(window.sessionStorage), vueAuth };
       })()`;
       const evalRes = await sendCdpCommand(matchedTarget.webSocketDebuggerUrl, 'Runtime.evaluate', {
         expression: expr,
@@ -714,7 +1563,417 @@ export async function defaultCdpSnapshotReader({ port, provider }) {
     ready: true,
     cookies,
     storage,
-    pageUrl: pageTargets[0]?.url || '',
+    pageUrl: primaryPage?.url || '',
+  };
+}
+
+/**
+ * 通过本机 CDP 实时抓取官方登录二维码截图（双保险第二道防线，6 大网盘全量实测适配）：
+ * 1. 仅做温和的常规「去登录 / 扫码登录」UI tab 切换（绝不触碰任何验证码/滑块/CAPTCHA）；
+ *    - 百度：若误落盘首页着陆页则点「去登录」，若在账号密码 tab 则点 `.tang-pass-footerBarQrcode`；
+ *    - 迅雷：仅首次点击 `i.xunlei.com` 登录 iframe 右上角折角二维码切换图标（防重复来回切）；
+ *    - 移动云盘：若尚未渲染 data:image 二维码且可见 `.qr-show.computer-view` 则点一次切至扫码；
+ * 2. 精准定位 6 大网盘二维码元素 / 登录 iframe 并 2x 高清裁剪；
+ * 3. 若仍在着陆页或加载中，返回 QR_LOADING 引导自动重试，绝不把「去登录」宣传页误当二维码返回。
+ */
+export async function defaultCdpQrCapture({
+  port,
+  provider = '',
+  trySwitchTab = false,
+  sessionState = null,
+  allowLandingFallback = false,
+} = {}) {
+  const pid = String(provider || '').trim().toLowerCase();
+  const stateBag = sessionState && typeof sessionState === 'object' ? sessionState : {};
+  const { pageTargets } = await fetchCdpTargets(port, 3500);
+  const target = selectPrimaryPageTarget(pageTargets, pid);
+  if (!target?.webSocketDebuggerUrl) {
+    return { ok: false, code: 'BROWSER_NOT_READY', message: '临时登录浏览器页面正在加载中，请稍候 1~2 秒…' };
+  }
+
+  const wsUrl = target.webSocketDebuggerUrl;
+  const pageUrl = String(target.url || '');
+  if (!/^https?:\/\//i.test(pageUrl)) {
+    return { ok: false, code: 'QR_LOADING', message: '正在打开官方登录页，请稍候 1~2 秒…' };
+  }
+
+  // 1. 迅雷云盘专用零竞态路径：直接通过 CDP Frame 孤立世界校验真实登录子帧状态，切出真二维码后再精准裁剪
+  if (pid === 'xunlei') {
+    const xlProbe = await probeAndEnsureXunleiFrameQr(wsUrl);
+    if (xlProbe?.status === 'qr_ready' && xlProbe.qrRect) {
+      stateBag.xunleiQrSwitched = true;
+      const framePosRes = await sendCdpCommand(
+        wsUrl,
+        'Runtime.evaluate',
+        {
+          expression: `(() => {
+            const vw = window.innerWidth || 1240;
+            const vh = window.innerHeight || 820;
+            const f = document.querySelector('iframe[src*="xunlei"]');
+            if (!f) return null;
+            const r = f.getBoundingClientRect();
+            return { left: r.left, top: r.top, width: r.width, height: r.height, vw, vh };
+          })()`,
+          returnByValue: true,
+        },
+        3000
+      ).catch(() => null);
+      const fp = framePosRes?.result?.value;
+      if (fp && fp.width >= 200 && fp.height >= 200) {
+        const pad = 20;
+        const nx = Math.max(0, Math.floor(fp.left + xlProbe.qrRect.x - pad));
+        const ny = Math.max(0, Math.floor(fp.top + xlProbe.qrRect.y - pad));
+        const nw = Math.min(fp.vw - nx, Math.ceil(xlProbe.qrRect.w + pad * 2));
+        const nh = Math.min(fp.vh - ny, Math.ceil(xlProbe.qrRect.h + pad * 2));
+        const clip = nw >= 80 && nh >= 80 ? { x: nx, y: ny, width: nw, height: nh, scale: 2 } : null;
+        const shot = clip
+          ? await sendCdpCommand(wsUrl, 'Page.captureScreenshot', { format: 'png', clip }, 5000).catch(() => null)
+          : null;
+        if (shot?.data) {
+          const base64 = String(shot.data);
+          return {
+            ok: true,
+            code: 'OK',
+            dataUrl: `data:image/png;base64,${base64}`,
+            buffer: Buffer.from(base64, 'base64'),
+            contentType: 'image/png',
+            pageUrl,
+            strategy: 'qr_element',
+            qrReady: true,
+            clip,
+            width: clip.width,
+            height: clip.height,
+            updatedAt: nowIso(),
+          };
+        }
+      }
+    }
+    if (!allowLandingFallback) {
+      return {
+        ok: false,
+        code: 'QR_LOADING',
+        pageUrl,
+        strategy: 'xunlei_iframe_loading',
+        message: '正在加载迅雷官方扫码二维码，请稍候 1~2 秒…',
+      };
+    }
+  }
+
+  // 1b. 温和检查各家官方登录页的“去登录 / 扫码登录”常规 UI 切换（严禁触碰任何验证码）
+  const runSwitchIfNeeded = async () => {
+    const switchExpr = `(() => {
+      const provider = ${JSON.stringify(pid)};
+      const hasVisibleQr = () => {
+        const els = document.querySelectorAll('canvas, img');
+        for (const el of els) {
+          const r = el.getBoundingClientRect();
+          if (r.width < 110 || r.width > 380 || r.height < 110 || r.height > 380) continue;
+          if (r.top < 0 || r.left < 0 || r.bottom > (window.innerHeight || 900) + 20) continue;
+          const ratio = r.width / Math.max(1, r.height);
+          if (ratio < 0.82 || ratio > 1.22) continue;
+          if (el.tagName === 'IMG' && (!el.complete || el.naturalWidth < 60)) continue;
+          const srcAttr = String(el.getAttribute('src') || '');
+          const hint = (el.tagName === 'CANVAS' ? 'canvas ' : '') + srcAttr + ' ' + (el.alt || '') + ' ' + String(el.className || '') + ' ' + (el.id || '');
+          if (el.tagName === 'CANVAS' || srcAttr.startsWith('data:image/') || /qr|code|scan|barcode/i.test(hint)) return true;
+        }
+        return false;
+      };
+      if (hasVisibleQr()) return { switched: false, reason: 'qr_already_visible' };
+
+      // 移动云盘：右上角蓝色折角二维码图标 (.qr-show.computer-view)
+      if (provider === 'caiyun') {
+        const corner = document.querySelector('.qr-show.computer-view') || document.querySelector('.qr-show');
+        if (corner) {
+          const r = corner.getBoundingClientRect();
+          if (r.width >= 20 && r.height >= 20 && r.top >= 0 && r.left > 400) {
+            corner.click();
+            return { switched: true, text: 'caiyun_qr_corner' };
+          }
+        }
+      }
+
+      // 百度网盘着陆页：若停在 pan.baidu.com 首页宣传页，点击蓝色「去登录」按钮或直接跳转 passport
+      if (provider === 'baidu') {
+        const bdBtn = document.querySelector('.bd-login-button__wrapper');
+        if (bdBtn) {
+          const r = bdBtn.getBoundingClientRect();
+          if (r.width >= 40 && r.height >= 20 && r.top >= 0) {
+            bdBtn.click();
+            return { switched: true, text: 'baidu_go_login_btn' };
+          }
+        }
+        const bdQrToggle = document.querySelector('.tang-pass-footerBarQrcode, .tang-pass-qrcode-init');
+        if (bdQrToggle) {
+          const r = bdQrToggle.getBoundingClientRect();
+          if (r.width >= 16 && r.height >= 16) {
+            bdQrToggle.click();
+            return { switched: true, text: 'baidu_qr_toggle' };
+          }
+        }
+      }
+
+      // 通用安全 UI tab 切换（仅匹配明确“扫码登录/二维码登录/去登录”文本，绝不碰验证码）
+      const tabTextRe = /^(扫码登录|二维码登录|手机扫码登录|APP扫码登录|微信扫码|扫码快捷登录|使用二维码登录|去登录)$/;
+      const nodes = document.querySelectorAll('button, a, div, span, li');
+      for (const el of nodes) {
+        const txt = (el.innerText || el.textContent || '').trim().replace(/\\s+/g, '');
+        if (!txt || txt.length > 14 || !tabTextRe.test(txt)) continue;
+        const r = el.getBoundingClientRect();
+        if (r.width < 20 || r.height < 14 || r.top < 0 || r.left < 0 || r.width > 300) continue;
+        el.click();
+        return { switched: true, text: txt };
+      }
+      const qrToggle = document.querySelector('.tang-pass-footerBarQrcode, [class*="qrcode-switch" i], [class*="switch-qr" i], [data-type="qrcode"]');
+      if (qrToggle) {
+        const r = qrToggle.getBoundingClientRect();
+        if (r.width >= 16 && r.height >= 16) {
+          qrToggle.click();
+          return { switched: true, text: 'qr_toggle_selector' };
+        }
+      }
+      return { switched: false, reason: 'no_switch_needed' };
+    })()`;
+    const sw = await sendCdpCommand(wsUrl, 'Runtime.evaluate', { expression: switchExpr, returnByValue: true }, 3000).catch(() => null);
+    if (sw?.result?.value?.switched) {
+      await delay(1500);
+      return true;
+    }
+    return false;
+  };
+
+  // 2. 在主文档与同源/跨域 iframe 中精准定位 6 大网盘二维码裁剪区域
+  const locateQrArea = async () => {
+    const locateExpr = `(() => {
+      const provider = ${JSON.stringify(pid)};
+      const vw = window.innerWidth || document.documentElement.clientWidth || 1240;
+      const vh = window.innerHeight || document.documentElement.clientHeight || 820;
+      const clampClip = (x, y, w, h, pad = 26) => {
+        const nx = Math.max(0, Math.floor(x - pad));
+        const ny = Math.max(0, Math.floor(y - pad));
+        const nw = Math.min(vw - nx, Math.ceil(w + pad * 2));
+        const nh = Math.min(vh - ny, Math.ceil(h + pad * 2));
+        if (nw < 80 || nh < 80) return null;
+        return { x: nx, y: ny, width: nw, height: nh, scale: 2 };
+      };
+      const getAncestorText = (el) => {
+        let cur = el;
+        for (let i = 0; i < 4 && cur; i++) {
+          cur = cur.parentElement;
+          if (cur && cur.innerText && cur.innerText.trim().length >= 4) {
+            return cur.innerText.trim().slice(0, 180);
+          }
+        }
+        return '';
+      };
+
+      const hasLandingGoLogin = (() => {
+        const bdBtn = document.querySelector('.bd-login-button__wrapper');
+        if (bdBtn && bdBtn.getBoundingClientRect().width >= 40) return true;
+        return false;
+      })();
+
+      // 优先精确匹配各网盘已知二维码宿主结构
+      if (provider === 'baidu') {
+        const bdImg = document.querySelector('img.tang-pass-qrcode-img');
+        if (bdImg && bdImg.complete && bdImg.naturalWidth >= 60) {
+          const r = bdImg.getBoundingClientRect();
+          if (r.width >= 100 && r.height >= 100 && r.top >= 0 && r.left >= 0) {
+            const clip = clampClip(r.left, r.top, r.width, r.height, 14);
+            if (clip) return { strategy: 'qr_element', provider: 'baidu', clip, vw, vh, ready: true };
+          }
+        }
+      }
+
+      if (provider === 'uc') {
+        for (const frame of document.querySelectorAll('iframe')) {
+          const fr = frame.getBoundingClientRect();
+          const src = String(frame.getAttribute('src') || '').toLowerCase();
+          if (fr.width >= 150 && fr.height >= 150 && fr.right > 0 && fr.bottom > 0 && fr.left < vw && fr.top < vh) {
+            if (/wxlogin|qrconnect|qrcode|login/.test(src)) {
+              const clip = clampClip(fr.left, fr.top, fr.width, fr.height, 18);
+              if (clip) return { strategy: 'login_iframe', provider: 'uc', clip, vw, vh, ready: true };
+            }
+          }
+        }
+      }
+
+      if (provider === 'aliyun') {
+        const frame = document.querySelector('iframe[src*="auth.alipan.com"], iframe[src*="auth.aliyundrive.com"]');
+        if (frame) {
+          const fr = frame.getBoundingClientRect();
+          if (fr.width >= 240 && fr.height >= 240 && fr.left < vw && fr.top < vh) {
+            // 阿里云盘 OAuth iframe 内二维码居中位于中上部，仅裁出二维码+“请用阿里云盘 App 扫码”干净白卡
+            const padX = Math.max(0, Math.round((fr.width - 260) / 2));
+            const topOff = Math.round(fr.height * 0.17);
+            const clipH = Math.min(Math.round(fr.height * 0.54), 205);
+            const clip = clampClip(fr.left + padX, fr.top + topOff, fr.width - padX * 2, clipH, 6);
+            if (clip) return { strategy: 'login_iframe', provider: 'aliyun', clip, vw, vh, ready: true };
+          }
+        }
+      }
+
+      if (provider === 'xunlei') {
+        const frame = document.querySelector('iframe[src*="xunlei"]');
+        if (frame) {
+          const fr = frame.getBoundingClientRect();
+          if (fr.width >= 260 && fr.height >= 300 && fr.left < vw && fr.top < vh) {
+            // 迅雷扫码登录卡片内标题+二维码居中位于卡片中部，裁掉顶部右上角电脑切回角标
+            const clipX = fr.left + 44;
+            const clipY = fr.top + 66;
+            const clipW = Math.max(240, fr.width - 88);
+            const clipH = Math.max(280, fr.height - 130);
+            const clip = clampClip(clipX, clipY, clipW, clipH, 4);
+            if (clip) return { strategy: 'login_iframe', provider: 'xunlei', clip, vw, vh, ready: true };
+          }
+        }
+      }
+
+      const inspectDoc = (doc, ox = 0, oy = 0) => {
+        let bestQr = null;
+        let bestScore = -1;
+        const qrNodes = doc.querySelectorAll('canvas, img');
+        for (const el of qrNodes) {
+          const r = el.getBoundingClientRect();
+          if (r.width < 110 || r.width > 420 || r.height < 110 || r.height > 420) continue;
+          if (r.right <= 0 || r.bottom <= 0 || r.left >= vw || r.top >= vh) continue;
+          const ratio = r.width / Math.max(1, r.height);
+          if (ratio < 0.82 || ratio > 1.22) continue;
+          if (el.tagName === 'IMG' && (!el.complete || el.naturalWidth < 60)) continue;
+          const containerText = getAncestorText(el);
+          const srcAttr = String(el.getAttribute('src') || '');
+          const meta = [
+            typeof el.className === 'string' ? el.className : '',
+            el.id || '',
+            el.getAttribute('alt') || '',
+            srcAttr,
+            typeof el.parentElement?.className === 'string' ? el.parentElement.className : '',
+            el.parentElement?.id || '',
+          ].join(' ').toLowerCase();
+          let score = 0;
+          if (/qrcode|qr-code|qr_code|getqrcode|qrimg|scan/.test(meta)) score += 60;
+          else if (/qr|码/.test(meta)) score += 40;
+          if (/扫码|二维码|扫一扫|app登录|安全登录/i.test(containerText)) score += 45;
+          if (el.tagName === 'CANVAS') score += 32;
+          if (srcAttr.startsWith('data:image/')) score += 35;
+          if (r.width >= 130 && r.width <= 300) score += 20;
+          if (score > bestScore && score >= 45) {
+            bestScore = score;
+            bestQr = clampClip(r.left + ox, r.top + oy, r.width, r.height, 26);
+          }
+        }
+        if (bestQr) return { strategy: 'qr_element', clip: bestQr, vw, vh, ready: true };
+
+        // 同源/跨域 iframe 查找
+        for (const frame of doc.querySelectorAll('iframe')) {
+          const fr = frame.getBoundingClientRect();
+          if (fr.width < 180 || fr.height < 180 || fr.right <= 0 || fr.bottom <= 0 || fr.left >= vw || fr.top >= vh) continue;
+          let frameDoc = null;
+          try {
+            frameDoc = frame.contentDocument;
+          } catch {
+            frameDoc = null;
+          }
+          if (frameDoc && frameDoc.body) {
+            const sub = inspectDoc(frameDoc, ox + fr.left, oy + fr.top);
+            if (sub) return sub;
+          } else {
+            const src = (frame.getAttribute('src') || '').toLowerCase();
+            if (/login|passport|auth|qr|account|quark|baidu|uc|alipan|xunlei|139|uop/.test(src) || (fr.width <= 760 && fr.height <= 740)) {
+              const clip = clampClip(fr.left + ox, fr.top + oy, fr.width, fr.height, 12);
+              if (clip) return { strategy: 'login_iframe', clip, vw, vh, ready: true };
+            }
+          }
+        }
+
+        // 登录卡片容器定位（避开只有“短信登录/去登录”无二维码的卡片）
+        if (provider !== 'caiyun' && !hasLandingGoLogin) {
+          const containers = doc.querySelectorAll('[class*="qrcode" i], [class*="qr-code" i], [class*="login-box" i], [class*="loginBox" i], [class*="login-card" i], [class*="login-modal" i], [class*="passport" i]');
+          for (const c of containers) {
+            const r = c.getBoundingClientRect();
+            if (r.width >= 200 && r.width <= 760 && r.height >= 200 && r.height <= 720 && r.right > 0 && r.bottom > 0 && r.top < vh) {
+              const txt = (c.innerText || '').trim();
+              if (/扫码|二维码|扫一扫/i.test(txt)) {
+                const clip = clampClip(r.left + ox, r.top + oy, r.width, r.height, 14);
+                if (clip) return { strategy: 'login_box', clip, vw, vh, ready: true };
+              }
+            }
+          }
+        }
+        return null;
+      };
+
+      const found = inspectDoc(document, 0, 0);
+      if (found) return found;
+      return { strategy: 'full_viewport', clip: null, vw, vh, ready: false, hasLandingGoLogin };
+    })()`;
+    const locRes = await sendCdpCommand(wsUrl, 'Runtime.evaluate', { expression: locateExpr, returnByValue: true }, 3500).catch(() => null);
+    return locRes?.result?.value || { strategy: 'full_viewport', clip: null, vw: 1240, vh: 820, ready: false };
+  };
+
+  if (trySwitchTab || (pid === 'xunlei' && !stateBag.xunleiQrSwitched)) {
+    await runSwitchIfNeeded();
+  }
+
+  let located = await locateQrArea();
+
+  // 如果第一次未定位到有效二维码（例如还在着陆页或短信登录 tab），再主动触发一次切换并等待 1.5s 重抓
+  if (!located.ready) {
+    const switched = await runSwitchIfNeeded();
+    if (switched) {
+      located = await locateQrArea();
+    } else if (pid === 'baidu' && located.hasLandingGoLogin) {
+      // 百度停在 pan.baidu.com 着陆页时直接导航至官方 passport 扫码页
+      await sendCdpCommand(
+        wsUrl,
+        'Page.navigate',
+        { url: LOGIN_GUIDE_BY_PROVIDER.baidu.loginUrl },
+        4000
+      ).catch(() => {});
+      await delay(2000);
+      located = await locateQrArea();
+    }
+  }
+
+  // 绝不把“去登录”着陆页或初始白屏误当二维码返回给用户
+  if (!located.ready && !allowLandingFallback) {
+    return {
+      ok: false,
+      code: 'QR_LOADING',
+      pageUrl,
+      strategy: located.strategy || 'full_viewport',
+      message: '正在加载官方扫码二维码，请稍候 1~2 秒…',
+    };
+  }
+
+  let shot = null;
+  if (located.clip) {
+    shot = await sendCdpCommand(wsUrl, 'Page.captureScreenshot', { format: 'png', clip: located.clip }, 5000).catch(() => null);
+  }
+  if (!shot?.data) {
+    shot = await sendCdpCommand(wsUrl, 'Page.captureScreenshot', { format: 'png' }, 5000).catch(() => null);
+    located.strategy = 'full_viewport';
+    located.clip = null;
+  }
+
+  if (!shot?.data) {
+    return { ok: false, code: 'QR_CAPTURE_FAILED', message: '暂未获取到登录页面截图，请稍候重试或点击「置顶登录窗口」在桌面窗口扫码' };
+  }
+
+  const base64 = String(shot.data);
+  const buffer = Buffer.from(base64, 'base64');
+  return {
+    ok: true,
+    code: 'OK',
+    dataUrl: `data:image/png;base64,${base64}`,
+    buffer,
+    contentType: 'image/png',
+    pageUrl,
+    strategy: located.strategy || 'full_viewport',
+    qrReady: Boolean(located.ready),
+    clip: located.clip || null,
+    width: located.clip?.width || located.vw || 1240,
+    height: located.clip?.height || located.vh || 820,
+    updatedAt: nowIso(),
   };
 }
 
@@ -733,31 +1992,46 @@ async function removeDirWithRetry(dirPath, attempts = 8) {
   return !fs.existsSync(dirPath);
 }
 
-/** 本机浏览器辅助扫码登录管理器（100% 本机闭环、自动清理临时进程与目录） */
+/** 本机浏览器辅助扫码登录管理器（双保险：桌面强弹可见窗 + 弹窗内实时官方二维码） */
 export class BrowserLoginManager {
   constructor({
     pool,
     db = null,
+    vault = null,
     eventBus = null,
     detectBrowserFn = detectLocalBrowser,
     findPortFn = findFreeLoopbackPort,
-    spawnFn = spawn,
+    spawnFn = null,
     cdpReaderFn = defaultCdpSnapshotReader,
+    cdpCommandFn = sendCdpCommand,
+    cdpTargetsFn = fetchCdpTargets,
+    qrCaptureFn = defaultCdpQrCapture,
+    focusWindowFn = focusBrowserWindowWindows,
+    execFileFn = execFileAsync,
     pollIntervalMs = 1500,
     defaultTimeoutMs = 5 * 60 * 1000,
   } = {}) {
     this.pool = pool;
     this.db = db;
+    this.vault = vault;
     this.eventBus = eventBus;
     this.detectBrowserFn = detectBrowserFn;
     this.findPortFn = findPortFn;
-    this.spawnFn = spawnFn;
+    this._customSpawnFn = typeof spawnFn === 'function' ? spawnFn : null;
+    this.spawnFn = this._customSpawnFn || spawn;
     this.cdpReaderFn = cdpReaderFn;
+    this.cdpCommandFn = typeof cdpCommandFn === 'function' ? cdpCommandFn : sendCdpCommand;
+    this.cdpTargetsFn = typeof cdpTargetsFn === 'function' ? cdpTargetsFn : fetchCdpTargets;
+    this.qrCaptureFn = typeof qrCaptureFn === 'function' ? qrCaptureFn : defaultCdpQrCapture;
+    this.focusWindowFn = typeof focusWindowFn === 'function' ? focusWindowFn : focusBrowserWindowWindows;
+    this.execFileFn = typeof execFileFn === 'function' ? execFileFn : execFileAsync;
     this.pollIntervalMs = Math.max(50, Number(pollIntervalMs || 1500));
     this.defaultTimeoutMs = Math.max(5000, Number(defaultTimeoutMs || 5 * 60 * 1000));
 
     this._sessions = new Map();
     this._activeSessionId = '';
+    this._customSiteSessions = new Map();
+    this._activeCustomSiteSessionId = '';
   }
 
   getLoginGuides({ isLoopback = false } = {}) {
@@ -798,6 +2072,13 @@ export class BrowserLoginManager {
       status: session.status,
       completed: session.status === 'succeeded',
       message: session.message,
+      launchMode: session.launchMode || 'spawn',
+      windowHandle: Number(session._hwnd || 0),
+      windowVisible: Boolean(session._windowVisible ?? Number(session._hwnd || 0) !== 0),
+      windowRect: session._windowRect || null,
+      desktopName: session._desktopName || '',
+      desktopIsolated: Boolean(session._desktopIsolated),
+      qrAvailable: !['succeeded', 'failed', 'cancelled', 'timeout'].includes(session.status),
       startedAt: session.startedAt,
       updatedAt: session.updatedAt,
       expiresAt: session.expiresAt,
@@ -808,8 +2089,115 @@ export class BrowserLoginManager {
     };
   }
 
+  _closeNetworkHeaderSniffer(session) {
+    if (!session) return;
+    if (session._netSnifferWs) {
+      try {
+        session._netSnifferWs.close();
+      } catch {
+        // ignore
+      }
+      session._netSnifferWs = null;
+      session._netSnifferTargetId = '';
+    }
+    session._capturedHeaders = {};
+  }
+
+  /**
+   * 为移动云盘 (caiyun) 与迅雷 (xunlei) 会话挂载轻量本地 CDP Network.enable 监听：
+   * 仅在内存中被动记录同网盘 API 发出的 Authorization / mcloud-* / X-Captcha-Token 等标准请求头，
+   * 绝不打印日志，会话结束时立刻断开并清空内存。
+   */
+  async _ensureNetworkHeaderSniffer(session) {
+    if (!session || this._customSpawnFn || !session._port) return;
+    if (session.provider !== 'caiyun' && session.provider !== 'xunlei') return;
+    if (typeof globalThis.WebSocket !== 'function') return;
+
+    try {
+      const { pageTargets } = await fetchCdpTargets(session._port, 2000);
+      const target = selectPrimaryPageTarget(pageTargets, session.provider);
+      if (!target?.webSocketDebuggerUrl) return;
+      if (session._netSnifferWs && session._netSnifferTargetId === target.id && session._netSnifferWs.readyState <= 1) {
+        return;
+      }
+      if (session._netSnifferWs) {
+        try {
+          session._netSnifferWs.close();
+        } catch {
+          // ignore
+        }
+        session._netSnifferWs = null;
+      }
+
+      const ws = new globalThis.WebSocket(target.webSocketDebuggerUrl);
+      session._netSnifferWs = ws;
+      session._netSnifferTargetId = target.id || target.webSocketDebuggerUrl;
+      if (!session._capturedHeaders) session._capturedHeaders = {};
+
+      ws.addEventListener('open', () => {
+        try {
+          ws.send(JSON.stringify({ id: 1, method: 'Network.enable', params: {} }));
+        } catch {
+          // ignore
+        }
+      });
+      ws.addEventListener('message', (ev) => {
+        try {
+          const msg = JSON.parse(String(ev.data || '{}'));
+          if (msg.method !== 'Network.requestWillBeSent') return;
+          const req = msg.params?.request;
+          if (!req || !req.headers) return;
+          const reqUrl = String(req.url || '').toLowerCase();
+          const lowered = {};
+          for (const [k, v] of Object.entries(req.headers)) {
+            lowered[String(k).toLowerCase()] = String(v ?? '').trim();
+          }
+          if (session.provider === 'caiyun' && (reqUrl.includes('139.com') || reqUrl.includes('aliyunccp.com'))) {
+            const auth = lowered.authorization || '';
+            if (/^(?:Basic|Bearer)\s+[A-Za-z0-9+/=._-]{12,}$/i.test(auth)) {
+              session._capturedHeaders.authorization = auth;
+            }
+            for (const hk of ['mcloud-skey', 'mcloud-client', 'mcloud-channel', 'x-deviceinfo']) {
+              if (lowered[hk]) session._capturedHeaders[hk] = lowered[hk];
+            }
+          } else if (session.provider === 'xunlei' && reqUrl.includes('xunlei.com')) {
+            for (const hk of ['x-captcha-token', 'x-device-id', 'x-client-id']) {
+              if (lowered[hk]) session._capturedHeaders[hk] = lowered[hk];
+            }
+            if (reqUrl.includes('/v1/shield/captcha/init') && typeof req.postData === 'string' && req.postData.trim().startsWith('{')) {
+              const initBody = safeParseJsonObject(req.postData);
+              const meta = initBody?.meta && typeof initBody.meta === 'object' ? initBody.meta : {};
+              if (meta.captcha_sign) session._capturedHeaders['x-xl-captcha-sign'] = String(meta.captcha_sign).trim();
+              if (meta.timestamp) session._capturedHeaders['x-xl-captcha-timestamp'] = String(meta.timestamp).trim();
+              if (meta.client_version) session._capturedHeaders['x-xl-client-version'] = String(meta.client_version).trim();
+              if (meta.package_name) session._capturedHeaders['x-xl-package-name'] = String(meta.package_name).trim();
+              if (initBody?.device_id) session._capturedHeaders['x-device-id'] = String(initBody.device_id).trim();
+              if (initBody?.client_id) session._capturedHeaders['x-client-id'] = String(initBody.client_id).trim();
+              if (initBody?.captcha_token) session._capturedHeaders['x-captcha-token'] = String(initBody.captcha_token).trim();
+            }
+          }
+        } catch {
+          // ignore malformed CDP event
+        }
+      });
+      ws.addEventListener('close', () => {
+        if (session._netSnifferWs === ws) {
+          session._netSnifferWs = null;
+        }
+      });
+      ws.addEventListener('error', () => {
+        if (session._netSnifferWs === ws) {
+          session._netSnifferWs = null;
+        }
+      });
+    } catch {
+      // ignore transient CDP attach errors
+    }
+  }
+
   async _cleanupSessionResources(session) {
     if (!session) return;
+    this._closeNetworkHeaderSniffer(session);
     if (session._pollTimer) {
       clearInterval(session._pollTimer);
       session._pollTimer = null;
@@ -818,6 +2206,21 @@ export class BrowserLoginManager {
       clearTimeout(session._timeoutTimer);
       session._timeoutTimer = null;
     }
+
+    // 1. 优先尝试通过 CDP Browser.close 优雅关闭整个临时浏览器实例（瞬间释放文件锁）
+    if (session._port && !this._customSpawnFn) {
+      try {
+        const { versionInfo } = await fetchCdpTargets(session._port, 1200);
+        if (versionInfo?.webSocketDebuggerUrl) {
+          await sendCdpCommand(versionInfo.webSocketDebuggerUrl, 'Browser.close', {}, 1500).catch(() => {});
+          await delay(300);
+        }
+      } catch {
+        // ignore if already closed
+      }
+    }
+
+    // 2. 若由子进程对象启动（非 Win32 或单测注入）
     if (session._proc && !session._procExited) {
       try {
         session._proc.kill('SIGTERM');
@@ -833,6 +2236,18 @@ export class BrowserLoginManager {
         }
       }
     }
+
+    // 3. Windows Start-Process 兜底确保彻底关闭残留进程
+    if (process.platform === 'win32' && !this._customSpawnFn && (session._pid || session._port || session._profileDir)) {
+      await killBrowserProcessesWindows({
+        pid: session._pid,
+        port: session._port,
+        profileDir: session._profileDir,
+        execFileFn: this.execFileFn,
+      });
+      await delay(200);
+    }
+
     if (session._profileDir) {
       const dir = session._profileDir;
       session._profileDir = '';
@@ -879,8 +2294,11 @@ export class BrowserLoginManager {
 
       const probeRes = await this.pool.probeAccount(account.id);
 
-      // 自动轮询模式下若探活明确回报 AUTH_EXPIRED（可能跳转尚未落完整 Cookie），回滚临时账号并继续等待
-      if (!force && !probeRes.ok && probeRes.code === 'AUTH_EXPIRED') {
+      // 自动轮询模式下若探活明确回报未登录/鉴权未就绪（可能 302 跳转尚未落完整 Cookie），回滚临时账号并继续等待
+      const probeLooksNotLoggedIn =
+        probeRes.code === 'AUTH_EXPIRED' ||
+        /用户未登录|not\s*login|未登录/i.test(String(probeRes.message || ''));
+      if (!force && !probeRes.ok && probeLooksNotLoggedIn) {
         if (createdNewId) {
           this.pool.deleteAccount(createdNewId);
         }
@@ -960,26 +2378,82 @@ export class BrowserLoginManager {
         sessionId: session.id,
       });
       if (!snapshot?.ready) {
+        if (!force && session._cdpEverReady && (session.launchMode === 'win32_wscript' || session.launchMode === 'win32_start_process')) {
+          session._disconnectedCount = (session._disconnectedCount || 0) + 1;
+          if (session._disconnectedCount >= 2) {
+            const alive = await isBrowserAliveWindows({
+              pid: session._pid,
+              port: session._port,
+              execFileFn: this.execFileFn,
+            });
+            if (!alive && !['succeeded', 'failed', 'cancelled', 'timeout'].includes(session.status)) {
+              session.status = 'cancelled';
+              session.message = '检测到登录浏览器窗口已关闭，已自动清理临时登录目录。';
+              session.updatedAt = nowIso();
+              void this._cleanupSessionResources(session);
+              return { terminal: true };
+            }
+          }
+        }
         if (force) {
           return { ok: false, code: 'BROWSER_NOT_READY', message: '浏览器仍在启动中，请稍候 1~2 秒再试' };
         }
         return { waiting: true };
       }
 
+      session._cdpEverReady = true;
+      session._disconnectedCount = 0;
+
+      if ((session.provider === 'caiyun' || session.provider === 'xunlei') && !session._netSnifferWs) {
+        void this._ensureNetworkHeaderSniffer(session);
+      }
+
       if (session.status === 'starting') {
         session.status = 'waiting_login';
-        session.message = `已打开 ${session.providerName} 官方登录页，请使用手机扫码登录（登录成功后将自动识别并安全关闭窗口）…`;
+        session.message = `已为您在桌面弹出 ${session.providerName} 官方登录窗口，也可直接在弹窗扫描左侧官方二维码登录…`;
         session.updatedAt = nowIso();
       }
+
+      const mergedCapturedHeaders = {
+        ...(session._capturedHeaders || {}),
+        ...(snapshot.capturedHeaders || {}),
+      };
 
       const extracted = extractProviderCredential({
         provider: session.provider,
         cookies: snapshot.cookies || [],
         storage: snapshot.storage || null,
+        capturedHeaders: mergedCapturedHeaders,
+        pageUrl: snapshot.pageUrl || '',
         force,
       });
 
       if (!extracted.detected) {
+        // 移动云盘自动轮询补抓：若页面已进入 yun.139.com/w/ 文件主页但尚未截获 Authorization 请求头，
+        // 自动温和 reload 一次主页以触发标准 API 请求供 Network.enable 捕获真实 Authorization（冷却 10 秒防频繁刷新）
+        const curPageUrl = String(snapshot.pageUrl || '').toLowerCase();
+        if (
+          !force &&
+          session.provider === 'caiyun' &&
+          !this._customSpawnFn &&
+          session._port &&
+          !session._capturedHeaders?.authorization &&
+          curPageUrl.includes('yun.139.com/w/') &&
+          !curPageUrl.includes('login') &&
+          Date.now() - Number(session._lastCaiyunAutoReloadAt || 0) > 10000
+        ) {
+          session._lastCaiyunAutoReloadAt = Date.now();
+          try {
+            await this._ensureNetworkHeaderSniffer(session);
+            const { pageTargets } = await fetchCdpTargets(session._port, 2000);
+            const target = selectPrimaryPageTarget(pageTargets, 'caiyun');
+            if (target?.webSocketDebuggerUrl) {
+              await sendCdpCommand(target.webSocketDebuggerUrl, 'Page.reload', { ignoreCache: false }, 3500).catch(() => {});
+            }
+          } catch {
+            // ignore auto reload error
+          }
+        }
         session.message = extracted.reason || `等待 ${session.providerName} 扫码登录…`;
         session.updatedAt = nowIso();
         return { ok: false, code: 'LOGIN_NOT_DETECTED_YET', message: extracted.reason };
@@ -1043,6 +2517,10 @@ export class BrowserLoginManager {
     const expiresAt = new Date(Date.now() + timeoutMs).toISOString();
 
     const args = [
+      '--new-window',
+      `--window-position=${LOGIN_WINDOW_BOUNDS.left},${LOGIN_WINDOW_BOUNDS.top}`,
+      `--window-size=${LOGIN_WINDOW_BOUNDS.width},${LOGIN_WINDOW_BOUNDS.height}`,
+      '--force-device-scale-factor=1',
       `--remote-debugging-port=${port}`,
       '--remote-debugging-address=127.0.0.1',
       `--user-data-dir=${profileDir}`,
@@ -1050,17 +2528,34 @@ export class BrowserLoginManager {
       '--no-default-browser-check',
       '--disable-sync',
       '--disable-background-networking',
-      '--window-size=1180,820',
       guide.loginUrl,
     ];
 
-    let proc;
+    let proc = null;
+    let launchedPid = 0;
+    let launchMode = 'spawn';
+    let desktopName = '';
+    let desktopIsolated = false;
+
     try {
-      proc = this.spawnFn(browser.executablePath, args, {
-        detached: false,
-        stdio: 'ignore',
-        windowsHide: false,
-      });
+      if (process.platform === 'win32' && !this._customSpawnFn) {
+        const winLaunch = await launchVisibleBrowserWindows({
+          executablePath: browser.executablePath,
+          args,
+          execFileFn: this.execFileFn,
+        });
+        launchMode = winLaunch.launchMode || 'win32_wscript';
+        launchedPid = Number(winLaunch.pid || 0);
+        desktopName = winLaunch.desktopName || 'Default';
+        desktopIsolated = Boolean(winLaunch.desktopIsolated);
+      } else {
+        proc = this.spawnFn(browser.executablePath, args, {
+          detached: false,
+          stdio: 'ignore',
+          windowsHide: false,
+        });
+        launchedPid = Number(proc?.pid || 0);
+      }
     } catch (err) {
       await removeDirWithRetry(profileDir);
       return {
@@ -1083,8 +2578,9 @@ export class BrowserLoginManager {
       minFreeBytes: input.minFreeBytes !== undefined ? Math.max(0, Number(input.minFreeBytes)) : undefined,
       loginUrl: guide.loginUrl,
       browserName: browser.name,
+      launchMode,
       status: 'starting',
-      message: `正在启动本机 ${browser.name} 并打开 ${guide.name} 官方登录页…`,
+      message: `正在拉起桌面可见 ${browser.name} 窗口并打开 ${guide.name} 官方登录页…`,
       startedAt,
       updatedAt: startedAt,
       expiresAt,
@@ -1093,13 +2589,30 @@ export class BrowserLoginManager {
       account: null,
       probe: null,
       _port: port,
+      _pid: launchedPid,
+      _hwnd: 0,
+      _windowVisible: false,
+      _windowRect: null,
+      _desktopName: desktopName,
+      _desktopIsolated: desktopIsolated,
+      _windowTitle: '',
       _profileDir: profileDir,
       _proc: proc,
       _procExited: false,
+      _cdpEverReady: false,
+      _disconnectedCount: 0,
+      _startedAtMs: Date.now(),
+      _qrState: {},
+      _lastQrCache: null,
+      _lastQrCacheAt: 0,
+      _lastTabSwitchAt: 0,
       _pollTimer: null,
       _timeoutTimer: null,
       _polling: false,
       _finalizing: false,
+      _netSnifferWs: null,
+      _netSnifferTargetId: '',
+      _capturedHeaders: {},
     };
 
     if (proc && typeof proc.on === 'function') {
@@ -1121,6 +2634,46 @@ export class BrowserLoginManager {
           void this._cleanupSessionResources(session);
         }
       });
+    }
+
+    // Windows 真实启动时：等待 CDP 就绪 → CDP 定位窗口边界并前置 → Win32 EnumWindows 精确置顶 Chrome_WidgetWin_1 主窗
+    if (launchMode === 'win32_wscript' || launchMode === 'win32_start_process') {
+      const deadline = Date.now() + 7000;
+      let cdpReady = false;
+      while (Date.now() < deadline) {
+        const { pageTargets } = await fetchCdpTargets(port, 800);
+        if (pageTargets.length > 0) {
+          cdpReady = true;
+          session._cdpEverReady = true;
+          break;
+        }
+        await delay(200);
+      }
+      if (cdpReady) {
+        if (session.provider === 'caiyun' || session.provider === 'xunlei') {
+          void this._ensureNetworkHeaderSniffer(session);
+        }
+        await bringCdpWindowToFront({ port: session._port, provider: session.provider, bounds: LOGIN_WINDOW_BOUNDS });
+        const focusRes = await this.focusWindowFn({
+          pid: session._pid,
+          port: session._port,
+          profileDir: session._profileDir,
+          bounds: LOGIN_WINDOW_BOUNDS,
+          execFileFn: this.execFileFn,
+        });
+        if (focusRes?.pid) session._pid = focusRes.pid;
+        if (focusRes?.hwnd) session._hwnd = focusRes.hwnd;
+        session._windowVisible = Boolean(focusRes?.windowVisible ?? focusRes?.ok);
+        if (focusRes?.rect) session._windowRect = focusRes.rect;
+        if (focusRes?.desktopName) session._desktopName = focusRes.desktopName;
+        if (focusRes?.desktopIsolated !== undefined) session._desktopIsolated = Boolean(focusRes.desktopIsolated);
+        if (focusRes?.windowTitle) session._windowTitle = focusRes.windowTitle;
+        session.status = 'waiting_login';
+        session.message = session._desktopIsolated
+          ? `已加载 ${guide.name} 官方登录页，请直接扫描左侧实时官方二维码登录（注：当前后台服务运行在非交互桌面，若需桌面独立弹窗请双击《一键启动禾杨云盘工坊.bat》启动）`
+          : `已为您在桌面弹出 ${guide.name} 官方登录窗口，也可直接扫描弹窗左侧实时官方二维码登录`;
+        session.updatedAt = nowIso();
+      }
     }
 
     session._pollTimer = setInterval(() => {
@@ -1184,6 +2737,141 @@ export class BrowserLoginManager {
     };
   }
 
+  /** 置顶当前活跃扫码登录浏览器窗口到用户桌面前台 */
+  async focusSession(sessionId = '') {
+    const id = String(sessionId || this._activeSessionId || '').trim();
+    const session = id ? this._sessions.get(id) : null;
+    if (!session) {
+      return { ok: false, status: 404, code: 'SESSION_NOT_FOUND', message: '当前没有进行中的扫码登录会话' };
+    }
+    if (['succeeded', 'failed', 'cancelled', 'timeout'].includes(session.status)) {
+      return {
+        ok: false,
+        status: 409,
+        code: 'SESSION_ENDED',
+        message: `该扫码会话已结束（${session.status}），请重新发起扫码登录`,
+        session: this._serializeSession(session),
+      };
+    }
+
+    if (process.platform === 'win32') {
+      if (!this._customSpawnFn && session._port) {
+        await bringCdpWindowToFront({ port: session._port, provider: session.provider, bounds: LOGIN_WINDOW_BOUNDS });
+      }
+      const res = await this.focusWindowFn({
+        pid: session._pid,
+        port: session._port,
+        profileDir: session._profileDir,
+        bounds: LOGIN_WINDOW_BOUNDS,
+        execFileFn: this.execFileFn,
+      });
+      if (res?.pid) session._pid = res.pid;
+      if (res?.hwnd) session._hwnd = res.hwnd;
+      session._windowVisible = Boolean(res?.windowVisible ?? res?.ok);
+      if (res?.rect) session._windowRect = res.rect;
+      if (res?.desktopName) session._desktopName = res.desktopName;
+      if (res?.desktopIsolated !== undefined) session._desktopIsolated = Boolean(res.desktopIsolated);
+      if (res?.windowTitle) session._windowTitle = res.windowTitle;
+      return {
+        ok: Boolean(res?.ok),
+        focused: Boolean(res?.focused || res?.ok),
+        windowVisible: Boolean(res?.windowVisible ?? res?.ok),
+        isForeground: Boolean(res?.isForeground),
+        pid: Number(res?.pid || session._pid || 0),
+        hwnd: Number(res?.hwnd || session._hwnd || 0),
+        rect: res?.rect || session._windowRect || null,
+        desktopName: res?.desktopName || session._desktopName || '',
+        desktopIsolated: Boolean(res?.desktopIsolated ?? session._desktopIsolated),
+        windowTitle: String(res?.windowTitle || session._windowTitle || ''),
+        sessionId: session.id,
+        message: res?.ok
+          ? session._desktopIsolated
+            ? `已定位 ${session.providerName} 窗口（当前服务运行在后台非交互桌面，请直接扫描弹窗左侧实时二维码，或双击《一键启动禾杨云盘工坊.bat》前台启动）`
+            : `已将 ${session.providerName} 登录窗口置顶到桌面前台`
+          : '暂未找到可见桌面窗口句柄，请先直接扫描弹窗左侧的实时官方二维码',
+        session: this._serializeSession(session),
+      };
+    }
+
+    return {
+      ok: true,
+      focused: true,
+      pid: Number(session._pid || 0),
+      hwnd: Number(session._hwnd || 0),
+      windowTitle: session.browserName,
+      sessionId: session.id,
+      message: `请切换至桌面 ${session.browserName} 窗口或直接扫描弹窗内二维码`,
+      session: this._serializeSession(session),
+    };
+  }
+
+  /** 第二道保险：通过本机 CDP 实时截取官方登录二维码画面（供工坊弹窗内直接扫码） */
+  async captureLoginQr(sessionId = '', { refresh = false } = {}) {
+    const id = String(sessionId || this._activeSessionId || '').trim();
+    const session = id ? this._sessions.get(id) : null;
+    if (!session) {
+      return { ok: false, status: 404, code: 'SESSION_NOT_FOUND', message: '扫码登录会话不存在或已过期' };
+    }
+    if (['succeeded', 'failed', 'cancelled', 'timeout'].includes(session.status)) {
+      return {
+        ok: false,
+        status: 409,
+        code: 'SESSION_ENDED',
+        message: `该扫码会话已结束（${session.status}）`,
+        session: this._serializeSession(session),
+      };
+    }
+
+    const now = Date.now();
+    if (!refresh && session._lastQrCache && now - session._lastQrCacheAt < 500) {
+      return session._lastQrCache;
+    }
+
+    const shouldTrySwitch = now - Number(session._lastTabSwitchAt || 0) > 6000;
+    if (shouldTrySwitch) session._lastTabSwitchAt = now;
+    const elapsedMs = now - Number(session._startedAtMs || now);
+
+    const captured = await this.qrCaptureFn({
+      port: session._port,
+      provider: session.provider,
+      sessionId: session.id,
+      trySwitchTab: shouldTrySwitch,
+      sessionState: session._qrState,
+      allowLandingFallback: elapsedMs > 12000,
+    });
+
+    if (!captured?.ok) {
+      return {
+        ok: false,
+        status: 200,
+        code: captured?.code || 'QR_NOT_READY',
+        sessionId: session.id,
+        provider: session.provider,
+        message: captured?.message || '正在加载官方登录二维码，请稍候…',
+      };
+    }
+
+    const result = {
+      ok: true,
+      code: 'OK',
+      sessionId: session.id,
+      provider: session.provider,
+      providerName: session.providerName,
+      dataUrl: captured.dataUrl,
+      buffer: captured.buffer || Buffer.from(String(captured.dataUrl || '').replace(/^data:image\/png;base64,/, ''), 'base64'),
+      contentType: captured.contentType || 'image/png',
+      pageUrl: captured.pageUrl || session.loginUrl,
+      strategy: captured.strategy || 'full_viewport',
+      clip: captured.clip || null,
+      width: Number(captured.width || 0),
+      height: Number(captured.height || 0),
+      updatedAt: captured.updatedAt || nowIso(),
+    };
+    session._lastQrCache = result;
+    session._lastQrCacheAt = Date.now();
+    return result;
+  }
+
   /** 用户点击「我已登录，立即读取」触发的强制提取 */
   async extractNow(sessionId = '') {
     const id = String(sessionId || this._activeSessionId || '').trim();
@@ -1217,7 +2905,31 @@ export class BrowserLoginManager {
       };
     }
 
-    const res = await this._pollOnce(session, { force: true });
+    let res = await this._pollOnce(session, { force: true });
+
+    // 针对中国移动云盘：若首次点击「立即提取」尚未拦截到 Authorization 请求头，且浏览器实例存活，
+    // 确保挂载 Network.enable 监听并温和刷新一次主页以触发带 Authorization 的接口请求，再重新提取一次。
+    if (
+      session.status !== 'succeeded' &&
+      session.provider === 'caiyun' &&
+      !this._customSpawnFn &&
+      session._port &&
+      !session._capturedHeaders?.authorization
+    ) {
+      try {
+        await this._ensureNetworkHeaderSniffer(session);
+        const { pageTargets } = await fetchCdpTargets(session._port, 2000);
+        const target = selectPrimaryPageTarget(pageTargets, 'caiyun');
+        if (target?.webSocketDebuggerUrl && String(target.url || '').includes('139.com')) {
+          await sendCdpCommand(target.webSocketDebuggerUrl, 'Page.reload', { ignoreCache: false }, 3500).catch(() => {});
+          await delay(1800);
+          res = await this._pollOnce(session, { force: true });
+        }
+      } catch {
+        // ignore reload retry failure
+      }
+    }
+
     const serialized = this._serializeSession(session);
     if (session.status === 'succeeded') {
       return {
@@ -1269,10 +2981,935 @@ export class BrowserLoginManager {
     };
   }
 
+  _serializeCustomSiteSession(session) {
+    if (!session) return null;
+    const vw = Math.max(320, Number(session._viewport?.width || LOGIN_WINDOW_BOUNDS.width));
+    const vh = Math.max(240, Number(session._viewport?.height || LOGIN_WINDOW_BOUNDS.height));
+    return {
+      id: session.id,
+      sessionId: session.id,
+      siteUrl: session.siteUrl,
+      currentUrl: session.currentUrl || session.siteUrl,
+      targetHost: session.targetHost,
+      name: session.name,
+      browserName: session.browserName,
+      launchMode: session.launchMode || 'spawn',
+      status: session.status,
+      hasCookie: Boolean(session._cookieEnc || session._cookieMem),
+      cookieHint: session.cookieHint || '',
+      cookieCount: Number(session.cookieCount || 0),
+      cookieNames: Array.isArray(session.cookieNames) ? session.cookieNames : [],
+      windowHandle: Number(session._hwnd || 0),
+      windowVisible: Boolean(session._windowVisible ?? Number(session._hwnd || 0) !== 0),
+      desktopName: session._desktopName || '',
+      desktopIsolated: Boolean(session._desktopIsolated),
+      viewport: { width: vw, height: vh },
+      profileCleaned: Boolean(session.profileCleaned),
+      message: session.message,
+      startedAt: session.startedAt,
+      updatedAt: session.updatedAt,
+      expiresAt: session.expiresAt,
+      completedAt: session.completedAt || null,
+    };
+  }
+
+  /**
+   * 追踪通用网站辅助登录会话中最活跃的页面 Tab：
+   * 若用户点击第三方登录（如 QQ/微信快捷登录）弹出新窗口或新标签页，自动切至最新非空白 HTTP(S) 弹窗，
+   * 登录完成弹窗关闭后自动回落回原站点主页面。
+   */
+  _selectActiveCustomSiteTarget(session, pageTargets = [], { preferNewThan = null } = {}) {
+    const validPages = (Array.isArray(pageTargets) ? pageTargets : []).filter(
+      (t) => t && t.webSocketDebuggerUrl && /^https?:\/\//i.test(String(t.url || ''))
+    );
+    const allTargets = validPages.length > 0 ? validPages : (Array.isArray(pageTargets) ? pageTargets : []).filter((t) => t?.webSocketDebuggerUrl);
+    if (allTargets.length === 0) return { target: null, switchedToPopup: false };
+
+    if (!session._knownTargetIds) session._knownTargetIds = new Set();
+
+    // 若提供了点击前的已知 targetId 集合，优先切换至刚弹出的新窗口/新 Tab
+    if (preferNewThan && preferNewThan.size > 0) {
+      const freshlyOpened = allTargets.find((t) => t.id && !preferNewThan.has(t.id));
+      if (freshlyOpened) {
+        session._activeTargetId = freshlyOpened.id;
+        for (const t of allTargets) if (t.id) session._knownTargetIds.add(t.id);
+        return { target: freshlyOpened, switchedToPopup: true };
+      }
+    }
+
+    // 检查是否有新出现的弹窗（此前未记录过），优先切到最新弹窗
+    if (session._knownTargetIds.size > 0) {
+      const newPopup = allTargets.find((t) => t.id && !session._knownTargetIds.has(t.id));
+      if (newPopup) {
+        session._activeTargetId = newPopup.id;
+        for (const t of allTargets) if (t.id) session._knownTargetIds.add(t.id);
+        return { target: newPopup, switchedToPopup: true };
+      }
+    }
+
+    // 保留当前已追踪活跃 Tab（若依然存在）
+    if (session._activeTargetId) {
+      const current = allTargets.find((t) => t.id === session._activeTargetId);
+      if (current) {
+        for (const t of allTargets) if (t.id) session._knownTargetIds.add(t.id);
+        return { target: current, switchedToPopup: false };
+      }
+    }
+
+    // 否则回落至原站主域 Tab 或第一个有效页面
+    const hostMatch = allTargets.find((t) => String(t.url || '').toLowerCase().includes(session.targetHost));
+    const chosen = hostMatch || allTargets[0];
+    if (chosen?.id) session._activeTargetId = chosen.id;
+    for (const t of allTargets) if (t.id) session._knownTargetIds.add(t.id);
+    return { target: chosen, switchedToPopup: false };
+  }
+
+  async _refreshCustomSiteViewport(session, wsUrl) {
+    if (!wsUrl) return session._viewport || { width: LOGIN_WINDOW_BOUNDS.width, height: LOGIN_WINDOW_BOUNDS.height };
+    try {
+      const res = await this.cdpCommandFn(
+        wsUrl,
+        'Runtime.evaluate',
+        {
+          expression: '({ width: Math.round(window.innerWidth || document.documentElement.clientWidth || 1240), height: Math.round(window.innerHeight || document.documentElement.clientHeight || 820) })',
+          returnByValue: true,
+        },
+        2000
+      );
+      const val = res?.result?.value;
+      if (val && Number(val.width) >= 200 && Number(val.height) >= 160) {
+        session._viewport = { width: Math.round(Number(val.width)), height: Math.round(Number(val.height)) };
+      }
+    } catch {
+      // keep existing viewport estimate
+    }
+    return session._viewport || { width: LOGIN_WINDOW_BOUNDS.width, height: LOGIN_WINDOW_BOUNDS.height };
+  }
+
+  async _cleanupCustomSiteResources(session) {
+    if (!session) return;
+    if (session._timeoutTimer) {
+      clearTimeout(session._timeoutTimer);
+      session._timeoutTimer = null;
+    }
+
+    if (session._port && !this._customSpawnFn) {
+      try {
+        const { versionInfo } = await fetchCdpTargets(session._port, 1200);
+        if (versionInfo?.webSocketDebuggerUrl) {
+          await sendCdpCommand(versionInfo.webSocketDebuggerUrl, 'Browser.close', {}, 1500).catch(() => {});
+          await delay(300);
+        }
+      } catch {
+        // ignore if already closed
+      }
+    }
+
+    if (session._proc && !session._procExited) {
+      try {
+        session._proc.kill('SIGTERM');
+      } catch {
+        // ignore
+      }
+      await delay(250);
+      if (!session._procExited) {
+        try {
+          session._proc.kill('SIGKILL');
+        } catch {
+          // ignore
+        }
+      }
+    }
+
+    if (process.platform === 'win32' && !this._customSpawnFn && (session._pid || session._port || session._profileDir)) {
+      await killBrowserProcessesWindows({
+        pid: session._pid,
+        port: session._port,
+        profileDir: session._profileDir,
+        execFileFn: this.execFileFn,
+      });
+      await delay(200);
+    }
+
+    if (session._profileDir) {
+      const dir = session._profileDir;
+      session._profileDir = '';
+      session.profileCleaned = await removeDirWithRetry(dir);
+    } else {
+      session.profileCleaned = true;
+    }
+    if (this._activeCustomSiteSessionId === session.id) {
+      this._activeCustomSiteSessionId = '';
+    }
+  }
+
+  /**
+   * 通用个人资源站 / 会员站本机 CDP 一键辅助登录（仅 127.0.0.1 可调）：
+   * 拉起独立临时可见 Edge/Chrome 打开用户配置的站点，登录完成后由用户点「一键提取登录态」捕获 HttpOnly Cookie 并加密暂存。
+   */
+  async startCustomSiteSession(input = {}) {
+    const rawUrl = String(input.siteUrl || input.url || '').trim();
+    if (!rawUrl) {
+      return { ok: false, status: 400, code: 'SITE_URL_REQUIRED', message: '请先填入要登录的网站网址' };
+    }
+    const normalizedUrl = /^https?:\/\//i.test(rawUrl) ? rawUrl : `https://${rawUrl}`;
+    let parsed;
+    try {
+      parsed = new URL(normalizedUrl);
+    } catch {
+      return { ok: false, status: 400, code: 'INVALID_SITE_URL', message: '网站网址格式无效，请粘贴完整的 http:// 或 https:// 地址' };
+    }
+    if (!['http:', 'https:'].includes(parsed.protocol)) {
+      return { ok: false, status: 400, code: 'INVALID_PROTOCOL', message: '仅支持 http:// 或 https:// 网站地址' };
+    }
+
+    const browser = this.detectBrowserFn();
+    if (!browser.available || !browser.executablePath) {
+      return {
+        ok: false,
+        status: 503,
+        code: 'BROWSER_NOT_FOUND',
+        message: browser.message || '未在本机探测到 Microsoft Edge 或 Google Chrome 浏览器，请改用高级选项手工粘贴 Cookie。',
+      };
+    }
+
+    if (this._activeCustomSiteSessionId) {
+      await this.cancelCustomSiteSession(this._activeCustomSiteSessionId, 'replaced_by_new_session');
+    }
+
+    const port = await this.findPortFn();
+    const profileDir = fs.mkdtempSync(path.join(os.tmpdir(), 'heyang-site-login-'));
+    const timeoutMs = Math.max(30000, Math.min(15 * 60 * 1000, Number(input.timeoutMs || 10 * 60 * 1000)));
+    const id = createId('sitelg');
+    const startedAt = nowIso();
+    const expiresAt = new Date(Date.now() + timeoutMs).toISOString();
+    const siteName = String(input.name || parsed.hostname).trim().slice(0, 80);
+
+    const args = [
+      '--new-window',
+      `--window-position=${LOGIN_WINDOW_BOUNDS.left},${LOGIN_WINDOW_BOUNDS.top}`,
+      `--window-size=${LOGIN_WINDOW_BOUNDS.width},${LOGIN_WINDOW_BOUNDS.height}`,
+      '--force-device-scale-factor=1',
+      `--remote-debugging-port=${port}`,
+      '--remote-debugging-address=127.0.0.1',
+      `--user-data-dir=${profileDir}`,
+      '--no-first-run',
+      '--no-default-browser-check',
+      '--disable-sync',
+      '--disable-background-networking',
+      parsed.toString(),
+    ];
+
+    let proc = null;
+    let launchedPid = 0;
+    let launchMode = 'spawn';
+    let desktopName = '';
+    let desktopIsolated = false;
+
+    try {
+      if (process.platform === 'win32' && !this._customSpawnFn) {
+        const winLaunch = await launchVisibleBrowserWindows({
+          executablePath: browser.executablePath,
+          args,
+          execFileFn: this.execFileFn,
+        });
+        launchMode = winLaunch.launchMode || 'win32_wscript';
+        launchedPid = Number(winLaunch.pid || 0);
+        desktopName = winLaunch.desktopName || 'Default';
+        desktopIsolated = Boolean(winLaunch.desktopIsolated);
+      } else {
+        proc = this.spawnFn(browser.executablePath, args, {
+          detached: false,
+          stdio: 'ignore',
+          windowsHide: false,
+        });
+        launchedPid = Number(proc?.pid || 0);
+      }
+    } catch (err) {
+      await removeDirWithRetry(profileDir);
+      return {
+        ok: false,
+        status: 500,
+        code: 'BROWSER_LAUNCH_FAILED',
+        message: sanitizeDiagnosticMessage(`启动本地浏览器失败：${err?.message || err}`),
+      };
+    }
+
+    const session = {
+      id,
+      siteUrl: parsed.toString(),
+      currentUrl: parsed.toString(),
+      targetHost: parsed.hostname.toLowerCase(),
+      name: siteName,
+      browserName: browser.name,
+      launchMode,
+      status: 'waiting_login',
+      message: `已在桌面弹出 ${browser.name} 打开 ${parsed.hostname}，请完成账号或扫码登录后点击「我已登录，一键提取登录态」`,
+      startedAt,
+      updatedAt: startedAt,
+      expiresAt,
+      completedAt: null,
+      profileCleaned: false,
+      cookieHint: '',
+      cookieCount: 0,
+      cookieNames: [],
+      _cookieEnc: '',
+      _cookieMem: '',
+      _port: port,
+      _pid: launchedPid,
+      _hwnd: 0,
+      _windowVisible: false,
+      _desktopName: desktopName,
+      _desktopIsolated: desktopIsolated,
+      _viewport: { width: LOGIN_WINDOW_BOUNDS.width, height: LOGIN_WINDOW_BOUNDS.height },
+      _activeTargetId: '',
+      _knownTargetIds: new Set(),
+      _profileDir: profileDir,
+      _proc: proc,
+      _procExited: false,
+      _cdpEverReady: false,
+      _disconnectedCount: 0,
+      _timeoutTimer: null,
+      _lastShotCache: null,
+      _lastShotCacheAt: 0,
+    };
+
+    if (proc && typeof proc.on === 'function') {
+      proc.on('exit', () => {
+        session._procExited = true;
+        if (!['captured', 'failed', 'cancelled', 'timeout'].includes(session.status)) {
+          session.status = 'cancelled';
+          session.message = '检测到网站登录浏览器窗口已关闭，已自动清理临时目录。';
+          session.updatedAt = nowIso();
+          void this._cleanupCustomSiteResources(session);
+        }
+      });
+      proc.on('error', (err) => {
+        session._procExited = true;
+        if (!['captured', 'cancelled'].includes(session.status)) {
+          session.status = 'failed';
+          session.message = sanitizeDiagnosticMessage(`浏览器进程异常：${err?.message || err}`);
+          session.updatedAt = nowIso();
+          void this._cleanupCustomSiteResources(session);
+        }
+      });
+    }
+
+    if (launchMode === 'win32_wscript' || launchMode === 'win32_start_process') {
+      const deadline = Date.now() + 7000;
+      let cdpReady = false;
+      while (Date.now() < deadline) {
+        const { pageTargets } = await fetchCdpTargets(port, 800);
+        if (pageTargets.length > 0) {
+          cdpReady = true;
+          session._cdpEverReady = true;
+          break;
+        }
+        await delay(200);
+      }
+      if (cdpReady) {
+        await bringCdpWindowToFront({ port: session._port, provider: '', bounds: LOGIN_WINDOW_BOUNDS });
+        const focusRes = await this.focusWindowFn({
+          pid: session._pid,
+          port: session._port,
+          profileDir: session._profileDir,
+          bounds: LOGIN_WINDOW_BOUNDS,
+          execFileFn: this.execFileFn,
+        });
+        if (focusRes?.pid) session._pid = focusRes.pid;
+        if (focusRes?.hwnd) session._hwnd = focusRes.hwnd;
+        session._windowVisible = Boolean(focusRes?.windowVisible ?? focusRes?.ok);
+        if (focusRes?.desktopName) session._desktopName = focusRes.desktopName;
+        if (focusRes?.desktopIsolated !== undefined) session._desktopIsolated = Boolean(focusRes.desktopIsolated);
+        if (session._desktopIsolated) {
+          session.message = '当前后台运行于隔离会话，请直接点击左侧实时画面进入登录页并扫码；双击桌面启动图标时将直接弹出本地 Edge 窗口';
+        }
+      }
+    }
+
+    session._timeoutTimer = setTimeout(() => {
+      if (!['captured', 'failed', 'cancelled', 'timeout'].includes(session.status)) {
+        session.status = 'timeout';
+        session.message = '等待网站登录超时，已自动关闭临时浏览器并清理临时目录。';
+        session.updatedAt = nowIso();
+        void this._cleanupCustomSiteResources(session);
+      }
+    }, timeoutMs);
+    if (typeof session._timeoutTimer.unref === 'function') session._timeoutTimer.unref();
+
+    this._customSiteSessions.set(id, session);
+    this._activeCustomSiteSessionId = id;
+
+    if (this._customSiteSessions.size > 12) {
+      const oldestKey = this._customSiteSessions.keys().next().value;
+      if (oldestKey && oldestKey !== this._activeCustomSiteSessionId) {
+        const old = this._customSiteSessions.get(oldestKey);
+        if (old && !['waiting_login', 'starting'].includes(old.status)) {
+          this._customSiteSessions.delete(oldestKey);
+        }
+      }
+    }
+
+    const serialized = this._serializeCustomSiteSession(session);
+    return {
+      ok: true,
+      id: serialized.id,
+      sessionId: serialized.sessionId,
+      status: serialized.status,
+      siteUrl: serialized.siteUrl,
+      targetHost: serialized.targetHost,
+      message: serialized.message,
+      session: serialized,
+    };
+  }
+
+  async getCustomSiteSessionStatus(sessionId = '') {
+    const id = String(sessionId || this._activeCustomSiteSessionId || '').trim();
+    const session = id ? this._customSiteSessions.get(id) : null;
+    if (!session) {
+      return { ok: false, status: 404, code: 'SESSION_NOT_FOUND', message: '网站登录会话不存在或已过期' };
+    }
+
+    if (['waiting_login', 'starting'].includes(session.status) && !this._customSpawnFn && session._port) {
+      try {
+        const { pageTargets } = await this.cdpTargetsFn(session._port, 1200);
+        const { target: primary } = this._selectActiveCustomSiteTarget(session, pageTargets);
+        if (primary?.url) {
+          session._cdpEverReady = true;
+          session._disconnectedCount = 0;
+          session.currentUrl = String(primary.url);
+          session.updatedAt = nowIso();
+        } else if (session._cdpEverReady && (session.launchMode === 'win32_wscript' || session.launchMode === 'win32_start_process')) {
+          session._disconnectedCount = (session._disconnectedCount || 0) + 1;
+          if (session._disconnectedCount >= 2) {
+            const alive = await isBrowserAliveWindows({
+              pid: session._pid,
+              port: session._port,
+              execFileFn: this.execFileFn,
+            });
+            if (!alive) {
+              session.status = 'cancelled';
+              session.message = '检测到网站登录浏览器窗口已关闭，已自动清理临时目录。';
+              session.updatedAt = nowIso();
+              void this._cleanupCustomSiteResources(session);
+            }
+          }
+        }
+      } catch {
+        // ignore transient cdp probe error
+      }
+    }
+
+    const serialized = this._serializeCustomSiteSession(session);
+    return {
+      ok: true,
+      id: serialized.id,
+      sessionId: serialized.sessionId,
+      status: serialized.status,
+      siteUrl: serialized.siteUrl,
+      currentUrl: serialized.currentUrl,
+      targetHost: serialized.targetHost,
+      desktopIsolated: serialized.desktopIsolated,
+      viewport: serialized.viewport,
+      hasCookie: serialized.hasCookie,
+      cookieHint: serialized.cookieHint,
+      cookieCount: serialized.cookieCount,
+      cookieNames: serialized.cookieNames,
+      message: serialized.message,
+      session: serialized,
+    };
+  }
+
+  async focusCustomSiteSession(sessionId = '') {
+    const id = String(sessionId || this._activeCustomSiteSessionId || '').trim();
+    const session = id ? this._customSiteSessions.get(id) : null;
+    if (!session) {
+      return { ok: false, status: 404, code: 'SESSION_NOT_FOUND', message: '网站登录会话不存在或已过期' };
+    }
+    if (['captured', 'failed', 'cancelled', 'timeout'].includes(session.status)) {
+      return { ok: false, status: 409, code: 'SESSION_ENDED', message: `该网站登录会话已结束（${session.status}）` };
+    }
+    if (process.platform === 'win32' && !this._customSpawnFn) {
+      if (session._port) await bringCdpWindowToFront({ port: session._port, provider: '', bounds: LOGIN_WINDOW_BOUNDS });
+      const res = await this.focusWindowFn({
+        pid: session._pid,
+        port: session._port,
+        profileDir: session._profileDir,
+        bounds: LOGIN_WINDOW_BOUNDS,
+        execFileFn: this.execFileFn,
+      });
+      if (res?.hwnd) session._hwnd = res.hwnd;
+      session._windowVisible = Boolean(res?.windowVisible ?? res?.ok);
+      if (res?.desktopIsolated !== undefined) session._desktopIsolated = Boolean(res.desktopIsolated);
+      return {
+        ok: Boolean(res?.ok),
+        sessionId: session.id,
+        hwnd: Number(res?.hwnd || session._hwnd || 0),
+        desktopIsolated: Boolean(session._desktopIsolated),
+        message: res?.ok
+          ? session._desktopIsolated
+            ? '当前后台运行于隔离会话，请直接点击左侧实时画面进入登录页并扫码；双击桌面启动图标时将直接弹出本地 Edge 窗口'
+            : `已将 ${session.name} 登录窗口置顶到桌面前台`
+          : '暂未定位到桌面窗口句柄',
+        session: this._serializeCustomSiteSession(session),
+      };
+    }
+    return { ok: true, sessionId: session.id, desktopIsolated: Boolean(session._desktopIsolated), message: `请切换至桌面 ${session.browserName} 窗口完成登录`, session: this._serializeCustomSiteSession(session) };
+  }
+
+  async captureCustomSiteQr(sessionId = '', { refresh = false } = {}) {
+    const id = String(sessionId || this._activeCustomSiteSessionId || '').trim();
+    const session = id ? this._customSiteSessions.get(id) : null;
+    if (!session) {
+      return { ok: false, status: 404, code: 'SESSION_NOT_FOUND', message: '网站登录会话不存在或已过期' };
+    }
+    if (['captured', 'failed', 'cancelled', 'timeout'].includes(session.status)) {
+      return { ok: false, status: 409, code: 'SESSION_ENDED', message: `该网站登录会话已结束（${session.status}）` };
+    }
+    const now = Date.now();
+    if (!refresh && session._lastShotCache && now - session._lastShotCacheAt < 500) {
+      return session._lastShotCache;
+    }
+    try {
+      const { pageTargets } = await this.cdpTargetsFn(session._port, 2500);
+      const { target } = this._selectActiveCustomSiteTarget(session, pageTargets);
+      if (!target?.webSocketDebuggerUrl) {
+        return { ok: false, status: 200, code: 'BROWSER_NOT_READY', message: '网站登录页面正在加载中…' };
+      }
+      const viewport = await this._refreshCustomSiteViewport(session, target.webSocketDebuggerUrl);
+      const shot = await this.cdpCommandFn(target.webSocketDebuggerUrl, 'Page.captureScreenshot', { format: 'png' }, 5000);
+      if (!shot?.data) {
+        return { ok: false, status: 200, code: 'SHOT_FAILED', message: '暂未获取到页面截图' };
+      }
+      session.currentUrl = String(target.url || session.currentUrl);
+      const base64 = String(shot.data);
+      const result = {
+        ok: true,
+        code: 'OK',
+        sessionId: session.id,
+        dataUrl: `data:image/png;base64,${base64}`,
+        buffer: Buffer.from(base64, 'base64'),
+        contentType: 'image/png',
+        pageUrl: session.currentUrl,
+        viewport,
+        desktopIsolated: Boolean(session._desktopIsolated),
+        updatedAt: nowIso(),
+      };
+      session._lastShotCache = result;
+      session._lastShotCacheAt = Date.now();
+      return result;
+    } catch (err) {
+      return { ok: false, status: 200, code: 'SHOT_ERROR', message: sanitizeDiagnosticMessage(err?.message || '页面截图失败') };
+    }
+  }
+
+  /**
+   * 远程交互点击（仅 127.0.0.1 回环，供隔离桌面环境下用户在实时预览画面点击「登录 / QQ登录」等常规页面按钮；严禁用于绕过 CAPTCHA）。
+   * 若点击触发新登录弹窗/新 Tab，自动追踪并切到新弹窗页面。
+   */
+  async clickCustomSiteAt(sessionId = '', { xRatio, yRatio, x, y } = {}) {
+    const id = String(sessionId || this._activeCustomSiteSessionId || '').trim();
+    const session = id ? this._customSiteSessions.get(id) : null;
+    if (!session) {
+      return { ok: false, status: 404, code: 'SESSION_NOT_FOUND', message: '网站登录会话不存在或已过期' };
+    }
+    if (['captured', 'failed', 'cancelled', 'timeout'].includes(session.status)) {
+      return { ok: false, status: 409, code: 'SESSION_ENDED', message: `该网站登录会话已结束（${session.status}）` };
+    }
+
+    const hasRatio = xRatio !== undefined && yRatio !== undefined && xRatio !== '' && yRatio !== '';
+    const hasAbs = x !== undefined && y !== undefined && x !== '' && y !== '';
+    if (!hasRatio && !hasAbs) {
+      return { ok: false, status: 400, code: 'INVALID_CLICK_COORDS', message: '请提供有效的点击比例 (xRatio, yRatio) 或坐标 (x, y)' };
+    }
+    const xr = hasRatio ? Number(xRatio) : null;
+    const yr = hasRatio ? Number(yRatio) : null;
+    if (hasRatio && (!Number.isFinite(xr) || !Number.isFinite(yr) || xr < 0 || xr > 1 || yr < 0 || yr > 1)) {
+      return { ok: false, status: 400, code: 'INVALID_CLICK_COORDS', message: '点击比例 xRatio / yRatio 必须在 0 ~ 1 范围内' };
+    }
+
+    try {
+      const { pageTargets: beforeTargets } = await this.cdpTargetsFn(session._port, 2500);
+      const beforeIds = new Set((beforeTargets || []).map((t) => t.id).filter(Boolean));
+      const { target } = this._selectActiveCustomSiteTarget(session, beforeTargets);
+      if (!target?.webSocketDebuggerUrl) {
+        return { ok: false, status: 503, code: 'BROWSER_NOT_READY', message: '临时登录浏览器页面尚未就绪，请稍候 1~2 秒再试' };
+      }
+
+      const viewport = await this._refreshCustomSiteViewport(session, target.webSocketDebuggerUrl);
+      const cx = Math.max(1, Math.min(viewport.width - 1, Math.round(hasRatio ? xr * viewport.width : Number(x))));
+      const cy = Math.max(1, Math.min(viewport.height - 1, Math.round(hasRatio ? yr * viewport.height : Number(y))));
+      if (!Number.isFinite(cx) || !Number.isFinite(cy)) {
+        return { ok: false, status: 400, code: 'INVALID_CLICK_COORDS', message: '点击坐标无效' };
+      }
+
+      await this.cdpCommandFn(target.webSocketDebuggerUrl, 'Page.bringToFront', {}, 2500).catch(() => {});
+      await this.cdpCommandFn(target.webSocketDebuggerUrl, 'Input.dispatchMouseEvent', { type: 'mouseMoved', x: cx, y: cy, button: 'none', clickCount: 0 }, 2500).catch(() => {});
+      await this.cdpCommandFn(target.webSocketDebuggerUrl, 'Input.dispatchMouseEvent', { type: 'mousePressed', x: cx, y: cy, button: 'left', clickCount: 1 }, 2500);
+      await this.cdpCommandFn(target.webSocketDebuggerUrl, 'Input.dispatchMouseEvent', { type: 'mouseReleased', x: cx, y: cy, button: 'left', clickCount: 1 }, 2500);
+
+      // 短暂等待新弹窗/站内跳转生效，自动追踪新弹出登录页
+      await delay(350);
+      let switchedToPopup = false;
+      const { pageTargets: afterTargets } = await this.cdpTargetsFn(session._port, 2000).catch(() => ({ pageTargets: [] }));
+      if (afterTargets.length > 0) {
+        const picked = this._selectActiveCustomSiteTarget(session, afterTargets, { preferNewThan: beforeIds });
+        switchedToPopup = Boolean(picked.switchedToPopup);
+        if (picked.target?.url) {
+          session.currentUrl = String(picked.target.url);
+        }
+      }
+
+      session._lastShotCache = null;
+      session._lastShotCacheAt = 0;
+      session.updatedAt = nowIso();
+      return {
+        ok: true,
+        sessionId: session.id,
+        clicked: {
+          x: cx,
+          y: cy,
+          xRatio: Number((cx / viewport.width).toFixed(4)),
+          yRatio: Number((cy / viewport.height).toFixed(4)),
+        },
+        viewport,
+        switchedToPopup,
+        currentUrl: session.currentUrl,
+        session: this._serializeCustomSiteSession(session),
+      };
+    } catch (err) {
+      return { ok: false, status: 500, code: 'CLICK_FAILED', message: sanitizeDiagnosticMessage(`页面点击失败：${err?.message || err}`) };
+    }
+  }
+
+  /**
+   * 远程交互输入文本（仅 127.0.0.1 回环，绝不打印任何输入明文到日志或响应体）。
+   */
+  async typeCustomSiteText(sessionId = '', { text = '', pressEnter = false } = {}) {
+    const id = String(sessionId || this._activeCustomSiteSessionId || '').trim();
+    const session = id ? this._customSiteSessions.get(id) : null;
+    if (!session) {
+      return { ok: false, status: 404, code: 'SESSION_NOT_FOUND', message: '网站登录会话不存在或已过期' };
+    }
+    if (['captured', 'failed', 'cancelled', 'timeout'].includes(session.status)) {
+      return { ok: false, status: 409, code: 'SESSION_ENDED', message: `该网站登录会话已结束（${session.status}）` };
+    }
+
+    const str = String(text ?? '');
+    const doEnter = Boolean(pressEnter);
+    if (!str && !doEnter) {
+      return { ok: false, status: 400, code: 'TEXT_REQUIRED', message: '请输入要发送到当前焦点输入框的文本，或勾选回车提交' };
+    }
+    if (str.length > 512) {
+      return { ok: false, status: 400, code: 'TEXT_TOO_LONG', message: '单次输入文本长度不能超过 512 字符' };
+    }
+
+    try {
+      const { pageTargets } = await this.cdpTargetsFn(session._port, 2500);
+      const { target } = this._selectActiveCustomSiteTarget(session, pageTargets);
+      if (!target?.webSocketDebuggerUrl) {
+        return { ok: false, status: 503, code: 'BROWSER_NOT_READY', message: '临时登录浏览器页面尚未就绪，请稍候重试' };
+      }
+
+      await this.cdpCommandFn(target.webSocketDebuggerUrl, 'Page.bringToFront', {}, 2500).catch(() => {});
+      if (str) {
+        await this.cdpCommandFn(target.webSocketDebuggerUrl, 'Input.insertText', { text: str }, 3000);
+      }
+      if (doEnter) {
+        await this.cdpCommandFn(
+          target.webSocketDebuggerUrl,
+          'Input.dispatchKeyEvent',
+          { type: 'rawKeyDown', key: 'Enter', code: 'Enter', windowsVirtualKeyCode: 13, nativeVirtualKeyCode: 13 },
+          2500
+        );
+        await this.cdpCommandFn(
+          target.webSocketDebuggerUrl,
+          'Input.dispatchKeyEvent',
+          { type: 'keyUp', key: 'Enter', code: 'Enter', windowsVirtualKeyCode: 13, nativeVirtualKeyCode: 13 },
+          2500
+        );
+      }
+
+      session._lastShotCache = null;
+      session._lastShotCacheAt = 0;
+      session.updatedAt = nowIso();
+      return {
+        ok: true,
+        sessionId: session.id,
+        typedLength: str.length,
+        pressEnter: doEnter,
+        currentUrl: session.currentUrl,
+        session: this._serializeCustomSiteSession(session),
+      };
+    } catch (err) {
+      return { ok: false, status: 500, code: 'TYPE_FAILED', message: sanitizeDiagnosticMessage(`发送文本失败：${err?.message || err}`) };
+    }
+  }
+
+  /**
+   * 远程导航跳转至指定登录页 URL（仅 127.0.0.1 回环 + 仅允许 http/https + 严格防内网 SSRF）。
+   */
+  async navigateCustomSite(sessionId = '', { url = '' } = {}) {
+    const id = String(sessionId || this._activeCustomSiteSessionId || '').trim();
+    const session = id ? this._customSiteSessions.get(id) : null;
+    if (!session) {
+      return { ok: false, status: 404, code: 'SESSION_NOT_FOUND', message: '网站登录会话不存在或已过期' };
+    }
+    if (['captured', 'failed', 'cancelled', 'timeout'].includes(session.status)) {
+      return { ok: false, status: 409, code: 'SESSION_ENDED', message: `该网站登录会话已结束（${session.status}）` };
+    }
+
+    const rawUrl = String(url || '').trim();
+    if (!rawUrl) {
+      return { ok: false, status: 400, code: 'URL_REQUIRED', message: '请输入要跳转的登录页网址' };
+    }
+    const normalizedUrl = /^https?:\/\//i.test(rawUrl) ? rawUrl : `https://${rawUrl}`;
+    let parsed;
+    try {
+      parsed = new URL(normalizedUrl);
+    } catch {
+      return { ok: false, status: 400, code: 'INVALID_URL', message: '跳转网址格式无效，请填写完整的 http:// 或 https:// 链接' };
+    }
+    if (!['http:', 'https:'].includes(parsed.protocol)) {
+      return { ok: false, status: 400, code: 'INVALID_PROTOCOL', message: '仅允许跳转 http:// 或 https:// 网页地址' };
+    }
+    // 严格防止通过导航跳转到本机/内网敏感地址（仅当与会话原始本地测试 host 严格一致时允许同域导航）
+    if (isPrivateOrLoopbackSiteHost(parsed.hostname) && parsed.hostname.toLowerCase() !== session.targetHost) {
+      return {
+        ok: false,
+        status: 400,
+        code: 'SSRF_BLOCKED',
+        message: '安全策略：禁止将登录预览窗口导航至本机回环或局域网私网地址',
+      };
+    }
+
+    try {
+      const { pageTargets } = await this.cdpTargetsFn(session._port, 2500);
+      const { target } = this._selectActiveCustomSiteTarget(session, pageTargets);
+      if (!target?.webSocketDebuggerUrl) {
+        return { ok: false, status: 503, code: 'BROWSER_NOT_READY', message: '临时登录浏览器页面尚未就绪，请稍候重试' };
+      }
+
+      await this.cdpCommandFn(target.webSocketDebuggerUrl, 'Page.bringToFront', {}, 2500).catch(() => {});
+      await this.cdpCommandFn(target.webSocketDebuggerUrl, 'Page.navigate', { url: parsed.toString() }, 5000);
+      session.currentUrl = parsed.toString();
+      session._lastShotCache = null;
+      session._lastShotCacheAt = 0;
+      session.updatedAt = nowIso();
+      return {
+        ok: true,
+        sessionId: session.id,
+        url: parsed.toString(),
+        currentUrl: session.currentUrl,
+        session: this._serializeCustomSiteSession(session),
+      };
+    } catch (err) {
+      return { ok: false, status: 500, code: 'NAVIGATE_FAILED', message: sanitizeDiagnosticMessage(`页面跳转失败：${err?.message || err}`) };
+    }
+  }
+
+  /**
+   * 通过本机 CDP 抓取目标站点全量 Cookie（含 HttpOnly），立刻 AES-256-GCM 加密暂存于会话中并关闭临时浏览器清理临时目录。
+   * 绝不向前端返回明文 Cookie，也不记录任何明文日志。
+   */
+  async extractCustomSiteCookieNow(sessionId = '') {
+    const id = String(sessionId || this._activeCustomSiteSessionId || '').trim();
+    const session = id ? this._customSiteSessions.get(id) : null;
+    if (!session) {
+      return { ok: false, status: 404, code: 'SESSION_NOT_FOUND', message: '网站登录会话不存在或已过期' };
+    }
+    if (session.status === 'captured' && (session._cookieEnc || session._cookieMem)) {
+      const serialized = this._serializeCustomSiteSession(session);
+      return {
+        ok: true,
+        id: serialized.id,
+        sessionId: serialized.sessionId,
+        status: 'captured',
+        hasCookie: true,
+        cookieHint: serialized.cookieHint,
+        cookieCount: serialized.cookieCount,
+        cookieNames: serialized.cookieNames,
+        profileCleaned: serialized.profileCleaned,
+        message: serialized.message,
+        session: serialized,
+      };
+    }
+    if (['failed', 'cancelled', 'timeout'].includes(session.status)) {
+      return {
+        ok: false,
+        status: 409,
+        code: 'SESSION_ENDED',
+        message: `该网站登录会话已结束（${session.status}），请重新打开网站一键登录。`,
+        session: this._serializeCustomSiteSession(session),
+      };
+    }
+
+    let snapshot;
+    try {
+      snapshot = await this.cdpReaderFn({
+        port: session._port,
+        provider: 'custom_site',
+        sessionId: session.id,
+        siteUrl: session.siteUrl,
+      });
+    } catch (err) {
+      return {
+        ok: false,
+        status: 200,
+        code: 'CDP_READ_ERROR',
+        message: sanitizeDiagnosticMessage(`读取临时浏览器会话失败：${err?.message || err}`),
+        sessionId: session.id,
+        session: this._serializeCustomSiteSession(session),
+      };
+    }
+
+    if (!snapshot?.ready) {
+      return {
+        ok: false,
+        status: 200,
+        code: 'BROWSER_NOT_READY',
+        message: '浏览器窗口仍在启动中，请稍候 1~2 秒再点击一键提取',
+        sessionId: session.id,
+        session: this._serializeCustomSiteSession(session),
+      };
+    }
+
+    const targetHosts = [session.targetHost];
+    if (snapshot.pageUrl) {
+      session.currentUrl = String(snapshot.pageUrl);
+      try {
+        const curHost = new URL(snapshot.pageUrl).hostname.toLowerCase();
+        if (curHost && !targetHosts.includes(curHost)) targetHosts.push(curHost);
+      } catch {
+        // ignore invalid url
+      }
+    }
+
+    const extracted = extractCustomSiteCookies({
+      cookies: Array.isArray(snapshot.cookies) ? snapshot.cookies : [],
+      targetHosts,
+    });
+
+    if (!extracted.cookieHeader || extracted.cookieCount === 0) {
+      return {
+        ok: false,
+        status: 200,
+        code: 'NO_COOKIE_FOUND',
+        message: '暂未检测到该站点的登录 Cookie，请确认已在弹出的浏览器中完成登录并进入站点主页后再试一次',
+        sessionId: session.id,
+        session: this._serializeCustomSiteSession(session),
+      };
+    }
+
+    if (this.vault && typeof this.vault.encrypt === 'function') {
+      session._cookieEnc = this.vault.encrypt(extracted.cookieHeader);
+      session._cookieMem = '';
+    } else {
+      session._cookieEnc = '';
+      session._cookieMem = extracted.cookieHeader;
+    }
+    session.cookieHint = extracted.cookieHint;
+    session.cookieCount = extracted.cookieCount;
+    session.cookieNames = extracted.cookieNames;
+    session.status = 'captured';
+
+    await this._cleanupCustomSiteResources(session);
+
+    session.completedAt = nowIso();
+    session.updatedAt = session.completedAt;
+    session.message = `已安全捕获 ${session.targetHost} 的 ${extracted.cookieCount} 项登录 Cookie（含 HttpOnly），临时浏览器与目录已彻底清理。`;
+
+    if (this.db) {
+      this.db.logAudit({
+        actor: 'user',
+        action: 'source.site_login.captured',
+        target: session.id,
+        detail: { targetHost: session.targetHost, cookieCount: extracted.cookieCount },
+      });
+    }
+
+    const serialized = this._serializeCustomSiteSession(session);
+    return {
+      ok: true,
+      id: serialized.id,
+      sessionId: serialized.sessionId,
+      status: 'captured',
+      hasCookie: true,
+      cookieHint: serialized.cookieHint,
+      cookieCount: serialized.cookieCount,
+      cookieNames: serialized.cookieNames,
+      profileCleaned: serialized.profileCleaned,
+      message: serialized.message,
+      session: serialized,
+    };
+  }
+
+  /**
+   * 仅限后端进程内部调用：读取或原子消费已捕获的站点 Cookie，用于 detect-html 探测或保存入 search_sources。
+   * 绝不通过任何 HTTP 接口向外输出。
+   */
+  getCapturedCustomSiteCookie(sessionId = '', { consume = false } = {}) {
+    const id = String(sessionId || '').trim();
+    if (!id) return '';
+    const session = this._customSiteSessions.get(id);
+    if (!session) return '';
+    let plain = '';
+    if (session._cookieEnc && this.vault && typeof this.vault.decrypt === 'function') {
+      try {
+        plain = String(this.vault.decrypt(session._cookieEnc) || '').trim();
+      } catch {
+        plain = '';
+      }
+    } else if (session._cookieMem) {
+      plain = String(session._cookieMem).trim();
+    }
+    if (consume && plain) {
+      session._cookieEnc = '';
+      session._cookieMem = '';
+      session.updatedAt = nowIso();
+    }
+    return plain;
+  }
+
+  async cancelCustomSiteSession(sessionId = '', reason = 'user_cancelled') {
+    const id = String(sessionId || this._activeCustomSiteSessionId || '').trim();
+    const session = id ? this._customSiteSessions.get(id) : null;
+    if (!session) {
+      return { ok: true, cancelled: false, sessionId: id, message: '当前无活跃网站登录会话', session: null };
+    }
+    session._cookieEnc = '';
+    session._cookieMem = '';
+    if (!['captured', 'failed', 'cancelled', 'timeout'].includes(session.status)) {
+      session.status = 'cancelled';
+      session.message =
+        reason === 'replaced_by_new_session'
+          ? '已开启新的网站登录会话，旧窗口已关闭。'
+          : '已取消网站辅助登录，临时浏览器与目录已彻底清理。';
+      session.updatedAt = nowIso();
+    }
+    await this._cleanupCustomSiteResources(session);
+    const serialized = this._serializeCustomSiteSession(session);
+    return {
+      ok: true,
+      cancelled: true,
+      id: serialized.id,
+      sessionId: serialized.sessionId,
+      status: serialized.status,
+      message: serialized.message,
+      session: serialized,
+    };
+  }
+
   async disposeAll() {
     for (const session of this._sessions.values()) {
       await this._cleanupSessionResources(session);
     }
     this._activeSessionId = '';
+    for (const siteSession of this._customSiteSessions.values()) {
+      siteSession._cookieEnc = '';
+      siteSession._cookieMem = '';
+      await this._cleanupCustomSiteResources(siteSession);
+    }
+    this._activeCustomSiteSessionId = '';
   }
 }

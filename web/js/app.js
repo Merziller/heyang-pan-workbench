@@ -7,17 +7,35 @@ import { get, put, connectEvents, onUnauthorized, setToken, getToken, API_BASE, 
 import { state, bus, SKINS, setSkin, setTheme, persist } from './store.js';
 import { icon, brandMark } from './icons.js';
 import { $, esc, delegate, toast, openModal, debounce } from './ui.js';
-import { PANS, panId, pick, isTaskActive, fmtSpeed } from './domain.js';
+import { PANS, panId, panInfo, pick, isTaskActive, isAccountReady, fmtSpeed, agentToolInfo, guessPanFromUrl } from './domain.js';
 import { StageEngine } from './canvas-engine.js';
 import { mountCockpit } from './agent.js';
 import { openVault } from './vault.js';
 import { openGuideModal } from './guide.js';
+import { openRemoteAccessModal } from './remote.js';
+import { openMonetizeModal } from './monetize.js';
+import { createTasksDrawer } from './tasks-drawer.js';
+import { fetchBrandKit } from './brand-kit.js';
 import discoverView from './views/discover.js';
 import ingestView from './views/ingest.js';
 import libraryView from './views/library.js';
 import poolView from './views/pool.js';
+import filesView from './views/files.js';
+import settingsView from './views/settings.js';
 
-const VIEWS = [discoverView, ingestView, libraryView, poolView];
+const VIEWS = [discoverView, ingestView, libraryView, poolView, filesView, settingsView];
+
+/** 旧 section 锚点自动兼容映射到独立 06 系统设置抽屉 */
+const LEGACY_SECTION_TO_DRAWER = {
+  'ai-model-config-section': 'engine',
+  'deploy-profiles-section': 'deploy',
+  'push-targets-section': 'push',
+  'brand-kit-section': 'brandkit',
+  'notify-section': 'notify',
+  'notify-config-section': 'notify',
+  'backup-section': 'backup',
+  'backup-migrate-section': 'backup',
+};
 const app = $('#app');
 const deck = $('#deck');
 let current = null;
@@ -25,6 +43,10 @@ let engine = null;
 let cockpit = null;
 let events = null;
 let throughput = 0;
+let agentVisual = { active: false, tool: '', label: '', stage: -1, providers: [], fromProvider: '', toProvider: '' };
+let agentIdleTimer = null;
+let agentWatchdog = null;
+let bridgeVisual = { active: false, label: '', timer: null };
 
 /* ---------------------------------------------------------------------
    指挥带：品牌、标签、控制区
@@ -47,7 +69,7 @@ function renderTabs() {
     <a class="tab" role="tab" href="#${v.id}" data-tab="${v.id}" aria-selected="false" aria-controls="deck" title="${esc(v.title)}">
       ${icon(v.icon)}
       <span class="tab-no">${v.no}</span>
-      <span class="tab-label"><span class="tab-label-short">${esc(v.short)}</span><span class="tab-label-long">${esc(v.long ? ` · ${v.long}` : '')}</span></span>
+      <span class="tab-label">${esc(v.short)}</span>
       <span class="tab-count" data-count="${v.id}" hidden></span>
     </a>`).join('');
 }
@@ -61,7 +83,9 @@ function renderControls() {
     <button type="button" class="theme-toggle" data-act="theme" aria-label="切换明暗双境" title="明暗双境切换">
       <span class="knob"></span>${icon('moon', 'ico-moon')}${icon('sun', 'ico-sun')}
     </button>
+    <button type="button" class="monetize-pill" data-act="monetize" title="网盘拉新变现 · 开通右豹官方推广资质" aria-label="拉新变现">${icon('coins', 'sm')}<span class="pill-text-full">拉新变现</span><span class="pill-text-short">变现</span></button>
     <button type="button" class="icon-btn guide-btn" data-act="guide" title="新手使用指南" aria-label="新手使用指南">${icon('help')}</button>
+    <button type="button" class="icon-btn remote-btn" data-act="remote" title="手机扫码远程操控" aria-label="手机扫码远程操控">${icon('smartphone')}</button>
     <button type="button" class="icon-btn hide-mobile" data-act="stage" aria-pressed="${state.stageCompact}" title="折叠 / 展开动态引擎画布">${icon(state.stageCompact ? 'chevronDown' : 'chevronUp')}</button>
     <button type="button" class="icon-btn vault-btn" data-act="vault" title="本机私密隔舱" aria-label="本机私密隔舱" hidden>${icon('lock')}</button>
     <button type="button" class="icon-btn" data-act="cockpit" aria-pressed="false" title="AI Agent 驾驶舱" aria-label="AI Agent 驾驶舱">${icon('agent')}<span class="dot" hidden></span></button>
@@ -78,6 +102,12 @@ function syncControls() {
   }
   const ck = document.querySelector('[data-act="cockpit"]');
   if (ck) ck.setAttribute('aria-pressed', String(isCockpitOpen()));
+  const ckf = document.querySelector('[data-act="cockpit-full"]');
+  if (ckf) {
+    ckf.setAttribute('aria-pressed', String(Boolean(state.cockpitFull)));
+    ckf.innerHTML = icon(state.cockpitFull ? 'minimize' : 'maximize');
+    ckf.title = state.cockpitFull ? '退出全屏驾驶舱' : '全屏 AI Agent 驾驶舱';
+  }
   const vb = document.querySelector('[data-act="vault"]');
   if (vb) {
     vb.hidden = !state.isLoopback;
@@ -187,15 +217,27 @@ function focusSection(sectionId, toastTitle = '', toastMsg = '') {
 }
 
 function navigateTo(id, opts = {}) {
-  const { section, toastTitle, toastMsg, exitCockpitFull, closeMobileCockpit } = opts || {};
+  const { section, drawer, toastTitle, toastMsg, exitCockpitFull, closeMobileCockpit } = opts || {};
+  if (section === 'ingest-queue-section') {
+    if (exitCockpitFull && state.cockpitFull) setCockpit(true, { full: false });
+    if (closeMobileCockpit && isMobile() && isCockpitOpen()) setCockpit(false);
+    if (tasksDrawer) tasksDrawer.open({ filter: 'all' });
+    if (toastTitle) toast(toastTitle, toastMsg || '', 'ok', 2200);
+    return;
+  }
   if (exitCockpitFull && state.cockpitFull) {
     setCockpit(true, { full: false });
   }
   if (closeMobileCockpit && isMobile() && isCockpitOpen()) {
     setCockpit(false);
   }
-  const targetId = VIEWS.some((v) => v.id === id) ? id : VIEWS[0].id;
-  if (section) {
+  // 兼容旧 section 锚点：自动映射到独立 06 系统设置抽屉
+  const mappedDrawer = drawer || (section && LEGACY_SECTION_TO_DRAWER[section]) || '';
+  const resolvedTab = mappedDrawer ? 'settings' : id;
+  const targetId = VIEWS.some((v) => v.id === resolvedTab) ? resolvedTab : VIEWS[0].id;
+  if (mappedDrawer) {
+    pendingFocus = { tabId: targetId, drawerId: mappedDrawer, toastTitle, toastMsg };
+  } else if (section) {
     pendingFocus = { tabId: targetId, sectionId: section, toastTitle, toastMsg };
   }
   const nextHash = `#${targetId}`;
@@ -207,7 +249,12 @@ function navigateTo(id, opts = {}) {
     if (pendingFocus && pendingFocus.tabId === targetId) {
       const pf = pendingFocus;
       pendingFocus = null;
-      focusSection(pf.sectionId, pf.toastTitle, pf.toastMsg);
+      if (pf.drawerId && current.inst && current.inst.openDrawer) {
+        current.inst.openDrawer(pf.drawerId);
+        if (pf.toastTitle) toast(pf.toastTitle, pf.toastMsg || '', 'ok', 2400);
+      } else if (pf.sectionId) {
+        focusSection(pf.sectionId, pf.toastTitle, pf.toastMsg);
+      }
     }
   } else {
     route();
@@ -215,13 +262,22 @@ function navigateTo(id, opts = {}) {
 }
 
 function route() {
-  const id = (location.hash || '').replace(/^#\/?/, '').split('?')[0] || 'discover';
+  const hashClean = (location.hash || '').replace(/^#\/?/, '').split('?')[0];
+  const [rawId, subPath] = hashClean.split('/');
+  const id = rawId || 'discover';
   const view = VIEWS.find((v) => v.id === id) || VIEWS[0];
   if (current && current.id === view.id) {
     if (pendingFocus && pendingFocus.tabId === view.id) {
       const pf = pendingFocus;
       pendingFocus = null;
-      focusSection(pf.sectionId, pf.toastTitle, pf.toastMsg);
+      if (pf.drawerId && current.inst && current.inst.openDrawer) {
+        current.inst.openDrawer(pf.drawerId);
+        if (pf.toastTitle) toast(pf.toastTitle, pf.toastMsg || '', 'ok', 2400);
+      } else if (pf.sectionId) {
+        focusSection(pf.sectionId, pf.toastTitle, pf.toastMsg);
+      }
+    } else if (view.id === 'settings' && subPath && current.inst && current.inst.openDrawer) {
+      current.inst.openDrawer(subPath);
     }
     return;
   }
@@ -246,28 +302,100 @@ function route() {
   if (pendingFocus && pendingFocus.tabId === view.id) {
     const pf = pendingFocus;
     pendingFocus = null;
-    focusSection(pf.sectionId, pf.toastTitle, pf.toastMsg);
+    if (pf.drawerId && current.inst && current.inst.openDrawer) {
+      current.inst.openDrawer(pf.drawerId);
+      if (pf.toastTitle) toast(pf.toastTitle, pf.toastMsg || '', 'ok', 2400);
+    } else if (pf.sectionId) {
+      focusSection(pf.sectionId, pf.toastTitle, pf.toastMsg);
+    }
+  } else if (view.id === 'settings' && subPath && current.inst && current.inst.openDrawer) {
+    current.inst.openDrawer(subPath);
   }
 }
 
 /* ---------------------------------------------------------------------
-   HUD
+   HUD 与顶栏画布 × AI Agent 实时视觉联动
    --------------------------------------------------------------------- */
+function setBridgeBanner(fromId, toId, customLabel = '') {
+  const f = panId(fromId);
+  const t = panId(toId);
+  if (!f || !t || f === t) return;
+  const label = customLabel || `跨盘桥接 · ${panInfo(f).short} → ${panInfo(t).short}`;
+  clearTimeout(bridgeVisual.timer);
+  bridgeVisual = {
+    active: true,
+    label,
+    timer: setTimeout(() => {
+      bridgeVisual = { active: false, label: '', timer: null };
+      renderHud();
+    }, 5200),
+  };
+  renderHud();
+}
+
+function setAgentVisual(patch = {}) {
+  clearTimeout(agentIdleTimer);
+  const active = patch.active !== undefined ? Boolean(patch.active) : agentVisual.active;
+  if (!active) {
+    clearTimeout(agentWatchdog);
+    const delay = patch.immediate ? 0 : 1100;
+    agentIdleTimer = setTimeout(() => {
+      agentVisual = { active: false, tool: '', label: '', stage: -1, providers: [], fromProvider: '', toProvider: '' };
+      $('#stage')?.classList.remove('agent-active');
+      engine && engine.setAgentState({ active: false });
+      updateActivity();
+    }, delay);
+    return;
+  }
+
+  const tool = patch.tool !== undefined ? String(patch.tool || '') : agentVisual.tool;
+  const meta = agentToolInfo(tool, patch.label || agentVisual.label || '推演规划中');
+  const stage = typeof patch.stage === 'number' && patch.stage >= 0 ? Math.min(4, patch.stage) : meta.stage;
+  const allIds = (engine && engine.data.pans.length ? engine.data.pans : defaultPans()).map((p) => p.id);
+  const providers = Array.isArray(patch.providers) && patch.providers.length
+    ? patch.providers.map(panId).filter(Boolean)
+    : meta.allPans
+      ? allIds
+      : (patch.providers === null ? [] : agentVisual.providers);
+  const fromProvider = patch.fromProvider !== undefined ? panId(patch.fromProvider) : agentVisual.fromProvider;
+  const toProvider = patch.toProvider !== undefined ? panId(patch.toProvider) : agentVisual.toProvider;
+  const label = patch.label || meta.label || '推演规划中';
+
+  agentVisual = { active: true, tool: tool || meta.code, label, stage, providers, fromProvider, toProvider };
+  $('#stage')?.classList.add('agent-active');
+  engine && engine.setAgentState(agentVisual);
+
+  clearTimeout(agentWatchdog);
+  agentWatchdog = setTimeout(() => {
+    if (!cockpit || !cockpit.running) setAgentVisual({ active: false, immediate: true });
+  }, 28000);
+  updateActivity();
+}
+
 function renderHud() {
   const hud = $('#stageHud');
   const active = state.tasks.filter(isTaskActive).length;
   const pans = engine ? engine.data.pans : [];
-  const online = pans.filter((p) => p.online === true).length;
+  // 仅统计真正需要账号/通道接入的 7 大网盘（6 主力盘 + Google Drive 冷备），绝不把免登录测活盘（123/蓝奏）混算为在线网盘
+  const managedPans = pans.filter((p) => p.kind !== 'check');
+  const online = managedPans.filter((p) => p.online === true).length;
   const sseCls = state.sse === 'open' ? 'on' : state.sse === 'connecting' ? 'warn' : 'off';
   const sseText = state.sse === 'open' ? '引擎在线' : state.sse === 'connecting' ? '正在接入' : state.online ? '事件流重连中' : '引擎离线';
+  const statusChip = agentVisual.active
+    ? `<span class="hud-chip hud-agent-live" data-hud-agent><span class="agent-pulse-dot" aria-hidden="true"></span>${icon('agent', 'sm')}<span>AI 领航执行中 · <b>${esc(agentVisual.label || '推演规划中')}</b></span></span>`
+    : `<span class="hud-chip"><span class="led ${sseCls}"></span>${esc(sseText)}</span>`;
+  const bridgeChip = bridgeVisual.active
+    ? `<span class="hud-chip hud-bridge-live">${icon('route', 'sm')}<b>${esc(bridgeVisual.label)}</b></span>`
+    : '';
   hud.innerHTML = `
     <div class="hud-group">
       <span class="hud-title">${esc(SKIN_STAGE_TITLE[state.skin] || '')}</span>
     </div>
     <div class="hud-group right">
-      <span class="hud-chip"><span class="led ${sseCls}"></span>${esc(sseText)}</span>
-      <span class="hud-chip">活跃任务 <b>${active}</b></span>
-      <span class="hud-chip">在线网盘 <b>${online}</b>/${pans.length}</span>
+      ${statusChip}
+      ${bridgeChip}
+      <button type="button" class="hud-chip hud-tasks-btn ${active > 0 ? 'has-active' : ''}" data-act="open-tasks-drawer" title="点击打开全局「实时任务中心」抽屉">${active > 0 ? '<span class="agent-pulse-dot" aria-hidden="true"></span>' : icon('activity', 'sm')}<span>活跃任务 <b>${active}</b></span></button>
+      <span class="hud-chip">在线网盘 <b>${online}</b>/${managedPans.length}</span>
       ${throughput > 0 ? `<span class="hud-chip">吞吐 <b>${esc(fmtSpeed(throughput))}</b></span>` : ''}
     </div>`;
   const count = document.querySelector('[data-count="ingest"]');
@@ -278,28 +406,41 @@ function renderHud() {
    数据装载
    --------------------------------------------------------------------- */
 function defaultPans() {
-  return PANS.filter((p) => !['tianyi', 'pan115'].includes(p.id)).map((p) => ({ id: p.id, short: p.short, mark: p.mark, color: p.color, kind: p.kind, online: undefined, used: 0, total: 0 }));
+  return PANS.filter((p) => !['tianyi', 'pan115'].includes(p.id)).map((p) => ({ id: p.id, short: p.short, mark: p.mark, color: p.color, kind: p.kind, online: false, used: 0, total: 0 }));
 }
 
-/** 从号池总览中合成画布网盘数据 */
+/** 从号池总览中合成画布网盘数据（严格只把真正已接入且健康就绪的账号网盘标为 online） */
 function pansFromOverview(ov) {
   const base = defaultPans();
   if (!ov) return base;
   const providers = asList(ov, 'providers', 'drives', 'pans', 'matrix');
-  if (!providers.length) return base;
+  const allAccounts = asList(ov, 'accounts');
+  const hasAccountsList = Array.isArray(ov.accounts);
+  const healthyByPan = new Map();
+  for (const a of allAccounts) {
+    const pid = panId(pick(a, 'provider', 'pan', 'type'));
+    if (!pid) continue;
+    if (isAccountReady(a)) healthyByPan.set(pid, (healthyByPan.get(pid) || 0) + 1);
+  }
   const map = new Map(base.map((p) => [p.id, p]));
   for (const pv of providers) {
     const id = panId(pick(pv, 'id', 'provider', 'key', 'type'));
     // 画布只展示 8+1 核心航站楼，其余扩展测活网盘在号池矩阵中完整呈现
     if (!id || !map.has(id)) continue;
     const def = PANS.find((p) => p.id === id);
-    const accounts = Number(pick(pv, 'activeCount', 'activeAccounts', 'enabledAccounts') ?? (Array.isArray(pv.accounts) ? pv.accounts.length : 0));
-    const healthy = pick(pv, 'online', 'healthy', 'available', 'ready');
-    const probeOnly = pv.group === 'extended_probe' || (Array.isArray(pv.capabilities) && pv.capabilities.includes('link_check_only'));
+    const probeOnly = (def && def.kind === 'check') || pv.group === 'extended_probe' || (Array.isArray(pv.capabilities) && pv.capabilities.includes('link_check_only'));
     const entry = map.get(id) || { id, short: def ? def.short : id, mark: def ? def.mark : id.slice(0, 1).toUpperCase(), color: def ? def.color : '#888', kind: def ? def.kind : 'check' };
     entry.used = Number(pick(pv, 'quotaUsedBytes', 'usedBytes', 'used') || 0);
     entry.total = Number(pick(pv, 'quotaTotalBytes', 'totalBytes', 'total') || 0);
-    entry.online = healthy !== undefined ? Boolean(healthy) : accounts > 0 || probeOnly || (id === 'google' && Boolean(pick(pv, 'environment.available', 'environment.rcloneAvailable', 'environment.ok')));
+    if (probeOnly) {
+      // 免登录测活网盘（123云盘 / 蓝奏云）不计入已登录在线网盘
+      entry.online = false;
+    } else if (hasAccountsList) {
+      entry.online = (healthyByPan.get(id) || 0) > 0;
+    } else {
+      const activeCount = Number(pick(pv, 'activeCount', 'activeAccounts', 'enabledAccounts') ?? 0);
+      entry.online = activeCount > 0;
+    }
     map.set(id, entry);
   }
   return [...map.values()];
@@ -374,8 +515,10 @@ async function loadVaultStatus() {
 
 function updateActivity() {
   const active = state.tasks.filter((t) => String(t.status || '').toLowerCase() === 'running' || ['processing', 'uploading', 'transferring'].includes(String(t.status || '').toLowerCase())).length;
-  engine && engine.setActivity(Math.min(1, active / 4 + (cockpit && cockpit.running ? 0.35 : 0)));
-  throughput = state.tasks.reduce((s, t) => s + (Number(pick(t, 'speed', 'bytesPerSecond', 'rate')) || 0), 0);
+  const agentBoost = agentVisual.active ? 0.72 : (cockpit && cockpit.running ? 0.45 : 0);
+  engine && engine.setActivity(Math.min(1, active / 4 + agentBoost));
+  const taskSpeed = state.tasks.reduce((s, t) => s + (Number(pick(t, 'speed', 'speedBps', 'bytesPerSecond', 'bytesPerSec', 'rate')) || 0), 0);
+  if (taskSpeed > 0 || !bridgeVisual.active) throughput = taskSpeed;
   renderHud();
 }
 
@@ -383,7 +526,21 @@ function updateActivity() {
    SSE 事件中枢
    --------------------------------------------------------------------- */
 function eventPan(d) {
-  return panId(pick(d, 'pan', 'provider', 'target', 'panId', 'drive', 'cloud', 'task.provider', 'task.target', 'data.provider'));
+  return panId(pick(d, 'pan', 'provider', 'toProvider', 'targetProvider', 'target', 'panId', 'drive', 'cloud', 'task.provider', 'task.target', 'data.provider'));
+}
+
+function extractProvidersFromArgs(args) {
+  if (!args || typeof args !== 'object') return { providers: [], fromProvider: '', toProvider: '' };
+  const list = [];
+  const rawList = args.targetProviders || args.providers || args.targets;
+  if (Array.isArray(rawList)) rawList.forEach((p) => { const id = panId(p); if (id) list.push(id); });
+  const single = panId(args.provider || args.targetProvider || '');
+  if (single) list.push(single);
+  if (args.coldBackupGoogle || args.coldBackup) list.push('google');
+  const fromUrl = guessPanFromUrl(args.shareUrl || args.url || '');
+  const fromProvider = panId(args.fromProvider || args.sourceProvider || fromUrl || '');
+  const toProvider = list.find((p) => p && p !== fromProvider) || '';
+  return { providers: [...new Set(list)], fromProvider, toProvider };
 }
 
 function handleEvent(type, data) {
@@ -393,9 +550,71 @@ function handleEvent(type, data) {
       if (d.isLoopback !== undefined) { state.isLoopback = Boolean(d.isLoopback); syncControls(); }
       break;
     case 'topology.pulse': {
-      const pans = Array.isArray(d.pans) ? d.pans : Array.isArray(d.providers) ? d.providers : null;
-      if (pans) pans.forEach((p) => engine && engine.pulse({ pan: panId(typeof p === 'string' ? p : pick(p, 'id', 'provider')), kind: d.kind || 'topology', strength: 1 }));
-      else engine && engine.pulse({ pan: eventPan(d), kind: d.kind || d.type || d.stage || 'topology', strength: Number(d.strength || d.count || 1), inbound: d.direction === 'in' || d.direction === 'inbound' });
+      const fromP = panId(d.fromProvider || d.sourceProvider || '');
+      const toP = panId(d.toProvider || d.targetProvider || '');
+      const rawStage = typeof d.stage === 'number' ? d.stage : undefined;
+      const stage0 = typeof rawStage === 'number' ? Math.max(0, Math.min(4, rawStage >= 1 ? rawStage - 1 : rawStage)) : undefined;
+      const speed = Number(d.speedBps || d.bytesPerSec || d.bytesPerSecond || 0);
+      if (speed > 0) throughput = speed;
+
+      const rawPans = Array.isArray(d.pans) ? d.pans : Array.isArray(d.providers) ? d.providers : null;
+      const normPans = rawPans ? rawPans.map((p) => panId(typeof p === 'string' ? p : pick(p, 'id', 'provider'))).filter(Boolean) : [];
+      const isAgentPulse = d.source === 'agent' || d.agentActive !== undefined;
+
+      if (isAgentPulse) {
+        if (d.agentActive === false) {
+          setAgentVisual({ active: false });
+        } else {
+          const toolName = String(d.toolName || d.tool || '');
+          const meta = agentToolInfo(toolName, d.label || '');
+          setAgentVisual({
+            active: true,
+            tool: toolName || meta.code,
+            label: d.label || meta.label,
+            stage: stage0 !== undefined ? stage0 : meta.stage,
+            providers: normPans.length ? normPans : (d.provider ? [panId(d.provider)] : undefined),
+            fromProvider: fromP || undefined,
+            toProvider: toP || undefined,
+          });
+        }
+      }
+
+      if (fromP && toP && fromP !== toP) {
+        const bLabel = d.label && /→/.test(d.label) ? d.label : `跨盘桥接 · ${panInfo(fromP).short} → ${panInfo(toP).short}`;
+        setBridgeBanner(fromP, toP, bLabel);
+        engine && engine.pulse({
+          source: d.source || 'bridge',
+          fromProvider: fromP,
+          toProvider: toP,
+          stage: rawStage ?? 4,
+          toolName: d.toolName,
+          label: bLabel,
+          kind: d.kind || 'cross_disk_bridge',
+          strength: Number(d.strength || 3),
+        });
+      } else if (normPans.length) {
+        engine && engine.pulse({
+          source: d.source,
+          providers: normPans,
+          stage: rawStage,
+          toolName: d.toolName,
+          label: d.label,
+          kind: d.kind || (isAgentPulse ? 'agent' : 'topology'),
+          strength: Number(d.strength || 2),
+          inbound: d.direction === 'in' || d.direction === 'inbound',
+        });
+      } else {
+        engine && engine.pulse({
+          source: d.source,
+          pan: eventPan(d),
+          stage: rawStage,
+          toolName: d.toolName,
+          label: d.label,
+          kind: d.kind || (isAgentPulse ? 'agent' : d.type || d.stage || 'topology'),
+          strength: Number(d.strength || d.count || (isAgentPulse ? 2 : 1)),
+          inbound: d.direction === 'in' || d.direction === 'inbound',
+        });
+      }
       break;
     }
     case 'task.update': {
@@ -406,20 +625,83 @@ function handleEvent(type, data) {
         else state.tasks.unshift(t);
         if (state.tasks.length > 200) state.tasks.length = 200;
         bus.emit('tasks', state.tasks);
+        bus.emit('task:update', t);
         updateActivity();
         const st = String(t.status || '').toLowerCase();
-        engine && engine.pulse({ pan: eventPan(t), kind: pick(t, 'kind', 'type', 'stage') || 'task', strength: st === 'running' ? 1 : 2 });
+        const fromP = panId(pick(t, 'fromProvider', 'payload.items.0.provider') || '');
+        const toP = panId(pick(t, 'toProvider', 'provider', 'payload.targetProviders.0') || '');
+        if (fromP && toP && fromP !== toP && st === 'running') {
+          setBridgeBanner(fromP, toP);
+          engine && engine.pulse({ fromProvider: fromP, toProvider: toP, stage: 4, kind: 'cross_disk_bridge', strength: 2 });
+        } else {
+          engine && engine.pulse({ pan: eventPan(t), kind: pick(t, 'kind', 'type', 'stage') || 'task', strength: st === 'running' ? 1 : 2 });
+        }
         if (['done', 'completed', 'success', 'succeeded'].includes(st) && d.notify !== false) {
-          toast('任务完成', String(pick(t, 'title', 'name', 'label') || t.id), 'ok');
-        } else if (['failed', 'error'].includes(st)) {
-          toast('任务失败', String(pick(t, 'error', 'message', 'title', 'name') || t.id), 'error');
+          toast('任务完成', String(pick(t, 'title', 'name', 'label') || t.id), 'ok', 4800, {
+            action: { label: '查看回执', onClick: () => tasksDrawer && tasksDrawer.open({ filter: 'all', highlightTaskId: t.id }) },
+          });
+        } else if (['failed', 'error', 'partial', 'partial_success'].includes(st)) {
+          const isPart = st === 'partial' || st === 'partial_success';
+          toast(isPart ? '部分网盘同步完成' : '任务失败', String(pick(t, 'error', 'message', 'title', 'name') || t.id), isPart ? 'warn' : 'error', 5600, {
+            action: { label: '打开任务中心', onClick: () => tasksDrawer && tasksDrawer.open({ filter: 'failed', highlightTaskId: t.id }) },
+          });
         }
       }
       break;
     }
-    case 'agent.event':
-      engine && engine.pulse({ pan: eventPan(d.args || d.input || d), kind: 'agent', strength: 1 });
+    case 'agent.event': {
+      const phase = String(pick(d, 'type', 'kind', 'event', 'phase', 'stage') || '').toLowerCase();
+      const toolName = String(pick(d, 'tool', 'toolName', 'name', 'function', 'tool.name', 'call.name') || '');
+      const args = pick(d, 'args', 'arguments', 'input', 'params', 'tool.args', 'call.arguments');
+      const extracted = extractProvidersFromArgs(args);
+      if (/done|end|complete|finish/.test(phase)) {
+        setAgentVisual({ active: false });
+      } else if (/error|fail/.test(phase)) {
+        setAgentVisual({ active: false });
+      } else if (/tool_?call|call|invoke|action/.test(phase) && !/result/.test(phase)) {
+        const meta = agentToolInfo(toolName);
+        setAgentVisual({
+          active: true,
+          tool: toolName || meta.code,
+          label: meta.label,
+          stage: meta.stage,
+          providers: extracted.providers.length ? extracted.providers : undefined,
+          fromProvider: extracted.fromProvider || '',
+          toProvider: extracted.toProvider || '',
+        });
+        engine && engine.pulse({
+          source: 'agent',
+          pan: eventPan(args || d),
+          providers: extracted.providers.length ? extracted.providers : (meta.allPans ? engine.data.pans.map((p) => p.id) : undefined),
+          fromProvider: extracted.fromProvider || undefined,
+          toProvider: extracted.toProvider || undefined,
+          stage: meta.stage + 1,
+          toolName,
+          label: meta.label,
+          kind: 'agent',
+          strength: 3,
+        });
+      } else if (/result|observation|tool_?output/.test(phase)) {
+        const meta = agentToolInfo(toolName || agentVisual.tool);
+        engine && engine.pulse({
+          source: 'agent',
+          pan: eventPan(d.result || d),
+          stage: meta.stage + 1,
+          toolName: toolName || agentVisual.tool,
+          kind: 'agent',
+          inbound: true,
+          strength: 2,
+        });
+      } else if (/think|reason|plan|start|begin/.test(phase)) {
+        if (!agentVisual.active) {
+          setAgentVisual({ active: true, tool: 'agent_plan', label: '意图推演规划', stage: 0 });
+        }
+        engine && engine.pulse({ source: 'agent', pan: eventPan(d), stage: 1, kind: 'agent', strength: 1 });
+      } else {
+        engine && engine.pulse({ source: 'agent', pan: eventPan(args || d), kind: 'agent', strength: 1 });
+      }
       break;
+    }
     case 'hotfolder.detected':
       toast('热文件夹发现新资料', String(pick(d, 'path', 'name', 'file') || '已加入加工队列'), 'info');
       engine && engine.pulse({ kind: 'ingest', strength: 2 });
@@ -469,16 +751,23 @@ onUnauthorized(() => {
 /* ---------------------------------------------------------------------
    上下文
    --------------------------------------------------------------------- */
+let tasksDrawer = null;
+
 const ctx = {
   state,
   bus,
   openVault: () => openVault(ctx),
   openGuide: () => openGuideModal(ctx),
+  openRemote: () => openRemoteAccessModal(ctx),
+  openMonetize: () => openMonetizeModal(ctx),
+  openTasksDrawer: (opts) => tasksDrawer && tasksDrawer.open(opts),
   openAgent: (prompt) => { setCockpit(true); if (prompt && cockpit) cockpit.send(prompt); },
+  reloadAll: () => boot(false),
   refreshTasks: loadTasks,
   refreshPool: loadPool,
   refreshVault: loadVaultStatus,
   pulse: (ev) => engine && engine.pulse(ev),
+  setAgentVisual,
   navigate: navigateTo,
   focusSection,
 };
@@ -488,7 +777,7 @@ const ctx = {
    --------------------------------------------------------------------- */
 async function boot(reconnect = false) {
   await loadHealth();
-  await Promise.all([loadPrefs(), loadTasks(), loadPool(), loadVaultStatus()]);
+  await Promise.all([loadPrefs(), loadTasks(), loadPool(), loadVaultStatus(), fetchBrandKit()]);
   if (cockpit) cockpit.reload();
   if (reconnect && events) events.reconnect();
   if (current && current.inst && current.inst.refresh) current.inst.refresh();
@@ -512,6 +801,13 @@ function init() {
   engine.setSkin(state.skin, state.theme);
   engine.start();
 
+  tasksDrawer = createTasksDrawer(ctx);
+  $('#stageHud')?.addEventListener('click', (e) => {
+    if (e.target.closest('[data-act="open-tasks-drawer"]')) {
+      tasksDrawer.open();
+    }
+  });
+
   cockpit = mountCockpit($('#cockpit'), {
     ...ctx,
     close: () => setCockpit(false),
@@ -519,6 +815,7 @@ function init() {
     onRunning: (running) => {
       const dot = document.querySelector('[data-act="cockpit"] .dot');
       if (dot) dot.hidden = !running;
+      if (!running && agentVisual.active) setAgentVisual({ active: false });
       updateActivity();
     },
     onFinished: () => {
@@ -533,6 +830,8 @@ function init() {
     skin: (b) => setSkin(b.dataset.skin),
     theme: () => setTheme(state.theme === 'dark' ? 'light' : 'dark'),
     guide: () => openGuideModal(ctx),
+    remote: () => openRemoteAccessModal(ctx),
+    monetize: () => openMonetizeModal(ctx),
     stage: () => {
       state.stageCompact = !state.stageCompact;
       persist.set('heyang-pan.stageCompact', state.stageCompact ? '1' : '0');
@@ -545,8 +844,8 @@ function init() {
   });
 
   document.addEventListener('keydown', (e) => {
-    if (e.key === 'Escape' && state.cockpitFull && !document.querySelector('.modal-backdrop')) setCockpit(true, { full: false });
-    if (e.altKey && /^[1-4]$/.test(e.key)) { e.preventDefault(); location.hash = `#${VIEWS[Number(e.key) - 1].id}`; }
+    if (e.key === 'Escape' && state.cockpitFull && !document.querySelector('.modal-backdrop, .settings-drawer-backdrop, .tasks-drawer-backdrop')) setCockpit(true, { full: false });
+    if (e.altKey && /^[1-6]$/.test(e.key)) { e.preventDefault(); location.hash = `#${VIEWS[Number(e.key) - 1].id}`; }
   });
 
   window.addEventListener('hashchange', route);

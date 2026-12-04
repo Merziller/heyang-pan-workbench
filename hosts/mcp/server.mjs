@@ -11,6 +11,7 @@
  *   - 暴露 14 个容错业务工具，所有参数均可选/容错，返回 content + structuredContent
  */
 
+import crypto from 'node:crypto'
 import http from 'node:http'
 import {
   ensureLocalDaemonRunning,
@@ -21,7 +22,7 @@ import { buildMcpAppHtml } from './app-shell.mjs'
 
 export const SERVER_INFO = Object.freeze({
   name: 'heyang-pan-workbench',
-  version: '1.0.0',
+  version: '1.0.1',
   title: '禾杨云盘工坊 (Heyang CloudDrive Studio)',
 })
 
@@ -266,7 +267,20 @@ export function buildMcpTools() {
       inputSchema: {
         type: 'object',
         properties: {
-          items: { type: 'array', description: '资源数组 [{ title, shareUrl, provider, passcode }]' },
+          items: {
+            type: 'array',
+            items: {
+              type: 'object',
+              properties: {
+                title: { type: 'string' },
+                shareUrl: { type: 'string' },
+                provider: { type: 'string' },
+                passcode: { type: 'string' },
+              },
+              additionalProperties: true,
+            },
+            description: '资源数组 [{ title, shareUrl, provider, passcode }]',
+          },
           shareUrl: { type: 'string', description: '单条转存链接' },
           title: { type: 'string', description: '资源标题' },
           passcode: { type: 'string', description: '提取码（可选）' },
@@ -276,6 +290,7 @@ export function buildMcpTools() {
             description: '目标网盘数组，例如 ["quark","baidu"]',
           },
           coldBackupGoogle: { type: 'boolean', description: '是否同时冷备到 Google Drive' },
+          attachBrandKit: { type: 'boolean', description: '可选：单次覆盖是否附带已启用的品牌配套件' },
         },
         additionalProperties: true,
       },
@@ -288,13 +303,15 @@ export function buildMcpTools() {
         if (!items.length) {
           return asToolResult('请提供 shareUrl 或 items 以执行云端号池转存换链。', { ok: false, error: '缺少待转存链接' })
         }
-        const res = await apiCall('/api/discover/relay', 'POST', {
+        const payload = {
           items,
           targetProviders: Array.isArray(args.targetProviders) && args.targetProviders.length
             ? args.targetProviders
             : ['quark'],
           coldBackupGoogle: Boolean(args.coldBackupGoogle),
-        })
+        }
+        if (typeof args.attachBrandKit === 'boolean') payload.attachBrandKit = args.attachBrandKit
+        const res = await apiCall('/api/discover/relay', 'POST', payload)
         return asToolResult(`已提交 ${items.length} 条资源云端直转存换链任务（零占用本地硬盘）。`, res)
       },
     },
@@ -343,6 +360,10 @@ export function buildMcpTools() {
             type: 'boolean',
             description: '删源后是否自动清理留下的空子目录（默认 true）',
           },
+          attachBrandKit: {
+            type: 'boolean',
+            description: '可选：单次覆盖是否附带已启用的品牌配套件',
+          },
         },
         additionalProperties: true,
       },
@@ -365,6 +386,9 @@ export function buildMcpTools() {
         }
         if (typeof args.cleanupEmptyDirs === 'boolean') {
           payload.cleanupEmptyDirs = args.cleanupEmptyDirs
+        }
+        if (typeof args.attachBrandKit === 'boolean') {
+          payload.attachBrandKit = args.attachBrandKit
         }
         const res = await apiCall('/api/ingest/upload', 'POST', payload)
         const delHint = payload.deleteLocalAfterUpload ? '（已启用四道校验删源腾空间）' : ''
@@ -626,6 +650,252 @@ export function buildMcpTools() {
         return asToolResult(`当前共有 ${count} 条任务记录。`, res)
       },
     },
+    {
+      name: 'batch_rename_cloud_files',
+      title: '云盘目录文件批量重命名',
+      description: '预览或执行指定网盘账号目录内文件的批量重命名（支持前缀/后缀/查找替换/去广告词/序号重排），默认仅预览不修改远端。',
+      inputSchema: {
+        type: 'object',
+        properties: {
+          accountId: { type: 'string', description: '目标网盘账号 ID' },
+          dirId: { type: 'string', description: '目录 ID（可选）' },
+          dirPath: { type: 'string', description: '目录路径（可选，默认 /）' },
+          rules: { type: 'object', description: '重命名规则 { prefix, suffix, find, replace, useRegex, stripAds, sequence }' },
+          previewOnly: { type: 'boolean', description: 'true 仅预览（默认），false 真实应用重命名' },
+        },
+        additionalProperties: true,
+      },
+      async execute(args = {}) {
+        const aid = String(args.accountId || '').trim()
+        if (!aid) return asToolResult('请提供目标网盘账号 ID (accountId)。', { ok: false, error: '缺少 accountId' })
+        const qs = new URLSearchParams({ accountId: aid })
+        if (args.dirId) qs.set('dirId', String(args.dirId))
+        if (args.dirPath) qs.set('dirPath', String(args.dirPath))
+        const listed = await apiCall(`/api/files/list?${qs.toString()}`, 'GET')
+        if (!listed?.ok) return asToolResult(listed?.message || '列目录失败', listed)
+        const endpoint = args.previewOnly === false ? '/api/files/batch-rename/apply' : '/api/files/batch-rename/preview'
+        const res = await apiCall(endpoint, 'POST', {
+          accountId: aid,
+          items: listed.items || [],
+          rules: args.rules || {},
+        })
+        return asToolResult(
+          args.previewOnly === false
+            ? `批量重命名执行完毕：成功 ${res?.succeeded || 0}/${res?.total || 0}。`
+            : `批量重命名预览生成完毕：计划变更 ${res?.changedCount || 0} 项，冲突 ${res?.conflictCount || 0} 项。`,
+          res,
+        )
+      },
+    },
+    {
+      name: 'render_platform_promo',
+      title: '7 大平台高定排版文案生成',
+      description: '使用 QQ 群 / 贴吧 / 微博 / 知乎 / 腾讯频道 / B站 / 小红书 7 大专属模板一键渲染资料库多网盘推广文案。',
+      inputSchema: {
+        type: 'object',
+        properties: {
+          platform: { type: 'string', description: '平台：qq_group|tieba|weibo|zhihu|qq_channel|bilibili|xiaohongshu' },
+          templateId: { type: 'string', description: '可选自定义模板 ID' },
+          itemIds: { type: 'array', items: { type: 'string' }, description: '可选资料 ID 数组' },
+          extraHashtags: { type: 'array', items: { type: 'string' }, description: '可选附加话题标签' },
+        },
+        additionalProperties: true,
+      },
+      async execute(args = {}) {
+        const res = await apiCall('/api/promo/render', 'POST', {
+          platform: args.platform || 'qq_group',
+          templateId: args.templateId || '',
+          itemIds: Array.isArray(args.itemIds) ? args.itemIds : [],
+          extraHashtags: Array.isArray(args.extraHashtags) ? args.extraHashtags : [],
+        })
+        return asToolResult(res?.text || '文案渲染完成。', res)
+      },
+    },
+    {
+      name: 'send_test_notification',
+      title: '发送多渠道实时测试通知',
+      description: '通过企业微信/钉钉/飞书/微信 Server酱/PushPlus/自定义 Webhook 发送一条实时连通性测试通知。',
+      inputSchema: {
+        type: 'object',
+        properties: {
+          channel: { type: 'string', description: '可选渠道：wecom|dingtalk|feishu|serverchan|pushplus|custom_webhook' },
+          title: { type: 'string', description: '测试通知标题' },
+          message: { type: 'string', description: '测试通知正文' },
+        },
+        additionalProperties: true,
+      },
+      async execute(args = {}) {
+        const res = await apiCall('/api/notify/test', 'POST', {
+          channel: args.channel || '',
+          title: args.title || undefined,
+          message: args.message || '',
+        })
+        return asToolResult(res?.message || '测试通知已触发。', res)
+      },
+    },
+    {
+      name: 'export_backup_summary',
+      title: '生成系统备份快照摘要',
+      description: '生成当前商业资料库、多盘号池、搜索源、排版模板与定时推送任务的备份统计与完整性摘要（不含私密隔离舱与明文凭据）。',
+      inputSchema: {
+        type: 'object',
+        properties: {},
+        additionalProperties: true,
+      },
+      async execute() {
+        const res = await apiCall('/api/backup/export', 'POST', { includeCredentials: false })
+        const counts = res?.backup?.counts || {}
+        return asToolResult(
+          `备份快照已校验：资料库 ${counts.libraryItems || 0} 条、链接 ${counts.libraryLinks || 0} 条、号池账号 ${counts.accounts || 0} 个、搜索源 ${counts.sources || 0} 个。`,
+          {
+            ok: Boolean(res?.ok),
+            filename: res?.filename || '',
+            schema: res?.backup?.schema || '',
+            checksumSha256: res?.backup?.checksumSha256 || '',
+            counts,
+          },
+        )
+      },
+    },
+    {
+      name: 'configure_brand_kit',
+      title: '配置可控品牌配套件（Brand Kit）',
+      description:
+        '查询或更新「可控品牌配套件 / 推广附件（如群二维码、海报、纯文本说明卡）」的全局开关、放置方式（00_置顶根目录/原名根目录/独立子目录）与安全格式资产；默认关闭，传 {} 只读查看，严禁用于私密隔离舱。',
+      inputSchema: {
+        type: 'object',
+        properties: {
+          enabled: { type: 'boolean', description: '全局总开关（默认 false）' },
+          placement: { type: 'string', description: '放置方式：root_pinned | root_original | subfolder' },
+          subfolderName: { type: 'string', description: 'subfolder 模式子目录名（默认 00_官方说明与福利）' },
+          applyOnRelay: { type: 'boolean', description: 'Tab 1 转存换链与跨盘桥接建链前自动附带' },
+          applyOnLocalIngest: { type: 'boolean', description: 'Tab 2 本地上传与热文件夹自动附带' },
+          skipGoogleColdBackup: { type: 'boolean', description: '是否跳过 Google Drive 纯冷备（默认 true）' },
+          replaceSamePrefix: { type: 'boolean', description: '批量换新群码时是否覆盖同前缀旧件' },
+          addTextCard: { type: 'object', description: '可选：在线新建文本说明卡 { fileName, displayName, content, pinnedPrefix }' },
+          addLocalFile: { type: 'object', description: '可选：登记本地安全格式文件 { localPath, displayName, pinnedPrefix }' },
+        },
+        additionalProperties: true,
+      },
+      async execute(args = {}) {
+        const patch = {}
+        for (const k of [
+          'enabled',
+          'placement',
+          'subfolderName',
+          'pinnedPrefix',
+          'applyOnRelay',
+          'applyOnLocalIngest',
+          'skipGoogleColdBackup',
+          'replaceSamePrefix',
+        ]) {
+          if (args[k] !== undefined) patch[k] = args[k]
+        }
+        let state = Object.keys(patch).length > 0
+          ? await apiCall('/api/brand-kit', 'PUT', patch)
+          : await apiCall('/api/brand-kit', 'GET')
+        if (args.addTextCard && typeof args.addTextCard === 'object') {
+          await apiCall('/api/brand-kit/assets', 'POST', { kind: 'text_card', ...args.addTextCard })
+          state = await apiCall('/api/brand-kit', 'GET')
+        }
+        if (args.addLocalFile && typeof args.addLocalFile === 'object') {
+          await apiCall('/api/brand-kit/assets', 'POST', { kind: 'local_file', ...args.addLocalFile })
+          state = await apiCall('/api/brand-kit', 'GET')
+        }
+        const cfg = state?.config || {}
+        return asToolResult(
+          `品牌配套件状态：${cfg.enabled ? '已开启' : '已关闭（安全默认）'}，放置策略 ${cfg.placement || 'root_pinned'}，已启用资产 ${state?.enabledAssetCount || 0} 件。`,
+          state,
+        )
+      },
+    },
+    {
+      name: 'batch_attach_brand_kit',
+      title: '批量向云盘历史目录附带品牌配套件',
+      description:
+        '创建异步任务，将最新已启用的品牌配套件（如最新群二维码、海报、说明卡）一键批量投放到指定网盘账号的多个历史目录，支持 replaceSamePrefix 替换旧群码。',
+      inputSchema: {
+        type: 'object',
+        properties: {
+          accountId: { type: 'string', description: '目标网盘账号 ID' },
+          folders: {
+            type: 'array',
+            items: { type: 'object' },
+            description: '云端目标目录数组 [{ fid, path, name }]',
+          },
+          assetIds: { type: 'array', items: { type: 'string' }, description: '可选：指定资产 ID 列表' },
+          placement: { type: 'string', description: '可选：覆盖放置方式 root_pinned | root_original | subfolder' },
+          subfolderName: { type: 'string', description: '可选：subfolder 模式单次覆盖子目录名' },
+          replaceSamePrefix: { type: 'boolean', description: '可选：是否覆盖目标目录内同名/同前缀旧文件' },
+        },
+        additionalProperties: true,
+      },
+      async execute(args = {}) {
+        const res = await apiCall('/api/files/batch-attach-brand-kit', 'POST', {
+          accountId: String(args.accountId || '').trim(),
+          folders: Array.isArray(args.folders) ? args.folders : [],
+          assetIds: Array.isArray(args.assetIds) ? args.assetIds : undefined,
+          placement: args.placement || undefined,
+          subfolderName: args.subfolderName || undefined,
+          replaceSamePrefix: typeof args.replaceSamePrefix === 'boolean' ? args.replaceSamePrefix : undefined,
+        })
+        return asToolResult(
+          res?.ok
+            ? `已创建批量附带品牌配套件任务（${res.folderCount || 0} 个目录 · ${res.assetCount || 0} 件资产）。`
+            : res?.message || '批量附带品牌配套件请求失败。',
+          res,
+        )
+      },
+    },
+    {
+      name: 'share_cloud_files',
+      title: '网盘已有文件一键建链入库',
+      description:
+        '为指定网盘账号中已有的历史目录或自行保存文件直接生成分享链接，并自动收录至 SyncPan 多盘资料库，可选顺手推送至外部聚合搜盘站。',
+      inputSchema: {
+        type: 'object',
+        properties: {
+          accountId: { type: 'string', description: '网盘账号 ID（可先通过 pool_overview 查询）' },
+          items: {
+            type: 'array',
+            items: {
+              type: 'object',
+              properties: {
+                id: { type: 'string' },
+                name: { type: 'string' },
+                path: { type: 'string' },
+                isDir: { type: 'boolean' },
+              },
+              additionalProperties: true,
+            },
+            description: '待建链的文件或文件夹条目数组',
+          },
+          mode: { type: 'string', description: '建链模式：each（逐项建链，默认）| bundle（合集建链）' },
+          title: { type: 'string', description: '资料库收录标题（可选）' },
+          passcode: { type: 'string', description: '自定义提取码（可选）' },
+          autoIndex: { type: 'boolean', description: '是否自动收录进 03 资料库（默认 true）' },
+          autoPush: { type: 'boolean', description: '入库后是否顺手推送至已启用的聚合搜盘站（默认 false）' },
+        },
+        additionalProperties: true,
+      },
+      async execute(args = {}) {
+        const res = await apiCall('/api/files/share-and-index', 'POST', {
+          accountId: String(args.accountId || '').trim(),
+          items: Array.isArray(args.items) ? args.items : [],
+          mode: args.mode === 'bundle' ? 'bundle' : 'each',
+          title: String(args.title || '').trim(),
+          passcode: String(args.passcode || '').trim(),
+          autoIndex: args.autoIndex !== false,
+          autoPush: Boolean(args.autoPush),
+        })
+        return asToolResult(
+          res?.ok
+            ? `已为 ${res.succeeded || res.results?.length || 0} 项网盘已有文件生成分享链${res.indexedCount ? `并收录入资料库 (${res.indexedCount} 条)` : ''}。`
+            : res?.error || res?.message || '网盘已有文件建链失败。',
+          res,
+        )
+      },
+    },
   ]
 }
 
@@ -729,6 +999,14 @@ export function createMcpDispatcher() {
         return { jsonrpc: '2.0', id, result: { resourceTemplates: [] } }
       }
 
+      if (method === 'prompts/list') {
+        return { jsonrpc: '2.0', id, result: { prompts: [] } }
+      }
+
+      if (method === 'logging/setLevel') {
+        return isNotification ? null : { jsonrpc: '2.0', id, result: {} }
+      }
+
       if (method === 'resources/read') {
         const uri = String(params?.uri || '')
         if (uri !== APP_RESOURCE_URI) {
@@ -782,12 +1060,15 @@ export function createMcpDispatcher() {
  * 启动 Stdio 模式 MCP 服务（同时兼容 NDJSON 与 Content-Length 帧）
  */
 export function startMcpStdioServer() {
-  // 重定向 stray console.log 到 stderr，确保 stdout 100% 纯净 JSON-RPC
-  console.log = (...args) => {
+  // 重定向 stray console.log/info/debug 到 stderr，确保 stdout 100% 纯净 JSON-RPC
+  const writeStderrLog = (...args) => {
     process.stderr.write(
       `${args.map((a) => (typeof a === 'string' ? a : JSON.stringify(a))).join(' ')}\n`,
     )
   }
+  console.log = writeStderrLog
+  console.info = writeStderrLog
+  console.debug = writeStderrLog
 
   const { handleRpc } = createMcpDispatcher()
   let buffer = Buffer.alloc(0)
@@ -874,15 +1155,18 @@ export function startMcpStdioServer() {
 }
 
 /**
- * 启动可选 Streamable HTTP 模式 MCP 服务（POST /mcp）
+ * 启动可选 Streamable HTTP 模式 MCP 服务（兼容 MCP 2025-03-26 / 2025-06-18：POST/GET/DELETE /mcp）
  */
 export function startMcpHttpServer({ host = '127.0.0.1', port = 43121 } = {}) {
   const { handleRpc } = createMcpDispatcher()
+  const activeSessions = new Set()
+
   const server = http.createServer(async (req, res) => {
     const url = new URL(req.url || '/', `http://${host}:${port}`)
     res.setHeader('Access-Control-Allow-Origin', '*')
-    res.setHeader('Access-Control-Allow-Methods', 'GET, POST, OPTIONS')
-    res.setHeader('Access-Control-Allow-Headers', 'Content-Type, Authorization, Mcp-Session-Id')
+    res.setHeader('Access-Control-Allow-Methods', 'GET, POST, DELETE, OPTIONS')
+    res.setHeader('Access-Control-Allow-Headers', 'Content-Type, Accept, Authorization, Mcp-Session-Id, MCP-Protocol-Version')
+    res.setHeader('Access-Control-Expose-Headers', 'Mcp-Session-Id')
 
     if (req.method === 'OPTIONS') {
       res.writeHead(204)
@@ -896,27 +1180,92 @@ export function startMcpHttpServer({ host = '127.0.0.1', port = 43121 } = {}) {
       return
     }
 
-    if (req.method === 'POST' && (url.pathname === '/mcp' || url.pathname === '/')) {
-      const chunks = []
-      for await (const c of req) chunks.push(c)
-      const raw = Buffer.concat(chunks).toString('utf8')
-      let parsed
-      try {
-        parsed = JSON.parse(raw)
-      } catch {
-        res.writeHead(400, { 'Content-Type': 'application/json; charset=utf-8' })
-        res.end(JSON.stringify({ jsonrpc: '2.0', id: null, error: { code: -32700, message: 'Parse error' } }))
+    if (url.pathname === '/mcp' || url.pathname === '/') {
+      if (req.method === 'DELETE') {
+        const sid = String(req.headers['mcp-session-id'] || '')
+        if (sid) activeSessions.delete(sid)
+        res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' })
+        res.end(JSON.stringify({ ok: true }))
         return
       }
-      const resp = await handleRpc(parsed)
-      if (!resp) {
-        res.writeHead(202)
-        res.end()
+
+      if (req.method === 'GET') {
+        const accept = String(req.headers.accept || '').toLowerCase()
+        if (accept.includes('text/event-stream')) {
+          const sid = String(req.headers['mcp-session-id'] || '') || crypto.randomUUID()
+          activeSessions.add(sid)
+          res.writeHead(200, {
+            'Content-Type': 'text/event-stream; charset=utf-8',
+            'Cache-Control': 'no-cache, no-transform',
+            Connection: 'keep-alive',
+            'Mcp-Session-Id': sid,
+          })
+          res.write(': heyang-pan-mcp stream ready\n\n')
+          const keepAlive = setInterval(() => {
+            if (!res.writableEnded) res.write(': ping\n\n')
+          }, 25000)
+          req.on('close', () => {
+            clearInterval(keepAlive)
+          })
+          return
+        }
+        res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' })
+        res.end(JSON.stringify({ ok: true, transport: 'streamable-http', endpoint: '/mcp', server: SERVER_INFO }))
         return
       }
-      res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' })
-      res.end(JSON.stringify(resp))
-      return
+
+      if (req.method === 'POST') {
+        const chunks = []
+        for await (const c of req) chunks.push(c)
+        const raw = Buffer.concat(chunks).toString('utf8')
+        let parsed
+        try {
+          parsed = JSON.parse(raw)
+        } catch {
+          res.writeHead(400, { 'Content-Type': 'application/json; charset=utf-8' })
+          res.end(JSON.stringify({ jsonrpc: '2.0', id: null, error: { code: -32700, message: 'Parse error' } }))
+          return
+        }
+
+        let sessionId = String(req.headers['mcp-session-id'] || '')
+        const messages = Array.isArray(parsed) ? parsed : [parsed]
+        const isInit = messages.some((m) => m && m.method === 'initialize')
+        if (isInit && !sessionId) {
+          sessionId = crypto.randomUUID()
+          activeSessions.add(sessionId)
+        }
+
+        const results = []
+        for (const msg of messages) {
+          const r = await handleRpc(msg)
+          if (r) results.push(r)
+        }
+
+        const respHeaders = { 'Content-Type': 'application/json; charset=utf-8' }
+        if (sessionId) respHeaders['Mcp-Session-Id'] = sessionId
+
+        if (results.length === 0) {
+          res.writeHead(202, sessionId ? { 'Mcp-Session-Id': sessionId } : {})
+          res.end()
+          return
+        }
+
+        const payload = Array.isArray(parsed) ? results : results[0]
+        const accept = String(req.headers.accept || '').toLowerCase()
+        if (accept.includes('text/event-stream') && !accept.includes('application/json')) {
+          res.writeHead(200, {
+            'Content-Type': 'text/event-stream; charset=utf-8',
+            'Cache-Control': 'no-cache',
+            ...(sessionId ? { 'Mcp-Session-Id': sessionId } : {}),
+          })
+          res.end(`event: message\ndata: ${JSON.stringify(payload)}\n\n`)
+          return
+        }
+
+        res.writeHead(200, respHeaders)
+        res.end(JSON.stringify(payload))
+        return
+      }
     }
 
     res.writeHead(404, { 'Content-Type': 'application/json; charset=utf-8' })

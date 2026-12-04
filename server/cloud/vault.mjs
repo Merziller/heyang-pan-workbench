@@ -46,7 +46,7 @@ export function buildCredentialHint(raw) {
     const keys = Object.keys(raw).filter((k) => raw[k] !== undefined && raw[k] !== null && String(raw[k]).trim() !== '');
     if (keys.length === 0) return '';
     const primaryKey =
-      keys.find((k) => /cookie|bduss|refresh_token|access_token|remote|api_key/i.test(k)) || keys[0];
+      keys.find((k) => /auth_token|authorization|refresh_token|bduss|access_token|remote|api_key|cookie/i.test(k)) || keys[0];
     return `${primaryKey}:${maskSecret(String(raw[primaryKey]))}`;
   }
   const text = String(raw).trim();

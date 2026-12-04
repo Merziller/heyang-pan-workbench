@@ -1,10 +1,12 @@
-# 多宿主接入与四形态部署完整指南 — 禾杨云盘工坊 (`v1.0.0`)
+# 多宿主接入与四形态部署完整指南 — 禾杨云盘工坊 (`v1.0.1`)
 
 > **出品方**：绍兴市柯桥区禾杨智绘软件开发工作室（禾杨智绘） & Merziller（子墨）  
 > **联系方式**：微信 `Merziller` | QQ `1411574209` | 邮箱 `k26789228@gmail.com`  
 > **官方仓库**：`https://github.com/Merziller/heyang-pan-workbench`（MIT License）
 
-本指南覆盖 **7 大 AI 宿主平台**（DSH / Antigravity / Claude Code / Codex / Cursor / WorkBuddy / OpenClaw）与 **4 种运行形态**（本机日常 / 空闲笔记本 / 云服务器 / NAS）。
+本指南覆盖 **8 大 AI 宿主平台**（DSH `>= 0.2.2-rc.5` / Antigravity / Claude Code & Claude Desktop / OpenAI Codex & ChatGPT / WorkBuddy / Cursor / OpenClaw）与 **4 种运行形态**（本机日常 / 空闲笔记本 / 云服务器 / NAS）。
+
+> **一键生成精准配置**：克隆仓库后运行 `node ./bin/heyang-pan-cli.mjs setup <dsh|agy|claude|codex|chatgpt|workbuddy|all>`，即可自动输出带当前机器真实绝对路径的配置片段，避免路径转义出错。
 
 ---
 
@@ -27,84 +29,96 @@ node ./bin/heyang-pan-cli.mjs doctor
 
 ## 二、多宿主接入配置（三壳全兼容）
 
-### 1. DeepSeek Harness (DSH) — 左侧栏原生插件（壳 1）
+### 1. DeepSeek Harness (DSH `>= 0.2.2-rc.5`) — 左侧栏原生插件（壳 1）
 
 通过 DSH 插件市场或命令行一键安装：
 ```bash
 dsh plugin --profile desktop add github:Merziller/heyang-pan-workbench
 ```
 安装完成后：
-- 左侧插件栏自动出现「**禾杨云盘工坊**」图标，点击即可全屏无缝展开完整三皮肤工作台（同源 `/api/pan-workbench/ui/index.html?embed=dsh`，自动跟随 DSH 明暗主题）；
-- 对话流内自动注册 12 个 Cordis 工具（搜盘、测活、换链、扫描、加工上传、资料库、号池、Agent 对话），并以精美卡片渲染结果。
+- 左侧插件栏自动出现「**禾杨云盘工坊**」图标（基于 `package.json` `exports["./client"]` 加载 `hosts/dsh/client.js`），点击即可全屏无缝展开完整三皮肤工作台（走 `ctx.webServer.register({ kind: 'prefix', path: '/api/pan-workbench' })` 并向下兼容 `connection.fetch`）；
+- 对话流内自动注册 **14 个 Cordis 工具**（全部满足 `output: { schema, render }` 契约），并以精美卡片渲染结果；
+- 当安装在 `node_modules` 内时，SQLite 数据库与 AES-256-GCM 加密保险箱自动持久化至 `~/.heyang-pan-workbench/data`，升级插件不丢数据。
 
-### 2. Antigravity — SEP-1865 MCP Apps 原生侧边栏 & 全局视图（壳 2）
+### 2. Antigravity (AGY) — SEP-1865 MCP Apps 原生插件（壳 2）
 
-在 `~/.gemini/config/plugins/heyang-pan-workbench/` 创建插件目录，写入：
+仓库根目录已内置标准 Antigravity 插件结构（`plugin.json`、`mcp_config.json`、`assets/icon.png`、`skills/heyang-pan-workbench/SKILL.md`），直接把仓库复制或软链接至 `~/.gemini/config/plugins/heyang-pan-workbench/` 即可自动热加载，无需手写配置！
 
-**`plugin.json`**：
-```json
-{
-  "name": "heyang-pan-workbench",
-  "description": "禾杨云盘工坊 · 多网盘聚合搜盘、洗白加工、8+1号池与AI Agent工作台"
-}
-```
-
-**`mcp_config.json`**（请将路径替换为本仓库实际路径）：
-```json
-{
-  "mcpServers": {
-    "heyang-pan": {
-      "command": "node",
-      "args": ["/path/to/heyang-pan-workbench/bin/heyang-pan-mcp.mjs"],
-      "env": {
-        "PAN_HOST": "127.0.0.1",
-        "PAN_PORT": "43120"
-      }
-    }
-  }
-}
-```
-
-接入后效果：
-- Antigravity 侧边栏 `+` 菜单（`aux_pane`）与左侧全局导航（`global`）自动出现「**禾杨云盘工坊**」入口；
-- 首次点击或对话调用 `open_workbench` 时，MCP Server 自动探测本机 `:43120`，未运行时静默无黑窗按需拉起；
-- 支持「轻壳直控（走 `tools/call`）」与「完整三皮肤工坊」一键切换。
-
-### 3. Claude Code（壳 3）
-
-仓库内置 `.mcp.json` 与 `.claude-plugin/plugin.json`，直接打开目录即可识别，或全局注册：
-```bash
-claude mcp add heyang-pan-workbench -- node "/path/to/heyang-pan-workbench/bin/heyang-pan-mcp.mjs"
-```
-
-### 4. OpenAI Codex CLI（壳 3）
-
-在 `~/.codex/config.toml` 中添加：
-```toml
-[mcp_servers.heyang_pan_workbench]
-command = "node"
-args = ["/path/to/heyang-pan-workbench/bin/heyang-pan-mcp.mjs"]
-```
-Codex 会自动读取仓库内的 `AGENTS.md` 与 `SKILL.md`。
-
-### 5. Cursor / Windsurf / Cline / WorkBuddy（壳 3）
-
-在对应客户端的 MCP 配置文件中添加：
+若只做最小配置，也可在 `~/.gemini/config/plugins/heyang-pan-workbench/` 放入：
 ```json
 {
   "mcpServers": {
     "heyang-pan-workbench": {
       "command": "node",
-      "args": ["/path/to/heyang-pan-workbench/bin/heyang-pan-mcp.mjs"]
+      "args": ["${PLUGIN_ROOT}/bin/heyang-pan-mcp.mjs"],
+      "env": {
+        "PAN_HOST": "127.0.0.1",
+        "PAN_PORT": "43120",
+        "PAN_DATA_DIR": "${PLUGIN_DATA}"
+      }
     }
   }
 }
 ```
-如需以 Streamable HTTP 方式接入远程或隔离客户端，可运行：
-```bash
-node ./bin/heyang-pan-mcp.mjs --http --mcp-port 43121
-# 端点：http://127.0.0.1:43121/mcp
-```
+接入后效果：
+- Antigravity 侧边栏 `+` 菜单（`aux_pane`）与左侧全局导航（`global`）自动出现「**禾杨云盘工坊**」入口；
+- 首次点击或对话调用 `open_workbench` 时，MCP Server 自动探测本机 `:43120`，未运行时静默无黑窗按需拉起；
+- 支持「轻壳直控（走 `tools/call`）」与「完整三皮肤工坊」一键切换。
+
+### 3. Claude Code & Claude Desktop（壳 3）
+
+- **Claude Code（插件 / MCP 双模式）**：仓库内置 `.claude-plugin/plugin.json`（含 `assets/icon.png` 与 `skills/heyang-pan-workbench/`）及 `.mcp.json`（使用 `${CLAUDE_PLUGIN_ROOT}/bin/heyang-pan-mcp.mjs`，任意工作目录均可稳定启动）；也可一行命令全局注册：
+  ```bash
+  claude mcp add heyang-pan-workbench -- node "/path/to/heyang-pan-workbench/bin/heyang-pan-mcp.mjs"
+  ```
+- **Claude Desktop**：在 `claude_desktop_config.json` 中添加上述 `mcpServers` 配置即可启用 23 个云盘工具。
+
+### 4. OpenAI Codex CLI & ChatGPT 客户端（壳 3）
+
+- **Codex CLI / Codex App**：在 `~/.codex/config.toml` 中添加（所有工具均通过 OpenAI 严格 Function Calling JSON Schema 校验）：
+  ```toml
+  [mcp_servers.heyang_pan_workbench]
+  command = "node"
+  args = ["/path/to/heyang-pan-workbench/bin/heyang-pan-mcp.mjs"]
+
+  [mcp_servers.heyang_pan_workbench.env]
+  PAN_HOST = "127.0.0.1"
+  PAN_PORT = "43120"
+  ```
+- **ChatGPT Desktop / Connectors（Streamable HTTP MCP）**：启动标准 Streamable HTTP 服务（支持 `POST/GET/DELETE /mcp`、`Mcp-Session-Id` 与 SSE 通道）：
+  ```bash
+  node ./bin/heyang-pan-mcp.mjs --http --mcp-port 43121
+  # 本地端点：http://127.0.0.1:43121/mcp（远程接入请配合 Caddy/Nginx HTTPS 反代）
+  ```
+
+### 5. WorkBuddy / Cursor / Windsurf / Cline（壳 3）
+
+- **WorkBuddy（`~/.workbuddy/mcp.json`）**：同时支持 Stdio 与 `streamableHttp` 两种接入方式：
+  ```json
+  {
+    "mcpServers": {
+      "heyang-pan-workbench": {
+        "command": "node",
+        "args": ["/path/to/heyang-pan-workbench/bin/heyang-pan-mcp.mjs"],
+        "env": { "PAN_HOST": "127.0.0.1", "PAN_PORT": "43120" },
+        "disabled": false
+      }
+    }
+  }
+  ```
+  或使用 Streamable HTTP 模式：
+  ```json
+  {
+    "mcpServers": {
+      "heyang-pan-workbench": {
+        "type": "streamableHttp",
+        "url": "http://127.0.0.1:43121/mcp",
+        "timeout": 30000,
+        "disabled": false
+      }
+    }
+  }
+  ```
 
 ### 6. OpenClaw / 通用 Agent Skill（壳 3）
 

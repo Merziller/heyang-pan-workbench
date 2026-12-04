@@ -23,6 +23,8 @@ const VIDEO_EXTS = new Set(['.mp4', '.mkv', '.mov', '.avi', '.flv', '.ts', '.m4v
 const PPT_EXTS = new Set(['.ppt', '.pptx', '.key']);
 const DOC_EXTS = new Set(['.pdf', '.doc', '.docx', '.xls', '.xlsx', '.txt', '.md', '.epub', '.csv']);
 const ARCHIVE_EXTS = new Set(['.zip', '.7z', '.rar', '.tar', '.gz', '.tgz']);
+const IMAGE_EXTS = new Set(['.jpg', '.jpeg', '.png', '.gif', '.webp', '.bmp', '.svg', '.heic', '.heif', '.avif', '.ico', '.tif', '.tiff', '.raw', '.cr2', '.nef', '.dng']);
+const AUDIO_EXTS = new Set(['.mp3', '.flac', '.wav', '.aac', '.m4a', '.ogg', '.opus', '.wma', '.ape', '.alac', '.aiff', '.mid', '.midi']);
 const TOOLKIT_EXTS = new Set(['.js', '.mjs', '.ts', '.py', '.sh', '.json', '.yml', '.yaml', '.psd', '.ai', '.sketch', '.fig', '.ttf', '.otf', '.cube']);
 
 /** 下载中临时/半成品后缀列表（防删半成品铁律） */
@@ -276,7 +278,29 @@ export function checkLocalTargetStability(targetPath, { stableSeconds = 10, prev
 }
 
 /**
- * 执行带四道防误删门禁的本地源文件安全删除（并可选清理空目录）。
+ * 铁律 5：检测目标待删路径是否与其他进行中/排队中任务存在同目录或父子目录重叠（并发防误删锁）。
+ */
+export function findConflictingActiveTaskPath(targetPath, activeTaskPaths = []) {
+  if (!targetPath || !Array.isArray(activeTaskPaths) || activeTaskPaths.length === 0) return null;
+  const resolvedTarget = path.resolve(String(targetPath));
+  for (const entry of activeTaskPaths) {
+    const rawPath = typeof entry === 'string' ? entry : String(entry?.path || entry?.dirPath || entry?.localPath || '').trim();
+    if (!rawPath) continue;
+    const otherResolved = path.resolve(rawPath);
+    if (isSameOrChildPath(resolvedTarget, otherResolved) || isSameOrChildPath(otherResolved, resolvedTarget)) {
+      return {
+        taskId: typeof entry === 'object' ? String(entry?.taskId || entry?.id || '') : '',
+        title: typeof entry === 'object' ? String(entry?.title || '') : '',
+        status: typeof entry === 'object' ? String(entry?.status || 'running') : 'running',
+        path: otherResolved,
+      };
+    }
+  }
+  return null;
+}
+
+/**
+ * 执行带五道防误删门禁的本地源文件安全删除（默认关闭 / 静默稳定期 / 全目标回执 / 系统目录保护 / 并发任务锁）。
  */
 export function safeDeleteVerifiedLocalSource({
   targetPath,
@@ -288,6 +312,7 @@ export function safeDeleteVerifiedLocalSource({
   stopCleanupAtDir = '',
   protectedRoots = [],
   extraArtifactsToDelete = [],
+  activeTaskPaths = [],
 } = {}) {
   // 铁律 1：默认关闭，未显式开启绝不删除
   if (enabled !== true) {
@@ -298,6 +323,19 @@ export function safeDeleteVerifiedLocalSource({
   const pathGuard = assertSafeLocalDeleteTarget(targetPath, { protectedRoots });
   if (!pathGuard.safe) {
     return { deleted: false, reclaimedBytes: 0, code: pathGuard.code, message: pathGuard.message };
+  }
+
+  // 铁律 5：并发任务锁 — 若存在其他进行中/排队中任务正读写同一目录或其父子目录，硬拦截删源防止中断其他上传
+  const concurrentConflict = findConflictingActiveTaskPath(pathGuard.resolvedPath, activeTaskPaths);
+  if (concurrentConflict) {
+    return {
+      deleted: false,
+      reclaimedBytes: 0,
+      code: 'CONCURRENT_TASK_ACTIVE',
+      conflictingTaskId: concurrentConflict.taskId,
+      conflictingPath: concurrentConflict.path,
+      message: '检测到另一进行中任务正在使用同一本地目录，已自动暂缓删源防止中断其他上传',
+    };
   }
 
   // 铁律 3：全目标上传回执 100% 校验门禁
@@ -472,6 +510,110 @@ function crc32Buffer(buf) {
   return (crc ^ 0xffffffff) >>> 0;
 }
 
+const CATEGORY_DEFAULT_FOLDER = Object.freeze({
+  video_series: '视频合集',
+  ppt: 'PPT模板',
+  courseware: '教学课件',
+  document: '文档资料',
+  toolkit: '工具软件',
+  archive: '压缩归档',
+  image: '图片素材',
+  audio: '音频资料',
+  other: '通用资料',
+});
+
+/** 从单文件名或剧集名智能剥离集数/分辨率后缀，提取公共系列主标题（供热文件夹归类与云盘智能整理共用） */
+export function extractSeriesBaseName(rawName = '', { isDir = false } = {}) {
+  let name = String(rawName || '').trim();
+  if (!name) return '';
+  if (!isDir) {
+    const ext = path.extname(name);
+    if (ext && ext.length <= 12) name = name.slice(0, -ext.length);
+  }
+  // 去掉常见压制/画质括号噪声
+  name = name
+    .replace(/[\[【(（]\s*(?:4K|8K|2160P|1080P|720P|HDR|HEVC|H\.?26[45]|WEB-?DL|BluRay|BD|HD|国语|中字|双语|字幕|完结|全集|无删减|高清|超清)\s*[\]】)）]/gi, ' ')
+    .replace(/\b(?:4K|8K|2160P|1080P|720P|WEB-?DL|BluRay|HEVC|H\.?26[45]|AAC|FLAC)\b/gi, ' ')
+    .trim();
+
+  // 剥离尾部常见分集/分讲/分节序号
+  const epPatterns = [
+    /[\s._\-·•]*第\s*\d{1,4}\s*[集话期讲章节回课部季卷].*$/i,
+    /[\s._\-·•]*S\d{1,2}\s*[._\-]?\s*E\d{1,4}.*$/i,
+    /[\s._\-·•]*(?:EP|E|Part|Ch|Chapter|Lesson|Vol|Lecture|P)\s*[._\-]?\s*\d{1,4}(?:[\s._\-].*)?$/i,
+    /[\s._\-·•]+(?:上|中|下|前篇|后篇|番外|先导片|预告|花絮)$/i,
+    /[\s._\-·•]+\d{1,4}$/,
+    /\s*[(\[【（]\s*\d{1,4}\s*[)\]】）]$/,
+  ];
+  let stripped = name;
+  let matchedEpisode = false;
+  for (let round = 0; round < 3; round++) {
+    let changed = false;
+    for (const re of epPatterns) {
+      const next = stripped.replace(re, '').trim();
+      if (next && next !== stripped) {
+        stripped = next;
+        matchedEpisode = true;
+        changed = true;
+      }
+    }
+    if (!changed) break;
+  }
+
+  stripped = stripped.replace(/[\s._\-·•【】\[\]()（）]+$/g, '').replace(/^[\s._\-·•]+/g, '').trim();
+  if (!matchedEpisode) return '';
+  if (stripped.length < 2 || /^\d+$/.test(stripped)) return '';
+  return stripped.slice(0, 80);
+}
+
+/**
+ * 热文件夹智能归档目录名推导：
+ * 1. 若位于 hotFolderRoot/<子目录>/... 下，直接复用顶级子目录名（如「凡人修仙传」）；
+ * 2. 若散落在热文件夹根目录且带分集特征，自动剥离集数归入系列主标题文件夹；
+ * 3. 若本身是目录直接取目录名；否则回退到品类中文目录（如「视频合集」/「文档资料」）。
+ */
+export function inferArchiveFolderName(filePath = '', hotFolderRoot = '') {
+  const cleanTarget = String(filePath || '').trim();
+  if (!cleanTarget) return '通用资料';
+  const sanitizeSeg = (s) =>
+    String(s || '')
+      .replace(/[<>:"/\\|?*\x00-\x1f]/g, '_')
+      .trim()
+      .slice(0, 80);
+
+  let isDir = false;
+  try {
+    if (fs.existsSync(cleanTarget)) isDir = fs.statSync(cleanTarget).isDirectory();
+  } catch {
+    isDir = false;
+  }
+
+  const cleanRoot = String(hotFolderRoot || '').trim();
+  if (cleanRoot) {
+    const rel = path.relative(path.resolve(cleanRoot), path.resolve(cleanTarget));
+    if (rel && !rel.startsWith('..') && !path.isAbsolute(rel)) {
+      const segs = rel.split(/[\\/]+/).filter(Boolean);
+      if (segs.length >= 2) {
+        const topDir = sanitizeSeg(segs[0]);
+        if (topDir) return topDir;
+      }
+      if (segs.length === 1 && isDir) {
+        const selfDir = sanitizeSeg(segs[0]);
+        if (selfDir) return selfDir;
+      }
+    }
+  }
+
+  const baseName = path.basename(cleanTarget);
+  if (isDir) {
+    return sanitizeSeg(baseName) || '通用资料';
+  }
+  const series = extractSeriesBaseName(baseName, { isDir: false });
+  if (series) return sanitizeSeg(series);
+  const cat = classifyFileCategory(cleanTarget);
+  return CATEGORY_DEFAULT_FOLDER[cat] || '通用资料';
+}
+
 /** 分类单个文件所属品类 */
 export function classifyFileCategory(filePath) {
   const name = path.basename(String(filePath || ''));
@@ -479,6 +621,8 @@ export function classifyFileCategory(filePath) {
   if (PPT_EXTS.has(ext)) return 'ppt';
   if (VIDEO_EXTS.has(ext)) return 'video_series';
   if (ARCHIVE_EXTS.has(ext)) return 'archive';
+  if (IMAGE_EXTS.has(ext)) return 'image';
+  if (AUDIO_EXTS.has(ext)) return 'audio';
   if (/(课件|教案|讲义|习题|试卷|真题|教材)/i.test(name)) return 'courseware';
   if (DOC_EXTS.has(ext)) return 'document';
   if (TOOLKIT_EXTS.has(ext)) return 'toolkit';
@@ -501,6 +645,8 @@ export function scanLocalTarget(targetPath, { extraAdPatterns = [], maxFiles = 5
     toolkit: 0,
     video_series: 0,
     archive: 0,
+    image: 0,
+    audio: 0,
     other: 0,
   };
   const videosByDir = new Map();
@@ -645,7 +791,7 @@ export function cleanLocalAdFiles({ targetPath, files = null, mode = 'quarantine
 /**
  * 纯原生 Node.js 标准 ZIP 归档器（Deflate + UTF-8 文件名 + CRC32，零外部依赖）。
  */
-export function createZipArchive({ sourcePath, outputZipPath = '', excludeAdFiles = true, extraAdPatterns = [] } = {}) {
+export function createZipArchive({ sourcePath, outputZipPath = '', excludeAdFiles = true, extraAdPatterns = [], extraEntries = [] } = {}) {
   const resolvedSrc = path.resolve(String(sourcePath || '').trim());
   if (!resolvedSrc || !fs.existsSync(resolvedSrc)) {
     throw new Error(`打包源路径不存在: ${sourcePath}`);
@@ -657,8 +803,25 @@ export function createZipArchive({ sourcePath, outputZipPath = '', excludeAdFile
   fs.mkdirSync(path.dirname(outPath), { recursive: true });
 
   const entries = [];
+  const usedZipNames = new Set();
+
+  // 优先附加用户显式指定的可控品牌配套件条目（豁免第三方去广告过滤，不修改原始源目录）
+  for (const extra of Array.isArray(extraEntries) ? extraEntries : []) {
+    if (!extra || !extra.fullPath || !extra.zipName) continue;
+    const extraFull = path.resolve(String(extra.fullPath));
+    const cleanZipName = String(extra.zipName).replace(/\\/g, '/').replace(/^\/+/, '').trim();
+    if (!cleanZipName || !fs.existsSync(extraFull) || !fs.statSync(extraFull).isFile()) continue;
+    if (usedZipNames.has(cleanZipName.toLowerCase())) continue;
+    usedZipNames.add(cleanZipName.toLowerCase());
+    entries.push({ fullPath: extraFull, zipName: cleanZipName });
+  }
+
   if (srcStat.isFile()) {
-    entries.push({ fullPath: resolvedSrc, zipName: path.basename(resolvedSrc) });
+    const baseName = path.basename(resolvedSrc);
+    if (!usedZipNames.has(baseName.toLowerCase())) {
+      usedZipNames.add(baseName.toLowerCase());
+      entries.push({ fullPath: resolvedSrc, zipName: baseName });
+    }
   } else {
     const walk = (dir) => {
       for (const ent of fs.readdirSync(dir, { withFileTypes: true })) {
@@ -669,6 +832,8 @@ export function createZipArchive({ sourcePath, outputZipPath = '', excludeAdFile
         else if (ent.isFile()) {
           if (excludeAdFiles && isCloudAdFileName(ent.name, extraAdPatterns)) continue;
           const rel = path.relative(resolvedSrc, full).replace(/\\/g, '/');
+          if (usedZipNames.has(rel.toLowerCase())) continue;
+          usedZipNames.add(rel.toLowerCase());
           entries.push({ fullPath: full, zipName: rel });
         }
       }

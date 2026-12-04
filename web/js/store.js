@@ -46,6 +46,8 @@ export const state = {
   tasks: [],
   poolOverview: null,
   agentConfig: null,
+  brandKit: null,
+  pushTargets: null,
   stageCompact: LS.get('heyang-pan.stageCompact', '0') === '1',
   cockpitOpen: LS.get('heyang-pan.cockpitOpen', '1') !== '0',
   cockpitFull: false,

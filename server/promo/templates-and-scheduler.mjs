@@ -1,0 +1,825 @@
+/**
+ * Copyright (c) 2026 绍兴市柯桥区禾杨智绘软件开发工作室（禾杨智绘） & Merziller（子墨）
+ * 微信：Merziller | QQ：1411574209 | 邮箱：k26789228@gmail.com
+ *
+ * 【7 大平台高定排版模板工坊 & 合规群机器人定时推送队列 (server/promo/templates-and-scheduler.mjs)】
+ * 1. 内置 7 大平台专属专业排版模板：QQ 群 / 百度贴吧 / 微博 / 知乎 / 腾讯频道 / B站 / 小红书；
+ *    支持自由开关与排序内容块、自动生成合规 #话题标签#、CRUD 自定义模板与实时渲染预览；
+ * 2. 合规群机器人定时推送队列：严禁模拟脚本刷第三方内容平台，仅支持标准合规机器人协议
+ *    （OneBot v11 / NapCat QQ 群机器人 HTTP API、企业微信群、钉钉群、飞书群），
+ *    带发送窗口、间隔轮播资料库合规公开条目、失败自动重试（最多 3 次）与持久化推送日志。
+ */
+import { createId, nowIso, safeJsonParse } from '../db/database.mjs';
+import { buildCredentialHint } from '../cloud/vault.mjs';
+import { getProviderMeta } from '../cloud/registry.mjs';
+import { defaultHttpClient, delay, readHttpResponse, sanitizeDiagnosticMessage, trimTrailingSlash } from '../cloud/base.mjs';
+import { computeDingtalkSign, computeFeishuSign } from '../notify/notifier.mjs';
+
+export const PROMO_PLATFORMS = Object.freeze([
+  { id: 'qq_group', name: 'QQ 群' },
+  { id: 'tieba', name: '百度贴吧' },
+  { id: 'weibo', name: '微博' },
+  { id: 'zhihu', name: '知乎' },
+  { id: 'qq_channel', name: '腾讯频道' },
+  { id: 'bilibili', name: 'B站' },
+  { id: 'xiaohongshu', name: '小红书' },
+]);
+
+export const AUTOPOST_BOT_PLATFORMS = Object.freeze([
+  { id: 'onebot_qq', name: 'OneBot v11 / NapCat QQ 群机器人' },
+  { id: 'wecom', name: '企业微信群机器人' },
+  { id: 'dingtalk', name: '钉钉群机器人' },
+  { id: 'feishu', name: '飞书群机器人' },
+]);
+
+const CATEGORY_HASHTAGS = Object.freeze({
+  courseware: ['学习课件', '干货教程', '效率提升'],
+  ppt: ['PPT模板', '职场办公', '述职汇报'],
+  document: ['电子资料', '精选文档', '知识库'],
+  toolkit: ['效率工具', '开源工具包', '生产力'],
+  video_series: ['精选合集', '教程视频', '高清资料'],
+  archive: ['合集归档', '精选资料包'],
+  other: ['资料分享', '云盘精选'],
+});
+
+export const BUILTIN_PROMO_TEMPLATES = Object.freeze([
+  {
+    id: 'tpl_builtin_qq_group',
+    platform: 'qq_group',
+    name: 'QQ 群 · 紧凑高转化公告版',
+    linkStyle: 'compact',
+    hashtags: ['群内干货', '建议先转存'],
+    footerText: '提示：请先转存到个人网盘再打开，防原链失效。如需更多合集可在群内留言。',
+    blocks: [
+      { id: 'title', label: '资源标题', enabled: true },
+      { id: 'summary', label: '亮点简介', enabled: true },
+      { id: 'links', label: '多网盘链接区块', enabled: true },
+      { id: 'passcode_tip', label: '提取码核对提示', enabled: true },
+      { id: 'footer', label: '工作室引流尾注', enabled: true },
+      { id: 'catalog', label: '资源目录信息', enabled: false },
+      { id: 'hashtags', label: '话题标签', enabled: false },
+    ],
+  },
+  {
+    id: 'tpl_builtin_tieba',
+    platform: 'tieba',
+    name: '百度贴吧 · 防吞楼清晰分层版',
+    linkStyle: 'spaced',
+    hashtags: ['资料分享', '实用合集'],
+    footerText: '整理不易，先转存再查看，链接失效请楼中楼反馈补链。',
+    blocks: [
+      { id: 'title', label: '资源标题', enabled: true },
+      { id: 'summary', label: '亮点简介', enabled: true },
+      { id: 'catalog', label: '资源目录信息', enabled: true },
+      { id: 'links', label: '多网盘链接区块', enabled: true },
+      { id: 'passcode_tip', label: '提取码核对提示', enabled: true },
+      { id: 'footer', label: '工作室引流尾注', enabled: true },
+      { id: 'hashtags', label: '话题标签', enabled: false },
+    ],
+  },
+  {
+    id: 'tpl_builtin_weibo',
+    platform: 'weibo',
+    name: '微博 · 短平快话题分发版',
+    linkStyle: 'inline',
+    hashtags: ['效率资料', '网盘干货', '办公学习'],
+    footerText: '转评赞收藏防走丢，先转存网盘慢慢看。',
+    blocks: [
+      { id: 'hashtags', label: '话题标签', enabled: true },
+      { id: 'title', label: '资源标题', enabled: true },
+      { id: 'summary', label: '亮点简介', enabled: true },
+      { id: 'links', label: '多网盘链接区块', enabled: true },
+      { id: 'footer', label: '工作室引流尾注', enabled: true },
+      { id: 'catalog', label: '资源目录信息', enabled: false },
+      { id: 'passcode_tip', label: '提取码核对提示', enabled: false },
+    ],
+  },
+  {
+    id: 'tpl_builtin_zhihu',
+    platform: 'zhihu',
+    name: '知乎 · 专业结构化知识卡片版',
+    linkStyle: 'markdown',
+    hashtags: ['知识管理', '效率工具', '学习资料'],
+    footerText: '以上资料均已人工核验目录结构与多盘备份，建议转存后系统化归档。',
+    blocks: [
+      { id: 'title', label: '资源标题', enabled: true },
+      { id: 'summary', label: '亮点简介', enabled: true },
+      { id: 'catalog', label: '资源目录信息', enabled: true },
+      { id: 'links', label: '多网盘链接区块', enabled: true },
+      { id: 'passcode_tip', label: '提取码核对提示', enabled: true },
+      { id: 'footer', label: '工作室引流尾注', enabled: true },
+      { id: 'hashtags', label: '话题标签', enabled: true },
+    ],
+  },
+  {
+    id: 'tpl_builtin_qq_channel',
+    platform: 'qq_channel',
+    name: '腾讯频道 · Markdown 精华帖版',
+    linkStyle: 'markdown',
+    hashtags: ['频道精华', '多盘同步'],
+    footerText: '本帖由禾杨云盘工坊多盘同步归档，点击任意网盘通道均可获取。',
+    blocks: [
+      { id: 'title', label: '资源标题', enabled: true },
+      { id: 'summary', label: '亮点简介', enabled: true },
+      { id: 'catalog', label: '资源目录信息', enabled: true },
+      { id: 'links', label: '多网盘链接区块', enabled: true },
+      { id: 'hashtags', label: '话题标签', enabled: true },
+      { id: 'footer', label: '工作室引流尾注', enabled: true },
+      { id: 'passcode_tip', label: '提取码核对提示', enabled: false },
+    ],
+  },
+  {
+    id: 'tpl_builtin_bilibili',
+    platform: 'bilibili',
+    name: 'B站 · 视频简介与置顶评论版',
+    linkStyle: 'bullet',
+    hashtags: ['学习资料', '实用工具', '效率干货'],
+    footerText: '本期配套课件与工具已整理在上方网盘，一键三连支持持续更新！',
+    blocks: [
+      { id: 'title', label: '资源标题', enabled: true },
+      { id: 'catalog', label: '资源目录信息', enabled: true },
+      { id: 'links', label: '多网盘链接区块', enabled: true },
+      { id: 'passcode_tip', label: '提取码核对提示', enabled: true },
+      { id: 'footer', label: '工作室引流尾注', enabled: true },
+      { id: 'hashtags', label: '话题标签', enabled: true },
+      { id: 'summary', label: '亮点简介', enabled: false },
+    ],
+  },
+  {
+    id: 'tpl_builtin_xiaohongshu',
+    platform: 'xiaohongshu',
+    name: '小红书 · 清晰分点种草笔记版',
+    linkStyle: 'card',
+    hashtags: ['学习干货', '职场办公', '效率神器', '宝藏资料'],
+    footerText: '已整理好全套高清目录，需要的小伙伴记得先收藏防迷路。',
+    blocks: [
+      { id: 'title', label: '资源标题', enabled: true },
+      { id: 'summary', label: '亮点简介', enabled: true },
+      { id: 'catalog', label: '资源目录信息', enabled: true },
+      { id: 'links', label: '多网盘链接区块', enabled: true },
+      { id: 'footer', label: '工作室引流尾注', enabled: true },
+      { id: 'hashtags', label: '话题标签', enabled: true },
+      { id: 'passcode_tip', label: '提取码核对提示', enabled: false },
+    ],
+  },
+]);
+
+function formatSizeReadable(bytes = 0) {
+  const n = Number(bytes || 0);
+  if (n <= 0) return '';
+  if (n >= 1024 ** 3) return `${(n / 1024 ** 3).toFixed(2)} GB`;
+  if (n >= 1024 ** 2) return `${(n / 1024 ** 2).toFixed(1)} MB`;
+  if (n >= 1024) return `${(n / 1024).toFixed(1)} KB`;
+  return `${n} B`;
+}
+
+function normalizeHashtagList(raw = []) {
+  const arr = Array.isArray(raw)
+    ? raw
+    : typeof raw === 'string'
+      ? raw.split(/[\r\n,，;\s]+/)
+      : [];
+  const out = [];
+  const seen = new Set();
+  for (const item of arr) {
+    const clean = String(item || '').replace(/^#+|#+$/g, '').trim();
+    if (!clean || seen.has(clean.toLowerCase())) continue;
+    seen.add(clean.toLowerCase());
+    out.push(clean);
+  }
+  return out;
+}
+
+export class PromoAndAutoPostManager {
+  constructor({ db, vault, library, eventBus = null, httpClient = null, startTimer = true } = {}) {
+    this.db = db;
+    this.vault = vault;
+    this.library = library;
+    this.eventBus = eventBus;
+    this.httpClient = typeof httpClient === 'function' ? httpClient : defaultHttpClient;
+    this._timer = null;
+
+    this._seedBuiltinTemplates();
+    if (startTimer) {
+      this._startSchedulerLoop();
+    }
+  }
+
+  _seedBuiltinTemplates() {
+    const stmt = this.db.db.prepare(
+      `INSERT OR IGNORE INTO promo_templates (
+        id, platform, name, is_builtin, blocks_json, hashtags_json, footer_text, link_style, created_at, updated_at
+      ) VALUES (?, ?, ?, 1, ?, ?, ?, ?, ?, ?)`
+    );
+    const ts = nowIso();
+    for (const tpl of BUILTIN_PROMO_TEMPLATES) {
+      stmt.run(
+        tpl.id,
+        tpl.platform,
+        tpl.name,
+        JSON.stringify(tpl.blocks),
+        JSON.stringify(tpl.hashtags),
+        tpl.footerText,
+        tpl.linkStyle,
+        ts,
+        ts
+      );
+    }
+  }
+
+  _serializeTemplate(row) {
+    if (!row) return null;
+    const plat = PROMO_PLATFORMS.find((p) => p.id === row.platform);
+    return {
+      id: row.id,
+      platform: row.platform,
+      platformName: plat?.name || row.platform,
+      name: row.name,
+      isBuiltin: Boolean(row.is_builtin),
+      blocks: safeJsonParse(row.blocks_json, []),
+      hashtags: safeJsonParse(row.hashtags_json, []),
+      footerText: row.footer_text || '',
+      linkStyle: row.link_style || 'bullet',
+      createdAt: row.created_at,
+      updatedAt: row.updated_at,
+    };
+  }
+
+  listTemplates({ platform = '' } = {}) {
+    let sql = 'SELECT * FROM promo_templates WHERE 1=1';
+    const params = [];
+    if (platform) {
+      sql += ' AND platform = ?';
+      params.push(String(platform).trim().toLowerCase());
+    }
+    sql += ' ORDER BY is_builtin DESC, created_at ASC';
+    const templates = this.db.db.prepare(sql).all(...params).map((r) => this._serializeTemplate(r));
+    return { ok: true, platforms: PROMO_PLATFORMS, templates, total: templates.length };
+  }
+
+  getTemplate(id) {
+    const row = this.db.db.prepare('SELECT * FROM promo_templates WHERE id = ?').get(String(id || '').trim());
+    return this._serializeTemplate(row);
+  }
+
+  createTemplate(input = {}) {
+    const platform = String(input.platform || 'qq_group').trim().toLowerCase();
+    const name = String(input.name || '').trim();
+    if (!name) throw new Error('模板名称 (name) 不能为空');
+    const id = createId('tpl');
+    const ts = nowIso();
+    const defaultBlocks = BUILTIN_PROMO_TEMPLATES.find((t) => t.platform === platform)?.blocks || BUILTIN_PROMO_TEMPLATES[0].blocks;
+    const blocks = Array.isArray(input.blocks) && input.blocks.length > 0 ? input.blocks : defaultBlocks;
+    const hashtags = normalizeHashtagList(input.hashtags || []);
+
+    this.db.db
+      .prepare(
+        `INSERT INTO promo_templates (
+          id, platform, name, is_builtin, blocks_json, hashtags_json, footer_text, link_style, created_at, updated_at
+        ) VALUES (?, ?, ?, 0, ?, ?, ?, ?, ?, ?)`
+      )
+      .run(
+        id,
+        platform,
+        name,
+        JSON.stringify(blocks),
+        JSON.stringify(hashtags),
+        String(input.footerText ?? input.footer_text ?? '').trim(),
+        String(input.linkStyle || input.link_style || 'bullet').trim(),
+        ts,
+        ts
+      );
+    return this.getTemplate(id);
+  }
+
+  updateTemplate(id, patch = {}) {
+    const existing = this.db.db.prepare('SELECT * FROM promo_templates WHERE id = ?').get(String(id || '').trim());
+    if (!existing) return null;
+    const nextName = patch.name !== undefined ? String(patch.name).trim() || existing.name : existing.name;
+    const nextPlatform = patch.platform !== undefined ? String(patch.platform).trim().toLowerCase() : existing.platform;
+    const nextBlocks = Array.isArray(patch.blocks) ? JSON.stringify(patch.blocks) : existing.blocks_json;
+    const nextTags = patch.hashtags !== undefined ? JSON.stringify(normalizeHashtagList(patch.hashtags)) : existing.hashtags_json;
+    const nextFooter = patch.footerText !== undefined ? String(patch.footerText) : existing.footer_text;
+    const nextLinkStyle = patch.linkStyle !== undefined ? String(patch.linkStyle) : existing.link_style;
+
+    this.db.db
+      .prepare(
+        `UPDATE promo_templates
+         SET platform = ?, name = ?, blocks_json = ?, hashtags_json = ?, footer_text = ?, link_style = ?, updated_at = ?
+         WHERE id = ?`
+      )
+      .run(nextPlatform, nextName, nextBlocks, nextTags, nextFooter, nextLinkStyle, nowIso(), existing.id);
+    return this.getTemplate(existing.id);
+  }
+
+  deleteTemplate(id) {
+    const existing = this.db.db.prepare('SELECT * FROM promo_templates WHERE id = ?').get(String(id || '').trim());
+    if (!existing) return { ok: false, status: 404, message: '模板不存在' };
+    if (existing.is_builtin) return { ok: false, status: 400, message: '内置平台模板不可删除，支持直接编辑定制' };
+    this.db.db.prepare('DELETE FROM promo_templates WHERE id = ?').run(existing.id);
+    return { ok: true, deletedId: existing.id };
+  }
+
+  /** 按选定平台模板与内容块顺序实时渲染多盘推广文案 */
+  renderPromo({ templateId = '', platform = '', itemIds = [], items: explicitItems = null, customTemplate = null, extraHashtags = [] } = {}) {
+    let tpl = customTemplate && typeof customTemplate === 'object' ? customTemplate : null;
+    if (!tpl && templateId) tpl = this.getTemplate(templateId);
+    if (!tpl && platform) {
+      const list = this.listTemplates({ platform }).templates;
+      tpl = list[0] || null;
+    }
+    if (!tpl) tpl = this.listTemplates().templates[0];
+
+    let items = [];
+    if (Array.isArray(explicitItems) && explicitItems.length > 0) {
+      items = explicitItems;
+    } else {
+      const all = this.library.listItems({ limit: 200 }).items;
+      if (Array.isArray(itemIds) && itemIds.length > 0) {
+        const allow = new Set(itemIds);
+        items = all.filter((i) => allow.has(i.id));
+      } else {
+        items = all.slice(0, 5);
+      }
+    }
+
+    const blocks = Array.isArray(tpl.blocks) ? tpl.blocks.filter((b) => b && b.enabled !== false) : [];
+    const baseTags = normalizeHashtagList([...(tpl.hashtags || []), ...(extraHashtags || [])]);
+    const platId = tpl.platform || platform || 'qq_group';
+    const linkStyle = tpl.linkStyle || 'bullet';
+
+    const renderedItems = items.map((item, idx) => {
+      const activeLinks = (item.links || []).filter((l) => l.status !== 'dead' && !l.isVoid && l.status !== 'saved_no_share' && Boolean(String(l.shareUrl || '').trim()));
+      const parts = [];
+      const passcodes = activeLinks.filter((l) => l.passcode).map((l) => `${getProviderMeta(l.provider)?.name || l.provider}: ${l.passcode}`);
+      const autoTags = normalizeHashtagList([
+        ...baseTags,
+        ...(item.tags || []),
+        ...(CATEGORY_HASHTAGS[item.category] || CATEGORY_HASHTAGS.other),
+      ]).slice(0, 6);
+
+      for (const blk of blocks) {
+        if (blk.id === 'title') {
+          if (platId === 'zhihu' || platId === 'qq_channel') {
+            parts.push(`### ${items.length > 1 ? `${idx + 1}. ` : ''}${item.title}`);
+          } else if (platId === 'xiaohongshu') {
+            parts.push(`【${item.title}】`);
+          } else {
+            parts.push(`${items.length > 1 ? `${idx + 1}. ` : ''}【${item.title}】`);
+          }
+        } else if (blk.id === 'summary') {
+          const fallbackHook =
+            item.summary ||
+            (platId === 'xiaohongshu'
+              ? '强烈建议先收藏！全套高清整理归档、已去广告清洗，多网盘高速通道直接领~'
+              : platId === 'zhihu'
+                ? '已系统整理目录结构并同步多网盘容灾备份，建议转存后按章节高效查阅。'
+                : '高清完整归档，已清洗杂乱广告文件，多网盘高速直达，建议先一键转存防失效！');
+          parts.push(platId === 'zhihu' ? `> ${fallbackHook}` : fallbackHook);
+        } else if (blk.id === 'catalog') {
+          const metaParts = [];
+          if (item.fileCount) metaParts.push(`内含 ${item.fileCount} 项文件`);
+          if (item.sizeBytes) metaParts.push(`总大小 ${formatSizeReadable(item.sizeBytes)}`);
+          if (item.aliases?.length) metaParts.push(`别名：${item.aliases.join(' / ')}`);
+          if (metaParts.length > 0) {
+            parts.push(`▸ 资源规格：${metaParts.join(' ｜ ')}`);
+          }
+        } else if (blk.id === 'links') {
+          if (activeLinks.length === 0) {
+            parts.push('· 暂无可用分享链接');
+          } else {
+            const lines = activeLinks.map((l) => {
+              const pname = getProviderMeta(l.provider)?.name || l.provider;
+              const pwdPart = l.passcode ? `（提取码：${l.passcode}）` : '';
+              if (linkStyle === 'markdown') return `- **${pname}**：${l.shareUrl} ${pwdPart}`.trim();
+              if (linkStyle === 'spaced') return `[${pname}]\n${l.shareUrl}${pwdPart ? `\n提取码：${l.passcode}` : ''}`;
+              if (linkStyle === 'inline') return `${pname} ${l.shareUrl}${pwdPart}`;
+              if (linkStyle === 'card') return `▸ ${pname}通道：${l.shareUrl}${pwdPart}`;
+              return `· ${pname}：${l.shareUrl}${pwdPart}`;
+            });
+            parts.push(lines.join('\n'));
+          }
+        } else if (blk.id === 'passcode_tip' && passcodes.length > 0) {
+          parts.push(`提取码速查：${passcodes.join(' ｜ ')}`);
+        } else if (blk.id === 'hashtags' && autoTags.length > 0) {
+          const formattedTags =
+            platId === 'weibo'
+              ? autoTags.map((t) => `#${t}#`).join(' ')
+              : autoTags.map((t) => `#${t}`).join(' ');
+          parts.push(formattedTags);
+        } else if (blk.id === 'footer' && tpl.footerText) {
+          parts.push(tpl.footerText);
+        }
+      }
+      return parts.filter(Boolean).join('\n');
+    });
+
+    const text = renderedItems.join('\n\n────────────────\n\n');
+    return {
+      ok: true,
+      templateId: tpl.id || '',
+      platform: platId,
+      platformName: PROMO_PLATFORMS.find((p) => p.id === platId)?.name || platId,
+      itemCount: items.length,
+      text,
+    };
+  }
+
+  // ==================== 合规群机器人定时推送队列 ====================
+
+  _serializeAutoPostTask(row) {
+    if (!row) return null;
+    const plat = AUTOPOST_BOT_PLATFORMS.find((p) => p.id === row.platform);
+    return {
+      id: row.id,
+      name: row.name,
+      enabled: Boolean(row.enabled),
+      platform: row.platform,
+      platformName: plat?.name || row.platform,
+      targetId: row.target_id || '',
+      hasEndpoint: Boolean(row.endpoint_enc),
+      endpointHint: row.endpoint_hint || '',
+      hasSecret: Boolean(row.secret_enc),
+      secretHint: row.secret_hint || '',
+      templateId: row.template_id || '',
+      intervalMinutes: Number(row.interval_minutes || 60),
+      activeHoursStart: Number(row.active_hours_start ?? 9),
+      activeHoursEnd: Number(row.active_hours_end ?? 22),
+      categoryFilter: row.category_filter || 'all',
+      lastItemId: row.last_item_id || '',
+      lastRunAt: row.last_run_at || null,
+      nextRunAt: row.next_run_at || null,
+      retryCount: Number(row.retry_count || 0),
+      lastStatus: row.last_status || 'idle',
+      lastError: row.last_error || '',
+      createdAt: row.created_at,
+      updatedAt: row.updated_at,
+    };
+  }
+
+  listAutoPostTasks() {
+    const rows = this.db.db.prepare('SELECT * FROM autopost_tasks ORDER BY created_at DESC').all();
+    return {
+      ok: true,
+      supportedPlatforms: AUTOPOST_BOT_PLATFORMS,
+      tasks: rows.map((r) => this._serializeAutoPostTask(r)),
+      total: rows.length,
+    };
+  }
+
+  createAutoPostTask(input = {}) {
+    const platform = String(input.platform || 'wecom').trim().toLowerCase();
+    if (!AUTOPOST_BOT_PLATFORMS.some((p) => p.id === platform)) {
+      throw new Error(`合规策略：仅支持标准群机器人协议 (${AUTOPOST_BOT_PLATFORMS.map((p) => p.id).join(' | ')})，严禁模拟脚本发帖`);
+    }
+    const name = String(input.name || '').trim();
+    if (!name) throw new Error('推送任务名称 (name) 不能为空');
+
+    const endpointRaw = String(input.endpoint || input.webhookUrl || '').trim();
+    const secretRaw = String(input.secret || input.token || '').trim();
+    const interval = Math.max(5, Math.min(1440, Number(input.intervalMinutes || 60)));
+    const id = createId('apt');
+    const ts = nowIso();
+    const nextRunAt = input.enabled ? new Date(Date.now() + interval * 60 * 1000).toISOString() : null;
+
+    this.db.db
+      .prepare(
+        `INSERT INTO autopost_tasks (
+          id, name, enabled, platform, target_id, endpoint_enc, endpoint_hint, secret_enc, secret_hint,
+          template_id, interval_minutes, active_hours_start, active_hours_end, category_filter,
+          next_run_at, created_at, updated_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+      )
+      .run(
+        id,
+        name,
+        input.enabled ? 1 : 0,
+        platform,
+        String(input.targetId || input.groupId || '').trim(),
+        endpointRaw ? this.vault.encrypt(endpointRaw) : '',
+        endpointRaw ? buildCredentialHint(endpointRaw) : '',
+        secretRaw ? this.vault.encrypt(secretRaw) : '',
+        secretRaw ? buildCredentialHint(secretRaw) : '',
+        String(input.templateId || 'tpl_builtin_qq_group').trim(),
+        interval,
+        Math.max(0, Math.min(23, Number(input.activeHoursStart ?? 9))),
+        Math.max(0, Math.min(23, Number(input.activeHoursEnd ?? 22))),
+        String(input.categoryFilter || 'all').trim(),
+        nextRunAt,
+        ts,
+        ts
+      );
+
+    this.db.logAudit({ actor: 'user', action: 'autopost.task.create', target: id, detail: { name, platform } });
+    return this._serializeAutoPostTask(this.db.db.prepare('SELECT * FROM autopost_tasks WHERE id = ?').get(id));
+  }
+
+  updateAutoPostTask(id, patch = {}) {
+    const row = this.db.db.prepare('SELECT * FROM autopost_tasks WHERE id = ?').get(String(id || '').trim());
+    if (!row) return null;
+
+    const platform = patch.platform ? String(patch.platform).trim().toLowerCase() : row.platform;
+    if (!AUTOPOST_BOT_PLATFORMS.some((p) => p.id === platform)) {
+      throw new Error(`不支持的推送机器人协议: ${platform}`);
+    }
+
+    let endpointEnc = row.endpoint_enc;
+    let endpointHint = row.endpoint_hint;
+    if (patch.endpoint !== undefined || patch.webhookUrl !== undefined) {
+      const raw = String(patch.endpoint ?? patch.webhookUrl ?? '').trim();
+      endpointEnc = raw ? this.vault.encrypt(raw) : '';
+      endpointHint = raw ? buildCredentialHint(raw) : '';
+    }
+
+    let secretEnc = row.secret_enc;
+    let secretHint = row.secret_hint;
+    if (patch.secret !== undefined || patch.token !== undefined) {
+      const raw = String(patch.secret ?? patch.token ?? '').trim();
+      secretEnc = raw ? this.vault.encrypt(raw) : '';
+      secretHint = raw ? buildCredentialHint(raw) : '';
+    }
+
+    const enabled = patch.enabled !== undefined ? (patch.enabled ? 1 : 0) : row.enabled;
+    const interval = patch.intervalMinutes !== undefined ? Math.max(5, Math.min(1440, Number(patch.intervalMinutes))) : row.interval_minutes;
+    const nextRunAt = enabled ? row.next_run_at || new Date(Date.now() + interval * 60 * 1000).toISOString() : null;
+
+    this.db.db
+      .prepare(
+        `UPDATE autopost_tasks
+         SET name = ?, enabled = ?, platform = ?, target_id = ?, endpoint_enc = ?, endpoint_hint = ?,
+             secret_enc = ?, secret_hint = ?, template_id = ?, interval_minutes = ?,
+             active_hours_start = ?, active_hours_end = ?, category_filter = ?, next_run_at = ?, updated_at = ?
+         WHERE id = ?`
+      )
+      .run(
+        patch.name !== undefined ? String(patch.name).trim() || row.name : row.name,
+        enabled,
+        platform,
+        patch.targetId !== undefined ? String(patch.targetId).trim() : row.target_id,
+        endpointEnc,
+        endpointHint,
+        secretEnc,
+        secretHint,
+        patch.templateId !== undefined ? String(patch.templateId).trim() : row.template_id,
+        interval,
+        patch.activeHoursStart !== undefined ? Math.max(0, Math.min(23, Number(patch.activeHoursStart))) : row.active_hours_start,
+        patch.activeHoursEnd !== undefined ? Math.max(0, Math.min(23, Number(patch.activeHoursEnd))) : row.active_hours_end,
+        patch.categoryFilter !== undefined ? String(patch.categoryFilter).trim() : row.category_filter,
+        nextRunAt,
+        nowIso(),
+        row.id
+      );
+
+    return this._serializeAutoPostTask(this.db.db.prepare('SELECT * FROM autopost_tasks WHERE id = ?').get(row.id));
+  }
+
+  deleteAutoPostTask(id) {
+    const row = this.db.db.prepare('SELECT id FROM autopost_tasks WHERE id = ?').get(String(id || '').trim());
+    if (!row) return false;
+    this.db.db.prepare('DELETE FROM autopost_tasks WHERE id = ?').run(row.id);
+    return true;
+  }
+
+  listAutoPostLogs({ taskId = '', limit = 50 } = {}) {
+    let sql = 'SELECT * FROM autopost_logs WHERE 1=1';
+    const params = [];
+    if (taskId) {
+      sql += ' AND task_id = ?';
+      params.push(String(taskId).trim());
+    }
+    sql += ' ORDER BY created_at DESC LIMIT ?';
+    params.push(Math.max(1, Math.min(100, Number(limit || 50))));
+    const rows = this.db.db.prepare(sql).all(...params);
+    return {
+      ok: true,
+      total: rows.length,
+      logs: rows.map((r) => ({
+        id: r.id,
+        taskId: r.task_id,
+        taskName: r.task_name,
+        platform: r.platform,
+        itemId: r.item_id,
+        itemTitle: r.item_title,
+        status: r.status,
+        attempts: Number(r.attempts || 1),
+        httpStatus: Number(r.http_status || 0),
+        error: r.error || '',
+        previewText: r.preview_text || '',
+        createdAt: r.created_at,
+      })),
+    };
+  }
+
+  _pickNextLibraryItem(row, explicitItemId = '') {
+    if (explicitItemId) {
+      return this.library.getItem(explicitItemId);
+    }
+    const all = this.library.listItems({ category: row.category_filter || 'all', limit: 200 }).items;
+    const candidates = all.filter((it) => it.links.some((l) => l.status !== 'dead' && !l.isVoid));
+    if (candidates.length === 0) return null;
+    if (!row.last_item_id) return candidates[0];
+    const idx = candidates.findIndex((c) => c.id === row.last_item_id);
+    return candidates[(idx + 1) % candidates.length];
+  }
+
+  async _sendToBotProtocol(row, text) {
+    const endpoint = row.endpoint_enc ? String(this.vault.decrypt(row.endpoint_enc) || '').trim() : '';
+    const secret = row.secret_enc ? String(this.vault.decrypt(row.secret_enc) || '').trim() : '';
+    if (!endpoint) {
+      throw new Error('未配置群机器人 Webhook / OneBot HTTP API 地址');
+    }
+
+    if (row.platform === 'onebot_qq') {
+      const targetIds = String(row.target_id || '')
+        .split(/[,，;\s]+/)
+        .map((s) => s.trim())
+        .filter(Boolean);
+      if (targetIds.length === 0) throw new Error('OneBot / NapCat 必须指定至少一个目标 QQ 群号 (targetId)');
+      const apiUrl = `${trimTrailingSlash(endpoint)}/send_group_msg`;
+      const headers = {
+        'Content-Type': 'application/json; charset=utf-8',
+        ...(secret ? { Authorization: /^Bearer\s+/i.test(secret) ? secret : `Bearer ${secret}` } : {}),
+      };
+      let lastStatus = 200;
+      for (const gid of targetIds) {
+        const raw = await this.httpClient(apiUrl, {
+          method: 'POST',
+          headers,
+          body: JSON.stringify({ group_id: /^\d+$/.test(gid) ? Number(gid) : gid, message: text }),
+          timeoutMs: 12000,
+        });
+        const parsed = await readHttpResponse(raw);
+        lastStatus = parsed.status;
+        if (!parsed.ok || (parsed.json && parsed.json.status === 'failed')) {
+          throw new Error(parsed.json?.message || parsed.json?.wording || `OneBot 推送失败 HTTP ${parsed.status}`);
+        }
+      }
+      return { ok: true, httpStatus: lastStatus };
+    }
+
+    if (row.platform === 'wecom') {
+      const raw = await this.httpClient(endpoint, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json; charset=utf-8' },
+        body: JSON.stringify({ msgtype: 'text', text: { content: text } }),
+        timeoutMs: 12000,
+      });
+      const parsed = await readHttpResponse(raw);
+      if (!parsed.ok || (parsed.json && Number(parsed.json.errcode || 0) !== 0)) {
+        throw new Error(parsed.json?.errmsg || `企业微信群推送失败 HTTP ${parsed.status}`);
+      }
+      return { ok: true, httpStatus: parsed.status };
+    }
+
+    if (row.platform === 'dingtalk') {
+      let url = endpoint;
+      if (secret) {
+        const { timestamp, sign } = computeDingtalkSign(secret);
+        url = `${url}${url.includes('?') ? '&' : '?'}timestamp=${timestamp}&sign=${sign}`;
+      }
+      const raw = await this.httpClient(url, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json; charset=utf-8' },
+        body: JSON.stringify({ msgtype: 'text', text: { content: text } }),
+        timeoutMs: 12000,
+      });
+      const parsed = await readHttpResponse(raw);
+      if (!parsed.ok || (parsed.json && Number(parsed.json.errcode || 0) !== 0)) {
+        throw new Error(parsed.json?.errmsg || `钉钉群推送失败 HTTP ${parsed.status}`);
+      }
+      return { ok: true, httpStatus: parsed.status };
+    }
+
+    if (row.platform === 'feishu') {
+      const signFields = secret ? computeFeishuSign(secret) : {};
+      const raw = await this.httpClient(endpoint, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json; charset=utf-8' },
+        body: JSON.stringify({ ...signFields, msg_type: 'text', content: { text } }),
+        timeoutMs: 12000,
+      });
+      const parsed = await readHttpResponse(raw);
+      if (!parsed.ok || (parsed.json && Number(parsed.json.code ?? parsed.json.StatusCode ?? 0) !== 0)) {
+        throw new Error(parsed.json?.msg || `飞书群推送失败 HTTP ${parsed.status}`);
+      }
+      return { ok: true, httpStatus: parsed.status };
+    }
+
+    throw new Error(`不支持的推送协议: ${row.platform}`);
+  }
+
+  /** 立即执行一次合规群机器人推送（带最多 3 次自动重试与持久化历史） */
+  async runTaskNow(id, { itemId = '', maxRetries = 3, retryDelayMs = 150 } = {}) {
+    const row = this.db.db.prepare('SELECT * FROM autopost_tasks WHERE id = ?').get(String(id || '').trim());
+    if (!row) return { ok: false, status: 404, code: 'TASK_NOT_FOUND', message: '定时推送任务不存在' };
+
+    const item = this._pickNextLibraryItem(row, itemId);
+    if (!item) {
+      return {
+        ok: false,
+        status: 400,
+        code: 'NO_LIBRARY_ITEM',
+        message: '资料库中暂无含有效链接的合规公开资源可供推送，请先入库或补链',
+      };
+    }
+
+    const rendered = this.renderPromo({
+      templateId: row.template_id,
+      platform: row.platform === 'onebot_qq' ? 'qq_group' : 'qq_channel',
+      items: [item],
+    });
+
+    const totalTries = Math.max(1, Math.min(3, Number(maxRetries || 3)));
+    let attempts = 0;
+    let lastError = '';
+    let httpStatus = 0;
+    let ok = false;
+
+    for (let i = 0; i < totalTries; i++) {
+      attempts += 1;
+      try {
+        const sent = await this._sendToBotProtocol(row, rendered.text);
+        httpStatus = sent.httpStatus || 200;
+        ok = true;
+        lastError = '';
+        break;
+      } catch (err) {
+        lastError = sanitizeDiagnosticMessage(err?.message || err);
+        if (i + 1 < totalTries) await delay(retryDelayMs * (i + 1));
+      }
+    }
+
+    const ts = nowIso();
+    const nextRun = row.enabled ? new Date(Date.now() + Number(row.interval_minutes || 60) * 60 * 1000).toISOString() : null;
+    this.db.db
+      .prepare(
+        `UPDATE autopost_tasks
+         SET last_item_id = ?, last_run_at = ?, next_run_at = ?, retry_count = ?, last_status = ?, last_error = ?, updated_at = ?
+         WHERE id = ?`
+      )
+      .run(ok ? item.id : row.last_item_id, ts, nextRun, ok ? 0 : attempts, ok ? 'sent' : 'failed', lastError, ts, row.id);
+
+    const logId = createId('apl');
+    this.db.db
+      .prepare(
+        `INSERT INTO autopost_logs (id, task_id, task_name, platform, item_id, item_title, status, attempts, http_status, error, preview_text, created_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+      )
+      .run(logId, row.id, row.name, row.platform, item.id, item.title, ok ? 'sent' : 'failed', attempts, httpStatus, lastError, rendered.text.slice(0, 600), ts);
+
+    if (this.eventBus) {
+      this.eventBus.emit('topology.pulse', {
+        source: 'autopost',
+        type: 'autopost_sent',
+        stage: 5,
+        provider: item.providers?.[0] || 'hub',
+        providers: item.providers || [],
+        label: ok ? `群机器人推送完成 · ${row.name}` : `群机器人推送失败 · ${row.name}`,
+      });
+    }
+
+    return {
+      ok,
+      logId,
+      attempts,
+      httpStatus,
+      error: lastError,
+      item: { id: item.id, title: item.title },
+      renderedText: rendered.text,
+      task: this._serializeAutoPostTask(this.db.db.prepare('SELECT * FROM autopost_tasks WHERE id = ?').get(row.id)),
+      message: ok ? `已成功通过 ${row.name} 推送「${item.title}」` : `重试 ${attempts} 次仍推送失败：${lastError}`,
+    };
+  }
+
+  _isWithinActiveHours(startHour, endHour, nowHour = new Date().getHours()) {
+    if (startHour === endHour) return true;
+    if (startHour < endHour) return nowHour >= startHour && nowHour <= endHour;
+    return nowHour >= startHour || nowHour <= endHour;
+  }
+
+  async tickDueTasks() {
+    const nowMs = Date.now();
+    const nowHour = new Date().getHours();
+    const rows = this.db.db.prepare('SELECT * FROM autopost_tasks WHERE enabled = 1').all();
+    for (const row of rows) {
+      if (!this._isWithinActiveHours(Number(row.active_hours_start ?? 9), Number(row.active_hours_end ?? 22), nowHour)) continue;
+      const dueMs = row.next_run_at ? Date.parse(row.next_run_at) : 0;
+      if (dueMs && dueMs > nowMs) continue;
+      await this.runTaskNow(row.id).catch(() => {});
+    }
+  }
+
+  _startSchedulerLoop() {
+    this._timer = setInterval(() => {
+      void this.tickDueTasks();
+    }, 60 * 1000);
+    if (typeof this._timer.unref === 'function') this._timer.unref();
+  }
+
+  stop() {
+    if (this._timer) {
+      clearInterval(this._timer);
+      this._timer = null;
+    }
+  }
+}

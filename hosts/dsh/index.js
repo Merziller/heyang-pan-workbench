@@ -5,6 +5,7 @@
  */
 
 import fs from 'node:fs'
+import os from 'node:os'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
 
@@ -13,8 +14,28 @@ const __dirname = path.dirname(__filename)
 const REPO_ROOT = path.resolve(__dirname, '..', '..')
 const WEB_DIR = path.join(REPO_ROOT, 'web')
 const CLIENT_JS_PATH = path.join(__dirname, 'client.js')
+const PAW_ROUTE_PREFIX = '/api/pan-workbench'
 
 export const name = 'heyang-pan-workbench'
+
+/**
+ * 解析持久化数据目录：
+ * - 若显式指定非占位 PAN_DATA_DIR，优先采用；
+ * - 若作为 npm/DSH 插件安装在 node_modules 内，自动落盘至用户主目录 ~/.heyang-pan-workbench/data，
+ *   避免升级/重装插件时丢失 SQLite 资料库与加密保险箱；
+ * - 本地开发目录或绿色便携目录保持 REPO_ROOT/data，兼容既有数据零迁移。
+ */
+export function resolveDefaultDataDir(overrideDir = '') {
+  const candidate = String(overrideDir || process.env.PAN_DATA_DIR || '').trim()
+  if (candidate && !/\$\{[^}]+\}/.test(candidate)) {
+    return path.resolve(candidate)
+  }
+  const normalizedRoot = REPO_ROOT.replace(/\\/g, '/').toLowerCase()
+  if (normalizedRoot.includes('/node_modules/')) {
+    return path.join(os.homedir(), '.heyang-pan-workbench', 'data')
+  }
+  return path.join(REPO_ROOT, 'data')
+}
 
 export const AUTHOR_INFO = Object.freeze({
   productName: '禾杨云盘工坊',
@@ -100,7 +121,7 @@ export async function handleDshFetchRequest(request, opts = {}) {
     if (typeof handler === 'function') {
       const res = await handler(request, {
         ...opts,
-        dataDir: opts.dataDir || process.env.PAN_DATA_DIR || path.join(REPO_ROOT, 'data'),
+        dataDir: resolveDefaultDataDir(opts.dataDir),
         webDir: opts.webDir || WEB_DIR,
         isLoopback: true,
         hostMode: 'dsh',
@@ -178,41 +199,91 @@ const DSH_ROUTES = [
   { path: '/api/pan-workbench/events', methods: ['GET'] },
   // 搜索源与搜盘进货
   { path: '/api/pan-workbench/sources', methods: ['GET', 'POST'] },
-  { path: '/api/pan-workbench/sources/:id', methods: ['PATCH', 'DELETE'] },
+  { path: '/api/pan-workbench/sources/telegram/import-channels', methods: ['POST'] },
+  { path: '/api/pan-workbench/sources/detect-html', methods: ['POST'] },
+  { path: '/api/pan-workbench/sources/site-login/start', methods: ['POST'] },
+  { path: '/api/pan-workbench/sources/site-login/:sessionId', methods: ['GET', 'DELETE'] },
+  { path: '/api/pan-workbench/sources/site-login/:sessionId/qr', methods: ['GET'] },
+  { path: '/api/pan-workbench/sources/site-login/:sessionId/focus', methods: ['POST'] },
+  { path: '/api/pan-workbench/sources/site-login/:sessionId/click', methods: ['POST'] },
+  { path: '/api/pan-workbench/sources/site-login/:sessionId/type', methods: ['POST'] },
+  { path: '/api/pan-workbench/sources/site-login/:sessionId/navigate', methods: ['POST'] },
+  { path: '/api/pan-workbench/sources/site-login/:sessionId/extract', methods: ['POST'] },
+  { path: '/api/pan-workbench/sources/:id', methods: ['PATCH', 'PUT', 'DELETE'] },
   { path: '/api/pan-workbench/sources/:id/test', methods: ['POST'] },
   { path: '/api/pan-workbench/discover/search', methods: ['POST'] },
   { path: '/api/pan-workbench/discover/check-links', methods: ['POST'] },
+  { path: '/api/pan-workbench/discover/inspect-share', methods: ['POST'] },
   { path: '/api/pan-workbench/discover/relay', methods: ['POST'] },
+  // 在线网盘文件管理（目录浏览/建目录/删除/批量改名/批量下载）
+  { path: '/api/pan-workbench/files/list', methods: ['GET'] },
+  { path: '/api/pan-workbench/files/mkdir', methods: ['POST'] },
+  { path: '/api/pan-workbench/files/delete', methods: ['POST'] },
+  { path: '/api/pan-workbench/files/batch-rename/preview', methods: ['POST'] },
+  { path: '/api/pan-workbench/files/batch-rename/apply', methods: ['POST'] },
+  { path: '/api/pan-workbench/files/batch-download', methods: ['POST'] },
+  { path: '/api/pan-workbench/files/batch-attach-brand-kit', methods: ['POST'] },
+  { path: '/api/pan-workbench/files/share-and-index', methods: ['POST'] },
+  { path: '/api/pan-workbench/files/move', methods: ['POST'] },
+  { path: '/api/pan-workbench/files/organize/preview', methods: ['POST'] },
+  { path: '/api/pan-workbench/files/organize/apply', methods: ['POST'] },
+  // 可控品牌配套件 / 推广附件配置与资产管理
+  { path: '/api/pan-workbench/brand-kit', methods: ['GET', 'PUT', 'PATCH'] },
+  { path: '/api/pan-workbench/brand-kit/assets', methods: ['GET', 'POST'] },
+  { path: '/api/pan-workbench/brand-kit/assets/:id', methods: ['PATCH', 'PUT', 'DELETE'] },
   // 本地全品类加工上传与任务队列
   { path: '/api/pan-workbench/ingest/scan-local', methods: ['POST'] },
+  { path: '/api/pan-workbench/ingest/clean-ads', methods: ['POST'] },
+  { path: '/api/pan-workbench/ingest/merge-video', methods: ['POST'] },
   { path: '/api/pan-workbench/ingest/upload', methods: ['POST'] },
   { path: '/api/pan-workbench/ingest/hotfolder/toggle', methods: ['POST'] },
   { path: '/api/pan-workbench/ingest/space-stats', methods: ['GET'] },
   { path: '/api/pan-workbench/tasks', methods: ['GET'] },
+  { path: '/api/pan-workbench/tasks/:id', methods: ['GET'] },
   { path: '/api/pan-workbench/tasks/:id/pause', methods: ['POST'] },
   { path: '/api/pan-workbench/tasks/:id/resume', methods: ['POST'] },
   { path: '/api/pan-workbench/tasks/:id/retry', methods: ['POST'] },
+  { path: '/api/pan-workbench/tasks/:id/retry-failed', methods: ['POST'] },
   { path: '/api/pan-workbench/tasks/:id/cancel', methods: ['POST'] },
   // SyncPan 资料库与补链推广
   { path: '/api/pan-workbench/library', methods: ['GET', 'POST'] },
-  { path: '/api/pan-workbench/library/:id', methods: ['PATCH', 'DELETE'] },
+  { path: '/api/pan-workbench/library/:id', methods: ['GET', 'PATCH', 'DELETE'] },
   { path: '/api/pan-workbench/library/import', methods: ['POST'] },
   { path: '/api/pan-workbench/library/export', methods: ['POST'] },
+  { path: '/api/pan-workbench/library/promo-copy', methods: ['POST'] },
   { path: '/api/pan-workbench/library/check-all', methods: ['POST'] },
+  { path: '/api/pan-workbench/library/cleanup-dead', methods: ['POST'] },
   { path: '/api/pan-workbench/library/:id/heal', methods: ['POST'] },
   { path: '/api/pan-workbench/library/:id/handoff-opc', methods: ['POST'] },
+  { path: '/api/pan-workbench/library/:id/push', methods: ['POST'] },
+  { path: '/api/pan-workbench/library/batch-push', methods: ['POST'] },
+  // 外部站点 / Webhook 多目标自定义推送中心
+  { path: '/api/pan-workbench/push-targets', methods: ['GET', 'POST'] },
+  { path: '/api/pan-workbench/push-targets/:id', methods: ['PUT', 'PATCH', 'DELETE'] },
+  { path: '/api/pan-workbench/push-targets/:id/test', methods: ['POST'] },
   // 多网盘号池与容量熔断
   { path: '/api/pan-workbench/pool/overview', methods: ['GET'] },
   { path: '/api/pan-workbench/pool/accounts', methods: ['GET', 'POST'] },
   { path: '/api/pan-workbench/pool/accounts/:id', methods: ['PATCH', 'DELETE'] },
   { path: '/api/pan-workbench/pool/accounts/:id/probe', methods: ['POST'] },
+  { path: '/api/pan-workbench/pool/probe-all', methods: ['POST'] },
   { path: '/api/pan-workbench/pool/cleanup-temp', methods: ['POST'] },
   { path: '/api/pan-workbench/pool/login-guides', methods: ['GET'] },
   { path: '/api/pan-workbench/pool/browser-login/start', methods: ['POST'] },
   { path: '/api/pan-workbench/pool/browser-login/status', methods: ['GET'] },
+  { path: '/api/pan-workbench/pool/browser-login/focus', methods: ['POST'] },
+  { path: '/api/pan-workbench/pool/browser-login/qr', methods: ['GET'] },
   { path: '/api/pan-workbench/pool/browser-login/extract', methods: ['POST'] },
   { path: '/api/pan-workbench/pool/browser-login/cancel', methods: ['POST'] },
+  { path: '/api/pan-workbench/pool/google-oauth/start', methods: ['POST'] },
+  { path: '/api/pan-workbench/pool/google-oauth/callback', methods: ['GET'] },
+  { path: '/api/pan-workbench/pool/google-oauth/status', methods: ['GET'] },
+  { path: '/api/pan-workbench/pool/google-rclone/auto-install', methods: ['POST'] },
+  { path: '/api/pan-workbench/pool/google-rclone/authorize', methods: ['POST'] },
+  { path: '/api/pan-workbench/pool/google-rclone/status', methods: ['GET'] },
   // 4 形态部署、私密隔离舱、AI Agent 与演示数据
+  { path: '/api/pan-workbench/system/fs/browse', methods: ['GET'] },
+  { path: '/api/pan-workbench/system/remote-access', methods: ['GET', 'PUT', 'PATCH'] },
   { path: '/api/pan-workbench/deploy/profiles', methods: ['GET'] },
   { path: '/api/pan-workbench/isolation/status', methods: ['GET'] },
   { path: '/api/pan-workbench/isolation/unlock', methods: ['POST'] },
@@ -221,12 +292,29 @@ const DSH_ROUTES = [
   { path: '/api/pan-workbench/isolation/items/:id', methods: ['DELETE'] },
   { path: '/api/pan-workbench/isolation/backup-google', methods: ['POST'] },
   { path: '/api/pan-workbench/agent/config', methods: ['GET', 'PUT'] },
+  { path: '/api/pan-workbench/agent/probe', methods: ['GET'] },
+  { path: '/api/pan-workbench/agent/test', methods: ['POST'] },
   { path: '/api/pan-workbench/agent/tools', methods: ['GET'] },
   { path: '/api/pan-workbench/agent/chat', methods: ['POST'] },
   { path: '/api/pan-workbench/agent/sessions', methods: ['GET'] },
-  { path: '/api/pan-workbench/agent/sessions/:id', methods: ['DELETE'] },
+  { path: '/api/pan-workbench/agent/sessions/:id', methods: ['GET', 'DELETE'] },
   { path: '/api/pan-workbench/demo/seed', methods: ['POST'] },
   { path: '/api/pan-workbench/demo/clear', methods: ['POST'] },
+  // 手机扫码远程操控、多渠道通知、备份迁移、7 平台排版与合规群机器人定时推送
+  { path: '/api/pan-workbench/remote/info', methods: ['GET'] },
+  { path: '/api/pan-workbench/remote/config', methods: ['PUT'] },
+  { path: '/api/pan-workbench/notify/config', methods: ['GET', 'PUT'] },
+  { path: '/api/pan-workbench/notify/test', methods: ['POST'] },
+  { path: '/api/pan-workbench/notify/logs', methods: ['GET'] },
+  { path: '/api/pan-workbench/backup/export', methods: ['POST'] },
+  { path: '/api/pan-workbench/backup/import', methods: ['POST'] },
+  { path: '/api/pan-workbench/promo/templates', methods: ['GET', 'POST'] },
+  { path: '/api/pan-workbench/promo/templates/:id', methods: ['PUT', 'DELETE'] },
+  { path: '/api/pan-workbench/promo/render', methods: ['POST'] },
+  { path: '/api/pan-workbench/autopost/tasks', methods: ['GET', 'POST'] },
+  { path: '/api/pan-workbench/autopost/tasks/:id', methods: ['PUT', 'DELETE'] },
+  { path: '/api/pan-workbench/autopost/tasks/:id/run-now', methods: ['POST'] },
+  { path: '/api/pan-workbench/autopost/logs', methods: ['GET'] },
 ]
 
 export const DSH_TOOL_NAMES = [
@@ -300,7 +388,20 @@ function buildCordisToolDefs() {
       parameters: {
         type: 'object',
         properties: {
-          items: { type: 'array', description: '待转存条目列表 [{ title, shareUrl, provider, passcode }]' },
+          items: {
+            type: 'array',
+            items: {
+              type: 'object',
+              properties: {
+                title: { type: 'string' },
+                shareUrl: { type: 'string' },
+                provider: { type: 'string' },
+                passcode: { type: 'string' },
+              },
+              additionalProperties: true,
+            },
+            description: '待转存条目列表 [{ title, shareUrl, provider, passcode }]',
+          },
           shareUrl: { type: 'string', description: '快捷单条链接' },
           title: { type: 'string', description: '资源标题' },
           targetProviders: { type: 'array', items: { type: 'string' }, description: '目标网盘列表，如 ["quark","baidu"]' },
@@ -579,16 +680,210 @@ function buildCordisToolDefs() {
   ]
 }
 
-function safeRegisterTool(ctx, def) {
-  const tryTools = (toolsSvc) => {
-    if (!toolsSvc || typeof toolsSvc.register !== 'function') return false
+/**
+ * DSH 0.2.2-rc.5+ (@deepseek-ai/dsh-tools) 要求的同步工具输出投影：
+ * render(args, value) => ContentBlock[]，同时兼容仅传入 value 的旧宿主调用。
+ */
+export function renderToolResultText(args, value) {
+  const target = arguments.length >= 2 ? value : args
+  let text = ''
+  if (typeof target === 'string') {
+    text = target
+  } else if (target !== undefined) {
     try {
+      text = JSON.stringify(target, null, 2)
+    } catch {
+      text = String(target)
+    }
+  }
+  return [{ type: 'text', text: text || '""' }]
+}
+
+/**
+ * Node http (IncomingMessage / ServerResponse) ↔ WHATWG Fetch (Request / Response) 桥接，
+ * 供 DSH 0.2.2-rc.5+ `ctx.webServer.register({ kind: 'prefix', path: '/api/pan-workbench', handler })` 使用。
+ * 完整支持普通 JSON/静态资源、multipart/二进制上传以及 SSE (`text/event-stream`) 实时推流与断连清理。
+ */
+export async function bridgePawHttpToFetch(req, res, opts = {}) {
+  const abort = new AbortController()
+  const onClose = () => {
+    if (!res.writableEnded) abort.abort()
+  }
+  res.on('close', onClose)
+  req.on('aborted', onClose)
+
+  try {
+    const method = String(req.method || 'GET').toUpperCase()
+    const headers = {}
+    for (const [k, v] of Object.entries(req.headers || {})) {
+      if (typeof v === 'string') headers[k] = v
+      else if (Array.isArray(v) && v.length > 0) headers[k] = v.join(', ')
+    }
+    if (!headers['x-forwarded-for']) headers['x-forwarded-for'] = '127.0.0.1'
+
+    let bodyBuf = null
+    if (method !== 'GET' && method !== 'HEAD') {
+      const chunks = []
+      for await (const chunk of req) {
+        if (chunk && chunk.length > 0) chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk))
+      }
+      if (chunks.length > 0) bodyBuf = Buffer.concat(chunks)
+    }
+
+    const hostHeader = headers.host || '127.0.0.1'
+    const reqUrl = new URL(req.url || PAW_ROUTE_PREFIX, `http://${hostHeader}`)
+    const reqInit = {
+      method,
+      headers,
+      signal: abort.signal,
+    }
+    if (bodyBuf && bodyBuf.length > 0) reqInit.body = bodyBuf
+
+    const request = new Request(reqUrl, reqInit)
+    const response = await handleDshFetchRequest(request, opts)
+
+    if (res.writableEnded || res.destroyed) return
+
+    const outHeaders = {}
+    for (const [k, v] of response.headers.entries()) {
+      if (k.toLowerCase() === 'set-cookie') continue
+      outHeaders[k] = v
+    }
+    if (typeof response.headers.getSetCookie === 'function') {
+      const cookies = response.headers.getSetCookie()
+      if (cookies.length > 0) outHeaders['set-cookie'] = cookies
+    } else if (response.headers.has('set-cookie')) {
+      outHeaders['set-cookie'] = response.headers.get('set-cookie')
+    }
+
+    res.writeHead(response.status, outHeaders)
+    const contentType = String(response.headers.get('content-type') || '').toLowerCase()
+    if (contentType.includes('text/event-stream') && typeof res.flushHeaders === 'function') {
+      res.flushHeaders()
+    }
+
+    if (method === 'HEAD' || response.body === null) {
+      res.end()
+      return
+    }
+
+    const reader = response.body.getReader()
+    try {
+      while (true) {
+        const { done, value } = await reader.read()
+        if (done || res.writableEnded || res.destroyed) break
+        if (value && value.byteLength > 0) {
+          if (!res.write(value)) {
+            await new Promise((resolve) => {
+              const finish = () => {
+                res.off('drain', finish)
+                res.off('close', finish)
+                resolve()
+              }
+              res.once('drain', finish)
+              res.once('close', finish)
+            })
+          }
+        }
+      }
+    } catch (streamErr) {
+      if (!abort.signal.aborted && streamErr?.name !== 'AbortError') {
+        throw streamErr
+      }
+    } finally {
+      try {
+        await reader.cancel()
+      } catch {}
+    }
+    if (!res.writableEnded) res.end()
+  } catch (err) {
+    if (abort.signal.aborted || err?.name === 'AbortError') {
+      if (!res.writableEnded) {
+        try { res.end() } catch {}
+      }
+      return
+    }
+    if (!res.headersSent) {
+      res.writeHead(500, { 'content-type': 'application/json; charset=utf-8' })
+    }
+    if (!res.writableEnded) {
+      res.end(
+        JSON.stringify({
+          ok: false,
+          error: `禾杨云盘工坊 DSH 路由桥接异常: ${err?.message || String(err)}`,
+        }),
+      )
+    }
+  } finally {
+    res.off('close', onClose)
+    req.off('aborted', onClose)
+  }
+}
+
+function attachPawWebServerRoute(ctx, ws, opts = {}) {
+  if (!ws || typeof ws.register !== 'function') return false
+  const registerFn = () =>
+    ws.register({
+      kind: 'prefix',
+      path: PAW_ROUTE_PREFIX,
+      handler: (req, res) => {
+        void bridgePawHttpToFetch(req, res, opts)
+      },
+    })
+  try {
+    if (typeof ctx?.effect === 'function') {
+      ctx.effect(registerFn, 'heyang-pan-workbench: /api/pan-workbench routes')
+    } else {
+      registerFn()
+    }
+    return true
+  } catch {
+    return false
+  }
+}
+
+function registerPawWebServerRoutes(ctx, opts = {}) {
+  let registered = false
+  const tryAttach = (scopedCtx, ws) => {
+    if (registered) return
+    if (attachPawWebServerRoute(scopedCtx || ctx, ws, opts)) {
+      registered = true
+    }
+  }
+  try {
+    if (typeof ctx?.inject === 'function') {
+      ctx.inject(['webServer'], (innerCtx) => {
+        tryAttach(innerCtx || ctx, innerCtx?.webServer)
+      })
+    }
+  } catch {}
+  if (!registered) {
+    try {
+      const directWs = ctx?.webServer
+      if (directWs) tryAttach(ctx, directWs)
+    } catch {}
+  }
+}
+
+function safeRegisterTool(ctx, def) {
+  const tryTools = (scopedCtx, toolsSvc) => {
+    if (!toolsSvc || typeof toolsSvc.register !== 'function') return false
+    const registerCall = () =>
       toolsSvc.register({
         ...def,
-        output: { schema: { type: 'object', additionalProperties: true } },
+        output: {
+          schema: { type: 'object', additionalProperties: true },
+          render: renderToolResultText,
+        },
         timeoutMs: 300_000,
         isConcurrencySafe: () => true,
       })
+    try {
+      if (typeof scopedCtx?.effect === 'function') {
+        scopedCtx.effect(registerCall, `heyang-pan-workbench: tool ${def.name}`)
+      } else {
+        registerCall()
+      }
       return true
     } catch (err) {
       console.warn(`[heyang-pan-workbench] 工具「${def.name}」注册跳过: ${err?.message || err}`)
@@ -598,19 +893,25 @@ function safeRegisterTool(ctx, def) {
   if (typeof ctx?.inject === 'function') {
     try {
       ctx.inject(['tools'], (innerCtx) => {
-        tryTools(innerCtx?.tools)
+        tryTools(innerCtx || ctx, innerCtx?.tools)
       })
       return
     } catch {}
   }
-  tryTools(ctx?.tools)
+  try {
+    tryTools(ctx, ctx?.tools)
+  } catch {}
 }
 
-export function apply(ctx) {
+export function apply(ctx, config = {}) {
   if (!ctx) return
+  const opts = config && typeof config === 'object' ? config : {}
 
-  // 1. 向 DSH ctx.connection.fetch 注册 /api/pan-workbench/* 全量业务与 UI 静态路由
-  const registerRoutes = (connSvc) => {
+  // 1a. 优先注册 DSH 0.2.2-rc.5+ 官方 `ctx.webServer.register({ kind: 'prefix', path: '/api/pan-workbench' })`
+  registerPawWebServerRoutes(ctx, opts)
+
+  // 1b. 向下兼容早期 DSH `ctx.connection.fetch.register`
+  const registerLegacyFetchRoutes = (connSvc) => {
     if (!connSvc?.fetch || typeof connSvc.fetch.register !== 'function') return
     for (const r of DSH_ROUTES) {
       try {
@@ -618,7 +919,7 @@ export function apply(ctx) {
           path: r.path,
           methods: r.methods,
           requestBody: 'buffered',
-          fetch: handleDshFetchRequest,
+          fetch: (request) => handleDshFetchRequest(request, opts),
         })
       } catch {}
     }
@@ -626,13 +927,13 @@ export function apply(ctx) {
 
   try {
     if (typeof ctx.inject === 'function') {
-      ctx.inject(['connection'], (innerCtx) => registerRoutes(innerCtx?.connection))
+      ctx.inject(['connection'], (innerCtx) => registerLegacyFetchRoutes(innerCtx?.connection))
     } else if (ctx.connection) {
-      registerRoutes(ctx.connection)
+      registerLegacyFetchRoutes(ctx.connection)
     }
   } catch {}
 
-  // 2. 向 DSH WebUI 注入前端插件模块 hosts/dsh/client.js
+  // 2. 向早期 DSH WebUI 注入前端插件模块（DSH 0.2.2-rc.5+ 主要通过 package.json exports["./client"] 自动加载）
   try {
     if (typeof ctx.inject === 'function') {
       ctx.inject(['webui'], (innerCtx) => {
@@ -649,10 +950,11 @@ export function apply(ctx) {
     }
   } catch {}
 
-  // 3. 向 DSH Cordis 注册 12 个核心对话流业务工具
+  // 3. 向 DSH Cordis 注册 14 个核心对话流业务工具（完整提供 output.schema + output.render）
   for (const toolDef of buildCordisToolDefs()) {
     safeRegisterTool(ctx, toolDef)
   }
 }
 
+export { buildCordisToolDefs }
 export default { name, apply, AUTHOR_INFO }

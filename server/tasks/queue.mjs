@@ -15,6 +15,30 @@ export class TaskQueueManager {
     this.eventBus = eventBus;
     this._executors = new Map();
     this._runningControllers = new Map();
+    this.reconcileInterruptedTasks();
+  }
+
+  /** 启动自愈：清理上次服务重启滞留在库里的 running/queued 僵尸任务，允许用户一键重试 */
+  reconcileInterruptedTasks() {
+    if (!this.db?.db) return 0;
+    const staleRows = this.db.db
+      .prepare("SELECT id FROM tasks WHERE status IN ('running', 'queued')")
+      .all();
+    let count = 0;
+    const ts = nowIso();
+    const stmt = this.db.db.prepare(
+      `UPDATE tasks
+       SET status = 'failed', stage = 'interrupted', speed_bps = 0,
+           error = '服务重启导致上次任务中断，点击「重试」可立即重新执行',
+           updated_at = ?, finished_at = ?
+       WHERE id = ?`
+    );
+    for (const r of staleRows) {
+      if (this._runningControllers.has(r.id)) continue;
+      stmt.run(ts, ts, r.id);
+      count += 1;
+    }
+    return count;
   }
 
   registerExecutor(type, fn) {
@@ -30,6 +54,12 @@ export class TaskQueueManager {
   _serialize(row) {
     if (!row) return null;
     const result = safeJsonParse(row.result_json, {});
+    const payload = safeJsonParse(row.payload_json, {});
+    const liveTargets = Array.isArray(result?.targetProviders)
+      ? result.targetProviders
+      : Array.isArray(payload?.targetProviders)
+        ? payload.targetProviders
+        : [];
     return {
       id: row.id,
       type: row.type,
@@ -39,10 +69,17 @@ export class TaskQueueManager {
       speedBps: Number(row.speed_bps || 0),
       bytesPerSecond: Number(row.speed_bps || 0),
       stage: row.stage || 'pending',
-      payload: safeJsonParse(row.payload_json, {}),
+      payload,
       result,
+      targetProviders: liveTargets,
+      currentProvider: String(result?.currentProvider || ''),
+      currentFile: String(result?.currentFile || ''),
+      fileIndex: Number(result?.fileIndex || 0),
+      fileTotal: Number(result?.fileTotal || 0),
+      perProvider: result?.perProvider && typeof result.perProvider === 'object' ? result.perProvider : {},
       localDeleted: Boolean(result?.localDeleted),
       reclaimedBytes: Number(result?.reclaimedBytes || 0),
+      localDeleteProtection: result?.localDeleteProtection && typeof result.localDeleteProtection === 'object' ? result.localDeleteProtection : null,
       error: row.error || '',
       attempts: Number(row.attempts || 0),
       maxAttempts: Number(row.max_attempts || 3),
@@ -89,12 +126,40 @@ export class TaskQueueManager {
     return task;
   }
 
-  updateTaskProgress(id, { progress, speedBps, stage, status, result, error } = {}) {
+  updateTaskProgress(
+    id,
+    {
+      progress,
+      speedBps,
+      stage,
+      status,
+      result,
+      error,
+      targetProviders,
+      currentProvider,
+      currentFile,
+      fileIndex,
+      fileTotal,
+      perProvider,
+    } = {}
+  ) {
     const existing = this.getTask(id);
     if (!existing) return null;
     const ts = nowIso();
     const nextStatus = status !== undefined ? status : existing.status;
-    const finishedAt = ['completed', 'failed', 'cancelled'].includes(nextStatus) ? ts : existing.finishedAt;
+    const finishedAt = ['completed', 'partial', 'failed', 'cancelled'].includes(nextStatus) ? ts : existing.finishedAt;
+
+    let mergedResult = result !== undefined ? (result && typeof result === 'object' ? { ...result } : result) : { ...(existing.result || {}) };
+    if (mergedResult && typeof mergedResult === 'object') {
+      if (targetProviders !== undefined) mergedResult.targetProviders = targetProviders;
+      if (currentProvider !== undefined) mergedResult.currentProvider = currentProvider;
+      if (currentFile !== undefined) mergedResult.currentFile = currentFile;
+      if (fileIndex !== undefined) mergedResult.fileIndex = Number(fileIndex || 0);
+      if (fileTotal !== undefined) mergedResult.fileTotal = Number(fileTotal || 0);
+      if (perProvider !== undefined && perProvider && typeof perProvider === 'object') {
+        mergedResult.perProvider = { ...(mergedResult.perProvider || {}), ...perProvider };
+      }
+    }
 
     this.db.db
       .prepare(
@@ -107,7 +172,7 @@ export class TaskQueueManager {
         progress !== undefined ? Math.max(0, Math.min(100, Number(progress))) : existing.progress,
         speedBps !== undefined ? Math.max(0, Number(speedBps)) : existing.speedBps,
         stage !== undefined ? String(stage) : existing.stage,
-        result !== undefined ? JSON.stringify(result) : JSON.stringify(existing.result),
+        JSON.stringify(mergedResult),
         error !== undefined ? String(error) : existing.error,
         ts,
         finishedAt,
@@ -124,6 +189,8 @@ export class TaskQueueManager {
       progress: updated.progress,
       speedBps: updated.speedBps,
       stage: updated.stage,
+      currentProvider: updated.currentProvider,
+      targetProviders: updated.targetProviders,
     });
     return updated;
   }
@@ -159,9 +226,20 @@ export class TaskQueueManager {
       } else if (result && result.ok === false) {
         this.updateTaskProgress(id, {
           status: 'failed',
+          progress: 100,
+          speedBps: 0,
           stage: 'failed',
           result,
           error: result.message || result.code || '任务执行失败',
+        });
+      } else if (result && (result.partial === true || result.code === 'PARTIAL_SUCCESS')) {
+        this.updateTaskProgress(id, {
+          status: 'partial',
+          progress: 100,
+          speedBps: 0,
+          stage: 'partial',
+          result,
+          error: result.message || '部分目标网盘同步失败，请查看逐盘回执',
         });
       } else {
         this.updateTaskProgress(id, {
@@ -177,6 +255,7 @@ export class TaskQueueManager {
       if (!ctrl.cancelled) {
         this.updateTaskProgress(id, {
           status: 'failed',
+          progress: 100,
           stage: 'failed',
           speedBps: 0,
           error: String(err?.message || err),
@@ -209,6 +288,8 @@ export class TaskQueueManager {
   retryTask(id) {
     const task = this.getTask(id);
     if (!task) return null;
+    const oldCtrl = this._runningControllers.get(id);
+    if (oldCtrl) oldCtrl.cancelled = true;
     const updated = this.updateTaskProgress(id, { status: 'queued', progress: 0, speedBps: 0, stage: 'retrying', error: '' });
     if (this._executors.has(updated.type)) {
       queueMicrotask(() => this._executeTask(id));

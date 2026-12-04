@@ -20,11 +20,14 @@ import {
   readFileSlice,
   readHttpResponse,
   sanitizeDiagnosticMessage,
+  streamDownloadToLocal,
   trimTrailingSlash,
   unconfiguredResult,
 } from './base.mjs';
 
 export const QUARK_DEFAULT_BASE_URL = 'https://drive-pc.quark.cn/1/clouddrive';
+export const QUARK_CLIENT_DOWNLOAD_UA =
+  'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) quark-cloud-drive/2.5.20 Chrome/100.0.4896.160 Electron/18.3.5.4-b478491100 Safari/537.36 Channel/pckk_other_ch';
 
 /** 解析夸克分享链接，提取 pwd_id 与内嵌提取码 */
 export function parseQuarkShareUrl(shareUrl) {
@@ -47,8 +50,8 @@ export class QuarkPanHttpProvider extends BaseNetdiskProvider {
     getCookie = null,
     baseUrl = QUARK_DEFAULT_BASE_URL,
     httpClient = null,
-    pollIntervalMs = 200,
-    maxPollAttempts = 30,
+    pollIntervalMs = 300,
+    maxPollAttempts = 120,
     timeoutMs = 15000,
     onCredentialRotated = null,
   } = {}) {
@@ -56,14 +59,15 @@ export class QuarkPanHttpProvider extends BaseNetdiskProvider {
     this._staticCookie = String(cookie || '').trim();
     this._getCookie = typeof getCookie === 'function' ? getCookie : null;
     this.baseUrl = trimTrailingSlash(baseUrl || QUARK_DEFAULT_BASE_URL);
-    this.pollIntervalMs = Math.max(0, Number(pollIntervalMs ?? 200));
-    this.maxPollAttempts = Math.max(1, Number(maxPollAttempts || 30));
+    this.pollIntervalMs = Math.max(0, Number(pollIntervalMs ?? 300));
+    this.maxPollAttempts = Math.max(1, Number(maxPollAttempts || 120));
   }
 
   getCapabilities() {
     return {
       ...super.getCapabilities(),
       uploadLocal: true,
+      downloadDirect: true,
     };
   }
 
@@ -255,6 +259,9 @@ export class QuarkPanHttpProvider extends BaseNetdiskProvider {
         size: Number(f.size || 0),
         format_type: String(f.format_type || ''),
         ban: Boolean(f.ban),
+        category: Number(f.category || 0),
+        backup_source: Boolean(f.backup_source),
+        dir_init_lock: Boolean(f.dir_init_lock),
         updated_at: Number(f.updated_at || 0),
       })),
       total: Number(res.metadata?._total ?? files.length),
@@ -284,9 +291,12 @@ export class QuarkPanHttpProvider extends BaseNetdiskProvider {
           data: td,
         };
       }
-      if (retryIndex + 1 < maxAttempts) await delay(intervalMs);
+      if (retryIndex + 1 < maxAttempts) {
+        const stepMs = intervalMs > 0 && retryIndex >= 10 ? Math.max(intervalMs, 1000) : intervalMs;
+        if (stepMs > 0) await delay(stepMs);
+      }
     }
-    return { ok: false, code: 'TASK_TIMEOUT', mode: 'live_http', provider: 'quark', task_id: tid, message: `夸克异步任务轮询超时` };
+    return { ok: false, code: 'TASK_TIMEOUT', mode: 'live_http', provider: 'quark', task_id: tid, message: `夸克异步任务轮询超时（已轮询 ${maxAttempts} 次）` };
   }
 
   async createDir({ pdirFid = '0', fileName } = {}) {
@@ -349,7 +359,25 @@ export class QuarkPanHttpProvider extends BaseNetdiskProvider {
     return { ok: true, code: 'OK', mode: 'live_http', provider: 'quark', fid: safeFid, file_name: safeName };
   }
 
-  async transferShareUrl({ shareUrl, passcode = '', toPdirFid = '0', cleanAds = true, autoRename = false } = {}) {
+  async moveFiles({ fids = [], fileIds = [], toPdirFid = '0', targetDirId = '' } = {}) {
+    if (!this.hasCredential()) return unconfiguredResult('quark');
+    const rawList = Array.isArray(fids) && fids.length > 0 ? fids : fileIds;
+    const list = (Array.isArray(rawList) ? rawList : [rawList]).map((x) => String(x || '').trim()).filter(Boolean);
+    if (list.length === 0) return { ok: true, code: 'OK', mode: 'live_http', provider: 'quark', moved_fids: [], skipped: true };
+    const destFid = String(targetDirId || toPdirFid || '0').trim() || '0';
+    const res = await this._requestJson('POST', '/file/move', {
+      body: { action_type: 1, filelist: list, to_pdir_fid: destFid, exclude_fids: [] },
+    });
+    if (!res.ok) return res;
+    const taskId = String(res.data?.task_id || '').trim();
+    if (taskId && !res.data?.finish) {
+      const pollRes = await this.pollTask(taskId);
+      if (!pollRes.ok) return pollRes;
+    }
+    return { ok: true, code: 'OK', mode: 'live_http', provider: 'quark', moved_fids: list, to_pdir_fid: destFid, task_id: taskId };
+  }
+
+  async transferShareUrl({ shareUrl, passcode = '', toPdirFid = '0', cleanAds = true, autoRename = false, selectedFids = [] } = {}) {
     if (!this.hasCredential()) return unconfiguredResult('quark');
     const parsed = parseQuarkShareUrl(shareUrl);
     if (!parsed.ok) {
@@ -370,7 +398,7 @@ export class QuarkPanHttpProvider extends BaseNetdiskProvider {
         pdir_fid: '0',
         force: 0,
         _page: 1,
-        _size: 50,
+        _size: 100,
         _fetch_banner: 0,
         _fetch_share: 1,
         _fetch_total: 1,
@@ -379,12 +407,27 @@ export class QuarkPanHttpProvider extends BaseNetdiskProvider {
     });
     if (!detailRes.ok) return detailRes;
     const shareFiles = Array.isArray(detailRes.data?.list) ? detailRes.data.list : [];
-    if (shareFiles.length === 0) {
-      return { ok: false, code: 'EMPTY_SHARE', mode: 'live_http', provider: 'quark', pwd_id: parsed.pwdId, message: '夸克分享页文件列表为空或已失效' };
+
+    const selList = Array.isArray(selectedFids) ? selectedFids.filter(Boolean) : [];
+    let fidList = [];
+    let fidTokenList = [];
+    if (selList.length > 0) {
+      const rootByFid = new Map(shareFiles.map((f) => [String(f.fid || ''), f]));
+      for (const s of selList) {
+        const fid = typeof s === 'object' ? String(s.fid || s.fileId || '').trim() : String(s || '').trim();
+        if (!fid) continue;
+        const tok = (typeof s === 'object' ? String(s.fidToken || s.share_fid_token || '').trim() : '') || String(rootByFid.get(fid)?.share_fid_token || '');
+        fidList.push(fid);
+        fidTokenList.push(tok);
+      }
+    } else {
+      fidList = shareFiles.map((f) => String(f.fid || '')).filter(Boolean);
+      fidTokenList = shareFiles.map((f) => String(f.share_fid_token || ''));
     }
 
-    const fidList = shareFiles.map((f) => String(f.fid || '')).filter(Boolean);
-    const fidTokenList = shareFiles.map((f) => String(f.share_fid_token || ''));
+    if (fidList.length === 0) {
+      return { ok: false, code: 'EMPTY_SHARE', mode: 'live_http', provider: 'quark', pwd_id: parsed.pwdId, message: '夸克分享页文件列表为空或所选文件不存在' };
+    }
 
     const saveRes = await this._requestJson('POST', '/share/sharepage/save', {
       body: {
@@ -683,5 +726,353 @@ export class QuarkPanHttpProvider extends BaseNetdiskProvider {
       sha1,
       parts_count: uploadedParts.length,
     };
+  }
+
+  /**
+   * 夸克零落盘纯内存分片直传（本地写入 0 B，峰值内存恒定单分片大小）：
+   * 1. /file/upload/pre + /file/update/hash 优先探测云端秒传（zero_disk_instant）；
+   * 2. 未秒传则循环向 readChunk(offset, sliceLen) 拉取纯内存分片直传 OSS -> XML 合并 -> /file/upload/finish！
+   */
+  async uploadFromStreamSource({
+    fileName = '',
+    size = 0,
+    md5 = '',
+    sha1 = '',
+    mimeType = '',
+    toPdirFid = '0',
+    readChunk = null,
+    onProgress = null,
+  } = {}) {
+    if (!this.hasCredential()) return unconfiguredResult('quark');
+    const finalFileName = String(fileName || '').trim();
+    if (!finalFileName || !md5 || !sha1 || typeof readChunk !== 'function') {
+      return { ok: false, code: 'BAD_REQUEST', mode: 'live_http', provider: 'quark', message: '夸克零落盘上传缺少 fileName/md5/sha1 或 readChunk' };
+    }
+    const totalSize = Math.max(0, Number(size || 0));
+    const finalMime = String(mimeType || guessMimeType(finalFileName));
+    const nowMs = Date.now();
+
+    const preRes = await this._requestJson('POST', '/file/upload/pre', {
+      body: {
+        ccp_hash_update: true,
+        dir_name: '',
+        file_name: finalFileName,
+        format_type: finalMime,
+        l_created_at: nowMs,
+        l_updated_at: nowMs,
+        pdir_fid: String(toPdirFid || '0'),
+        size: totalSize,
+        md5,
+        sha1,
+      },
+    });
+    if (!preRes.ok) return preRes;
+
+    const preData = preRes.data || {};
+    if (preData.finish === true) {
+      if (onProgress) onProgress({ uploadedBytes: totalSize, totalBytes: totalSize, percent: 100 });
+      return {
+        ok: true,
+        code: 'OK',
+        mode: 'live_http',
+        provider: 'quark',
+        rapid_upload: true,
+        transferMode: 'zero_disk_instant',
+        localDiskPeakBytes: 0,
+        fid: String(preData.fid || ''),
+        task_id: String(preData.task_id || ''),
+        file_name: finalFileName,
+        size: totalSize,
+        md5,
+        sha1,
+      };
+    }
+
+    const taskId = String(preData.task_id || '').trim();
+    const uploadId = String(preData.upload_id || '').trim();
+    const objKey = String(preData.obj_key || '').trim();
+    const authInfo = String(preData.auth_info || '');
+    const bucket = String(preData.bucket || '');
+    const rawUploadUrl = String(preData.upload_url || '').trim();
+    const ossCallback = preData.callback && typeof preData.callback === 'object' ? preData.callback : null;
+    const partSize = Math.max(64 * 1024, Number(preRes.metadata?.part_size || preData.part_size || 4 * 1024 * 1024));
+
+    if (taskId) {
+      const hashRes = await this._requestJson('POST', '/file/update/hash', { body: { md5, sha1, task_id: taskId } });
+      if (hashRes.ok && hashRes.data?.finish === true) {
+        if (onProgress) onProgress({ uploadedBytes: totalSize, totalBytes: totalSize, percent: 100 });
+        return {
+          ok: true,
+          code: 'OK',
+          mode: 'live_http',
+          provider: 'quark',
+          rapid_upload: true,
+          transferMode: 'zero_disk_instant',
+          localDiskPeakBytes: 0,
+          fid: String(hashRes.data?.fid || preData.fid || ''),
+          task_id: taskId,
+          file_name: finalFileName,
+          size: totalSize,
+          md5,
+          sha1,
+        };
+      }
+    }
+
+    if (!taskId || (!rawUploadUrl && !bucket)) {
+      return { ok: false, code: 'UPLOAD_PRE_INCOMPLETE', mode: 'live_http', provider: 'quark', message: '夸克预上传未返回完整分片参数' };
+    }
+
+    const buildOssObjectUrl = (overrideUrl = '') => {
+      if (overrideUrl) return new URL(overrideUrl);
+      if (/^https?:\/\//i.test(rawUploadUrl)) {
+        const parsedRaw = new URL(rawUploadUrl);
+        if (/^(127\.0\.0\.1|localhost)$/i.test(parsedRaw.hostname)) return parsedRaw;
+        const targetHost = bucket && !parsedRaw.hostname.startsWith(`${bucket}.`) ? `${bucket}.${parsedRaw.hostname}` : parsedRaw.hostname;
+        return new URL(`https://${targetHost}/${objKey.replace(/^\/+/, '')}`);
+      }
+      const host = bucket && !rawUploadUrl.includes(bucket) ? `${bucket}.${rawUploadUrl}` : rawUploadUrl;
+      return new URL(`https://${host}/${objKey.replace(/^\/+/, '')}`);
+    };
+
+    const resolvePartUploadUrl = (partNumber, authOverrideUrl = '') => {
+      const u = buildOssObjectUrl(authOverrideUrl);
+      if (!u.searchParams.has('partNumber')) u.searchParams.set('partNumber', String(partNumber));
+      if (uploadId && !u.searchParams.has('uploadId')) u.searchParams.set('uploadId', uploadId);
+      return u.toString();
+    };
+
+    const totalParts = Math.max(1, Math.ceil(totalSize / partSize));
+    const uploadedParts = [];
+    let uploadedBytes = 0;
+
+    for (let i = 0; i < totalParts; i++) {
+      const partNumber = i + 1;
+      const offset = i * partSize;
+      const sliceLen = Math.min(partSize, Math.max(0, totalSize - offset));
+      let chunkBuf;
+      try {
+        const rawChunk = sliceLen > 0 ? await readChunk(offset, sliceLen) : Buffer.alloc(0);
+        chunkBuf = Buffer.isBuffer(rawChunk) ? rawChunk : Buffer.from(rawChunk || []);
+      } catch (err) {
+        return {
+          ok: false,
+          code: 'STREAM_CHUNK_READ_FAILED',
+          mode: 'live_http',
+          provider: 'quark',
+          part_number: partNumber,
+          message: sanitizeDiagnosticMessage(err?.message || err || `读取夸克零落盘分片 ${partNumber} 失败`),
+        };
+      }
+
+      const ossDate = new Date().toUTCString();
+      const canonicalResource = `/${bucket || 'quark'}/${objKey}?partNumber=${partNumber}&uploadId=${uploadId}`;
+      const authMeta = ['PUT', '', finalMime, ossDate, `x-oss-date:${ossDate}`, 'x-oss-user-agent:aliyun-sdk-js/6.6.1', canonicalResource].join('\n');
+
+      const authRes = await this._requestJson('POST', '/file/upload/auth', {
+        body: { auth_info: authInfo, auth_meta: authMeta, task_id: taskId, part_number: partNumber },
+      });
+      if (!authRes.ok) return authRes;
+
+      const authKey = String(authRes.data?.auth_key || '').trim();
+      const putUrl = resolvePartUploadUrl(partNumber, String(authRes.data?.upload_url || '').trim());
+
+      let putParsed;
+      try {
+        const putRaw = await this.httpClient(putUrl, {
+          method: 'PUT',
+          headers: {
+            'Content-Type': finalMime,
+            'x-oss-date': ossDate,
+            'x-oss-user-agent': 'aliyun-sdk-js/6.6.1',
+            ...(authKey ? { Authorization: authKey } : {}),
+          },
+          body: chunkBuf,
+          timeoutMs: Math.max(this.timeoutMs, 120000),
+        });
+        putParsed = await readHttpResponse(putRaw);
+      } catch (err) {
+        return { ok: false, code: 'UPLOAD_PART_NETWORK_ERROR', mode: 'live_http', provider: 'quark', part_number: partNumber, message: sanitizeDiagnosticMessage(err?.message || err) };
+      }
+      if (!putParsed.ok) {
+        return { ok: false, code: 'UPLOAD_PART_FAILED', mode: 'live_http', provider: 'quark', part_number: partNumber, http_status: putParsed.status, message: `夸克零落盘分片 ${partNumber}/${totalParts} 失败 HTTP ${putParsed.status}` };
+      }
+
+      const etag = String(putParsed.etag || putParsed.json?.etag || '').replace(/^"|"$/g, '');
+      uploadedParts.push({ part_number: partNumber, etag, size: chunkBuf.length });
+      uploadedBytes += chunkBuf.length;
+      if (onProgress) {
+        onProgress({ uploadedBytes, totalBytes: totalSize, percent: totalSize > 0 ? Math.min(99, Math.round((uploadedBytes / totalSize) * 100)) : 99 });
+      }
+    }
+
+    if (ossCallback && uploadId && objKey) {
+      const partsXml = uploadedParts.map((pt) => `<Part><PartNumber>${pt.part_number}</PartNumber><ETag>"${pt.etag}"</ETag></Part>`).join('');
+      const xmlBody = `<?xml version="1.0" encoding="UTF-8"?>\n<CompleteMultipartUpload>${partsXml}</CompleteMultipartUpload>`;
+      const contentMd5 = crypto.createHash('md5').update(xmlBody, 'utf8').digest('base64');
+      const callbackB64 = Buffer.from(JSON.stringify(ossCallback), 'utf8').toString('base64');
+      const ossDate = new Date().toUTCString();
+      const canonicalResource = `/${bucket || 'quark'}/${objKey}?uploadId=${uploadId}`;
+      const commitMeta = ['POST', contentMd5, 'application/xml', ossDate, `x-oss-callback:${callbackB64}`, `x-oss-date:${ossDate}`, 'x-oss-user-agent:aliyun-sdk-js/6.6.1', canonicalResource].join('\n');
+
+      const commitAuth = await this._requestJson('POST', '/file/upload/auth', {
+        body: { auth_info: authInfo, auth_meta: commitMeta, task_id: taskId },
+      });
+      if (!commitAuth.ok) return commitAuth;
+
+      const commitUrlObj = buildOssObjectUrl(String(commitAuth.data?.upload_url || '').trim());
+      commitUrlObj.searchParams.set('uploadId', uploadId);
+      const commitKey = String(commitAuth.data?.auth_key || '').trim();
+      const commitRaw = await this.httpClient(commitUrlObj.toString(), {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/xml',
+          'Content-MD5': contentMd5,
+          'x-oss-callback': callbackB64,
+          'x-oss-date': ossDate,
+          'x-oss-user-agent': 'aliyun-sdk-js/6.6.1',
+          ...(commitKey ? { Authorization: commitKey } : {}),
+        },
+        body: xmlBody,
+        timeoutMs: Math.max(this.timeoutMs, 120000),
+      });
+      const commitParsed = await readHttpResponse(commitRaw);
+      if (!commitParsed.ok) {
+        return { ok: false, code: 'UPLOAD_COMMIT_FAILED', mode: 'live_http', provider: 'quark', http_status: commitParsed.status, message: `夸克分片合并失败 HTTP ${commitParsed.status}` };
+      }
+    }
+
+    const finishRes = await this._requestJson('POST', '/file/upload/finish', {
+      body: { obj_key: objKey, task_id: taskId, md5, sha1, parts: uploadedParts },
+    });
+    if (!finishRes.ok) return finishRes;
+    if (onProgress) onProgress({ uploadedBytes: totalSize, totalBytes: totalSize, percent: 100 });
+    return {
+      ok: true,
+      code: 'OK',
+      mode: 'live_http',
+      provider: 'quark',
+      rapid_upload: false,
+      transferMode: 'zero_disk_stream',
+      localDiskPeakBytes: 0,
+      fid: String(finishRes.data?.fid || preData.fid || ''),
+      task_id: taskId,
+      file_name: finalFileName,
+      size: totalSize,
+      md5,
+      sha1,
+      parts_count: uploadedParts.length,
+    };
+  }
+
+  /** 递归列出已转存目录或文件清单（展开子目录、自动排除广告文件、汇总总字节） */
+  async listSavedFiles({ pdirFid = '0', savedFids = [], cleanAds = true, maxDepth = 4 } = {}) {
+    if (!this.hasCredential()) return unconfiguredResult('quark');
+    const files = [];
+    const allowedSet = Array.isArray(savedFids) && savedFids.length > 0 ? new Set(savedFids.map(String)) : null;
+
+    const walk = async (dirFid, prefix, depth, filterSet) => {
+      if (depth > maxDepth) return { ok: true };
+      let page = 1;
+      while (page <= 10) {
+        const listed = await this.listDir({ pdirFid: dirFid, page, size: 100 });
+        if (!listed.ok) return listed;
+        for (const f of listed.files || []) {
+          if (filterSet && !filterSet.has(String(f.fid))) continue;
+          if (cleanAds && !f.dir && isCloudAdFileName(f.file_name)) continue;
+          const relPath = prefix ? `${prefix}/${f.file_name}` : f.file_name;
+          if (f.dir) {
+            const sub = await walk(f.fid, relPath, depth + 1, null);
+            if (!sub.ok) return sub;
+          } else {
+            files.push({
+              fid: String(f.fid),
+              file_name: String(f.file_name),
+              relPath,
+              size: Number(f.size || 0),
+              pdir_fid: String(f.pdir_fid || dirFid),
+            });
+          }
+        }
+        if ((listed.files || []).length < 100) break;
+        page += 1;
+      }
+      return { ok: true };
+    };
+
+    const walked = await walk(String(pdirFid || '0'), '', 0, allowedSet);
+    if (!walked.ok) return walked;
+    const totalBytes = files.reduce((sum, f) => sum + Number(f.size || 0), 0);
+    return {
+      ok: true,
+      code: 'OK',
+      mode: 'live_http',
+      provider: 'quark',
+      files,
+      totalBytes,
+    };
+  }
+
+  /** 调用夸克 /file/download 获取带 Cookie 与桌面客户端 UA 鉴权的真实直链 */
+  async getDownloadUrl(fid) {
+    if (!this.hasCredential()) return unconfiguredResult('quark');
+    const targetFid = typeof fid === 'object' && fid !== null ? String(fid.fid || fid.file_id || '').trim() : String(fid || '').trim();
+    if (!targetFid) {
+      return { ok: false, code: 'BAD_REQUEST', mode: 'live_http', provider: 'quark', message: 'fid 不能为空' };
+    }
+    const res = await this._requestJson('POST', '/file/download', {
+      query: { pr: 'ucpro', fr: 'pc' },
+      headers: { 'User-Agent': QUARK_CLIENT_DOWNLOAD_UA },
+      body: { fids: [targetFid] },
+    });
+    if (!res.ok) {
+      if (/download\s*file\s*size\s*limit|size\s*limit/i.test(String(res.message || ''))) {
+        return {
+          ...res,
+          code: 'QUARK_DOWNLOAD_SIZE_LIMIT',
+          message: '夸克官方对当前超大单文件直链导出有体积限制，建议缩小单文件体积、使用「选文件」勾选子文件或仅做夸克同盘转存',
+        };
+      }
+      return res;
+    }
+    const list = Array.isArray(res.data) ? res.data : Array.isArray(res.data?.list) ? res.data.list : res.data?.download_url ? [res.data] : [];
+    const entry = list.find((item) => item && (item.download_url || item.url)) || list[0];
+    const downloadUrl = String(entry?.download_url || entry?.url || '').trim();
+    if (!downloadUrl) {
+      return { ok: false, code: 'QUARK_DOWNLOAD_URL_MISSING', mode: 'live_http', provider: 'quark', message: '夸克未返回有效文件下载直链' };
+    }
+    const cookie = this._resolveCookie();
+    return {
+      ok: true,
+      code: 'OK',
+      mode: 'live_http',
+      provider: 'quark',
+      fid: targetFid,
+      file_name: String(entry?.file_name || ''),
+      size: Number(entry?.size || 0),
+      download_url: downloadUrl,
+      headers: {
+        Cookie: cookie,
+        Referer: 'https://pan.quark.cn/',
+        Origin: 'https://pan.quark.cn',
+        'User-Agent': QUARK_CLIENT_DOWNLOAD_UA,
+      },
+    };
+  }
+
+  /** 将夸克云端文件流式下载到本地并实时回调字节进度与速率 */
+  async downloadFileToLocal(fid, localPath, onProgress = null, opts = {}) {
+    const dlInfo = await this.getDownloadUrl(fid);
+    if (!dlInfo.ok) return dlInfo;
+    return streamDownloadToLocal({
+      url: dlInfo.download_url,
+      localPath,
+      headers: dlInfo.headers,
+      httpClient: this.httpClient,
+      timeoutMs: Math.max(this.timeoutMs, Number(opts.timeoutMs || 300000)),
+      onProgress,
+      signal: opts.signal || null,
+      provider: 'quark',
+    });
   }
 }

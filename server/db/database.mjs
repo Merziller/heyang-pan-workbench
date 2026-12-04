@@ -21,6 +21,7 @@ export const DEFAULT_PREFERENCES = Object.freeze({
   localStableSeconds: 10,
   autoCleanupEmptyDirs: true,
   reclaimedBytesTotal: 0,
+  crossDiskMaxBytes: 20 * 1024 * 1024 * 1024, // 20 GiB 默认跨盘临时缓存上限
   hotFolder: {
     enabled: false,
     dir: '',
@@ -60,6 +61,42 @@ export const DEFAULT_PREFERENCES = Object.freeze({
     minFreeBytes: 5 * 1024 * 1024 * 1024,
     tempTtlHours: 24,
     autoCleanAdsOnRelay: true,
+  },
+  remoteAccess: {
+    enabled: false,
+    publicUrl: '',
+    selectedLanIp: '',
+    mobileTokenEnc: '',
+    mobileTokenHint: '',
+    bindHost: '127.0.0.1',
+  },
+  notifyConfig: {
+    enabled: false,
+    channels: {
+      wecom: { enabled: false, webhookEnc: '', webhookHint: '' },
+      dingtalk: { enabled: false, webhookEnc: '', webhookHint: '', secretEnc: '', secretHint: '' },
+      feishu: { enabled: false, webhookEnc: '', webhookHint: '', secretEnc: '', secretHint: '' },
+      serverchan: { enabled: false, sendKeyEnc: '', sendKeyHint: '' },
+      pushplus: { enabled: false, tokenEnc: '', tokenHint: '', topic: '' },
+      custom_webhook: { enabled: false, urlEnc: '', urlHint: '', headersEnc: '', headersHint: '' },
+    },
+    events: {
+      task_completed: true,
+      cross_disk_completed: true,
+      dead_link_alert: true,
+      pool_capacity_fuse: true,
+      local_space_reclaimed: true,
+    },
+  },
+  brandKit: {
+    enabled: false,
+    placement: 'root_pinned',
+    subfolderName: '00_官方说明与福利',
+    pinnedPrefix: '00_',
+    applyOnRelay: true,
+    applyOnLocalIngest: true,
+    skipGoogleColdBackup: true,
+    replaceSamePrefix: false,
   },
 });
 
@@ -188,6 +225,7 @@ export class PanDatabase {
         is_void INTEGER NOT NULL DEFAULT 0,
         http_status INTEGER NOT NULL DEFAULT 0,
         last_reason TEXT NOT NULL DEFAULT '',
+        remote_path TEXT NOT NULL DEFAULT '',
         last_checked_at TEXT DEFAULT NULL,
         created_at TEXT NOT NULL,
         updated_at TEXT NOT NULL,
@@ -243,13 +281,107 @@ export class PanDatabase {
         created_at TEXT NOT NULL
       );
 
+      CREATE TABLE IF NOT EXISTS notify_logs (
+        id TEXT PRIMARY KEY,
+        event_type TEXT NOT NULL DEFAULT 'test',
+        channel_type TEXT NOT NULL,
+        channel_name TEXT NOT NULL DEFAULT '',
+        status TEXT NOT NULL DEFAULT 'sent',
+        title TEXT NOT NULL DEFAULT '',
+        message TEXT NOT NULL DEFAULT '',
+        http_status INTEGER NOT NULL DEFAULT 0,
+        error TEXT NOT NULL DEFAULT '',
+        created_at TEXT NOT NULL
+      );
+
+      CREATE TABLE IF NOT EXISTS promo_templates (
+        id TEXT PRIMARY KEY,
+        platform TEXT NOT NULL,
+        name TEXT NOT NULL,
+        is_builtin INTEGER NOT NULL DEFAULT 0,
+        blocks_json TEXT NOT NULL DEFAULT '[]',
+        hashtags_json TEXT NOT NULL DEFAULT '[]',
+        footer_text TEXT NOT NULL DEFAULT '',
+        link_style TEXT NOT NULL DEFAULT 'bullet',
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL
+      );
+
+      CREATE TABLE IF NOT EXISTS autopost_tasks (
+        id TEXT PRIMARY KEY,
+        name TEXT NOT NULL,
+        enabled INTEGER NOT NULL DEFAULT 0,
+        platform TEXT NOT NULL,
+        target_id TEXT NOT NULL DEFAULT '',
+        endpoint_enc TEXT NOT NULL DEFAULT '',
+        endpoint_hint TEXT NOT NULL DEFAULT '',
+        secret_enc TEXT NOT NULL DEFAULT '',
+        secret_hint TEXT NOT NULL DEFAULT '',
+        template_id TEXT NOT NULL DEFAULT '',
+        interval_minutes INTEGER NOT NULL DEFAULT 60,
+        active_hours_start INTEGER NOT NULL DEFAULT 9,
+        active_hours_end INTEGER NOT NULL DEFAULT 22,
+        category_filter TEXT NOT NULL DEFAULT 'all',
+        last_item_id TEXT NOT NULL DEFAULT '',
+        last_run_at TEXT DEFAULT NULL,
+        next_run_at TEXT DEFAULT NULL,
+        retry_count INTEGER NOT NULL DEFAULT 0,
+        last_status TEXT NOT NULL DEFAULT 'idle',
+        last_error TEXT NOT NULL DEFAULT '',
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL
+      );
+
+      CREATE TABLE IF NOT EXISTS autopost_logs (
+        id TEXT PRIMARY KEY,
+        task_id TEXT NOT NULL,
+        task_name TEXT NOT NULL DEFAULT '',
+        platform TEXT NOT NULL DEFAULT '',
+        item_id TEXT NOT NULL DEFAULT '',
+        item_title TEXT NOT NULL DEFAULT '',
+        status TEXT NOT NULL DEFAULT 'sent',
+        attempts INTEGER NOT NULL DEFAULT 1,
+        http_status INTEGER NOT NULL DEFAULT 0,
+        error TEXT NOT NULL DEFAULT '',
+        preview_text TEXT NOT NULL DEFAULT '',
+        created_at TEXT NOT NULL
+      );
+
+      CREATE TABLE IF NOT EXISTS brand_kit_assets (
+        id TEXT PRIMARY KEY,
+        kind TEXT NOT NULL DEFAULT 'local_file',
+        display_name TEXT NOT NULL,
+        file_name TEXT NOT NULL,
+        local_path TEXT NOT NULL,
+        pinned_prefix TEXT NOT NULL DEFAULT '00_',
+        ext TEXT NOT NULL DEFAULT '',
+        size_bytes INTEGER NOT NULL DEFAULT 0,
+        enabled INTEGER NOT NULL DEFAULT 1,
+        sort_order INTEGER NOT NULL DEFAULT 10,
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL
+      );
+
       CREATE INDEX IF NOT EXISTS idx_pool_provider ON pool_accounts(provider, enabled, tier);
       CREATE INDEX IF NOT EXISTS idx_library_links_item ON library_links(item_id, provider);
       CREATE INDEX IF NOT EXISTS idx_library_items_cat ON library_items(category, updated_at);
       CREATE INDEX IF NOT EXISTS idx_tasks_status ON tasks(status, created_at);
       CREATE INDEX IF NOT EXISTS idx_agent_msgs_session ON agent_messages(session_id, created_at);
       CREATE INDEX IF NOT EXISTS idx_audit_created ON audit_logs(created_at);
+      CREATE INDEX IF NOT EXISTS idx_notify_logs_created ON notify_logs(created_at);
+      CREATE INDEX IF NOT EXISTS idx_autopost_logs_created ON autopost_logs(created_at);
+      CREATE INDEX IF NOT EXISTS idx_brand_kit_order ON brand_kit_assets(enabled, sort_order, created_at);
     `);
+
+    // 幂等列迁移：老库自动补齐 library_links.remote_path（用于记录已存盘待实名建链的云端目录路径）
+    try {
+      const linkCols = this.db.prepare('PRAGMA table_info(library_links)').all();
+      if (!linkCols.some((c) => c.name === 'remote_path')) {
+        this.db.exec("ALTER TABLE library_links ADD COLUMN remote_path TEXT NOT NULL DEFAULT '';");
+      }
+    } catch {
+      // ignore if already migrated
+    }
   }
 
   _seedDefaultPreferences() {

@@ -277,7 +277,17 @@ window.__ModuleLoader__?.load({
         }
       })
       const [loaded, setLoaded] = useState(false)
+      const [loadTimedOut, setLoadTimedOut] = useState(false)
       const [reloadSeq, setReloadSeq] = useState(0)
+
+      useEffect(() => {
+        if (loaded) {
+          setLoadTimedOut(false)
+          return
+        }
+        const timer = window.setTimeout(() => setLoadTimedOut(true), 10000)
+        return () => window.clearTimeout(timer)
+      }, [loaded, reloadSeq])
 
       const syncToFrame = useCallback(
         (nextTheme, nextSkin) => {
@@ -383,11 +393,39 @@ window.__ModuleLoader__?.load({
                   color: theme === 'light' ? '#0F172A' : '#E2E8F0',
                   fontFamily: '"Noto Sans SC", system-ui, sans-serif',
                   zIndex: 2,
-                  pointerEvents: 'none',
+                  pointerEvents: loadTimedOut ? 'auto' : 'none',
                 },
               },
               h(SvgIcon, { name: 'cloud', size: 28, color: theme === 'light' ? '#0066FF' : '#00E5FF' }),
-              h('div', { style: { fontSize: '14px', fontWeight: 600, letterSpacing: '0.02em' } }, `正在连接${BRAND_NAME}...`),
+              h(
+                'div',
+                { style: { fontSize: '14px', fontWeight: 600, letterSpacing: '0.02em' } },
+                loadTimedOut ? `${BRAND_NAME}引擎响应较慢` : `正在连接${BRAND_NAME}...`,
+              ),
+              loadTimedOut
+                ? h(
+                    'button',
+                    {
+                      type: 'button',
+                      onClick: () => {
+                        setLoadTimedOut(false)
+                        setReloadSeq((n) => n + 1)
+                      },
+                      style: {
+                        marginTop: '4px',
+                        padding: '7px 14px',
+                        borderRadius: '8px',
+                        border: '1px solid rgba(0, 229, 255, 0.45)',
+                        background: 'rgba(0, 229, 255, 0.14)',
+                        color: theme === 'light' ? '#0066FF' : '#00E5FF',
+                        fontSize: '12.5px',
+                        fontWeight: 600,
+                        cursor: 'pointer',
+                      },
+                    },
+                    '重试连接',
+                  )
+                : null,
             )
           : null,
         h('iframe', {

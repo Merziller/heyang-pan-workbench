@@ -6,16 +6,17 @@
 import { get, post, del, asList } from './api.js';
 import { icon } from './icons.js';
 import { esc, toast, toastError, openModal, copyText } from './ui.js';
-import { pick, fmtRel, uid } from './domain.js';
+import { pick, fmtRel, uid, agentToolInfo } from './domain.js';
 import { persist } from './store.js';
 
 const QUICK = [
   { icon: 'activity', text: '巡检全部网盘空间与死链' },
   { icon: 'search', text: '搜 Python 自动化课件并测活' },
+  { icon: 'layers', text: '帮我智能整理云盘根目录散落文件' },
   { icon: 'broom', text: '清理临时转存区' },
   { icon: 'flame', text: '开启热文件夹边传边删循环腾空间' },
   { icon: 'upload', text: '扫描下载目录上传夸克+GDrive冷备并清源' },
-  { icon: 'wand', text: '为资料库最新 5 份资料生成多盘推广文案' },
+  { icon: 'wand', text: '为资料库最新 5 份资料生成小红书风格爆款推广文案' },
 ];
 
 const TOOL_NAME = {
@@ -27,22 +28,87 @@ const TOOL_NAME = {
   merge_video_series: '多集视频合成',
   list_library: '查询资料库',
   check_library_health: '资料库健康巡检',
-  generate_promo_copy: '生成推广文案',
+  generate_promo_copy: '生成爆款推广文案',
   pool_overview: '号池总览',
   cleanup_temp_space: '清理临时转存区',
   toggle_hotfolder: '热文件夹开关',
   set_local_cleanup_policy: '本地删源策略',
   watch_and_cycle_folder: '边传边删循环接管',
+  organize_cloud_folder: '云端目录智能整理',
+  move_cloud_files: '云端文件归类移动',
 };
 
-/** 极简 Markdown（先转义后渲染，安全） */
+const PROMO_PLATFORM_LABELS = {
+  xiaohongshu: '小红书种草文案',
+  xhs: '小红书种草文案',
+  wechat: '微信朋友圈 / 群推文案',
+  wx: '微信朋友圈 / 群推文案',
+  qq: 'QQ 群直达文案',
+  qq_group: 'QQ 群直达文案',
+  zhihu: '知乎专栏文案',
+  bilibili: 'B 站简介 / 置顶文案',
+  bili: 'B 站简介 / 置顶文案',
+  tieba: '贴吧顶楼合集文案',
+  weibo: '微博话题短推文案',
+};
+
+function detectPromoCodeBlock(langRaw, bodyText) {
+  const lang = String(langRaw || '').trim().toLowerCase();
+  if (/^promo(?:$|[-_:](.+)$)/i.test(lang)) {
+    const suffix = lang.replace(/^promo[-_:]?/i, '').trim();
+    const label = PROMO_PLATFORM_LABELS[suffix] || (suffix ? `推广文案 · ${suffix}` : '成品推广文案');
+    return { isPromo: true, label };
+  }
+  // 兜底识别：无语言名或 text/txt/copy/markdown 围栏，且内容包含典型推广文案特征（网盘链接 + 话题/提取码/领取引导）
+  if (!lang || /^(text|txt|plain|copy|markdown|md)$/.test(lang)) {
+    const hasCloudUrl = /https?:\/\/(?:pan\.quark\.cn|pan\.baidu\.com|drive\.uc\.cn|pan\.xunlei\.com|www\.alipan\.com|yun\.139\.com)/i.test(bodyText);
+    const hasPromoCue = /(#[^\s#]{2,}|提取码|领取通道|核心卖点|夸克网盘|百度网盘|转存|合集|收藏)/i.test(bodyText);
+    if (hasCloudUrl && hasPromoCue && bodyText.trim().length >= 36) {
+      const guessLabel = /小红书/.test(bodyText)
+        ? '小红书种草文案'
+        : /朋友圈|微信/.test(bodyText)
+          ? '微信朋友圈 / 群推文案'
+          : /QQ群|群友/.test(bodyText)
+            ? 'QQ 群直达文案'
+            : /知乎/.test(bodyText)
+              ? '知乎专栏文案'
+              : /B站|三连/.test(bodyText)
+                ? 'B 站简介 / 置顶文案'
+                : '成品推广文案';
+      return { isPromo: true, label: guessLabel };
+    }
+  }
+  return { isPromo: false, label: '' };
+}
+
+/** 极简 Markdown（先转义后渲染，安全；内置成品推广文案卡片一键复制） */
 function mdLite(src) {
   const text = String(src || '');
   const blocks = text.split(/```/);
   return blocks.map((part, i) => {
     if (i % 2 === 1) {
-      const body = part.replace(/^[a-zA-Z0-9_-]*\n/, '');
-      return `<pre class="code">${esc(body.replace(/\n$/, ''))}</pre>`;
+      const nlIdx = part.indexOf('\n');
+      const firstLine = nlIdx >= 0 ? part.slice(0, nlIdx).trim() : '';
+      const hasLangLine = nlIdx >= 0 && /^[a-zA-Z0-9_\-:\u4e00-\u9fa5]{1,36}$/.test(firstLine);
+      const langRaw = hasLangLine ? firstLine : '';
+      const body = (hasLangLine ? part.slice(nlIdx + 1) : part).replace(/\n$/, '');
+      const promo = detectPromoCodeBlock(langRaw, body);
+      if (promo.isPromo) {
+        const cleanBody = body.trim();
+        const chars = cleanBody.replace(/\s+/g, '').length;
+        return `<div class="promo-copy-card" data-promo-card>
+          <div class="promo-copy-head">
+            <div class="row" style="gap:6px;min-width:0">
+              <span class="promo-copy-ico">${icon('wand', 'sm')}</span>
+              <span class="promo-copy-tag">${esc(promo.label)}</span>
+              <span class="badge plain muted mono">${chars} 字</span>
+            </div>
+            <button type="button" class="btn xs primary" data-copy-promo>${icon('copy', 'sm')}一键复制推广文案</button>
+          </div>
+          <div class="promo-copy-body" data-promo-body>${esc(cleanBody)}</div>
+        </div>`;
+      }
+      return `<pre class="code">${esc(body)}</pre>`;
     }
     // 剥离模型偶发输出的伪 HTML 标签（如 <badge>、<escape>），仅保留文字
     const lines = esc(part.replace(/<\/?[a-zA-Z][\w-]*(?:\s[^<>]*)?>/g, '')).split(/\n/);
@@ -273,11 +339,11 @@ export function mountCockpit(el, ctx) {
           if (led) led.className = `led ${ok ? 'on' : 'warn'}`;
           const live = pick(r, 'model', 'activeModel', 'resolvedModel');
           if (ok && live) m.querySelector('.ellipsis').textContent = `${live} · ${label}`;
-          m.title = ok ? '模型已连通' : (pick(r, 'message') || '模型暂未连通，可在号池节点页调整配置');
+          m.title = ok ? '模型已连通' : (pick(r, 'message') || '模型暂未连通，可在系统设置页调整配置');
         }).catch(() => {});
       }
       m.innerHTML = `<span class="led ${conn === false ? 'warn' : 'on'}"></span><span class="ellipsis">${esc(model)} · ${esc(label)}</span>`;
-      m.title = conn === false ? '模型暂未连通，可在号池节点页调整配置' : '模型已就绪';
+      m.title = conn === false ? '模型暂未连通，可在系统设置页调整配置' : '模型已就绪';
     } catch {
       m.innerHTML = `<span class="led off"></span><span>引擎离线 · 默认 Magpie :3425</span>`;
     }
@@ -299,8 +365,9 @@ export function mountCockpit(el, ctx) {
     }
     if (s.type === 'tool_call') {
       const args = s.args && typeof s.args === 'object' ? Object.entries(s.args).slice(0, 6) : [];
+      const cnName = TOOL_NAME[s.tool] || (s.tool ? agentToolInfo(s.tool).label : '');
       return `<div class="tl-item tool"><span class="tl-dot"></span><div class="tl-body">
-        <div class="tl-head">${icon('tool', 'sm')}调用工具 <code>${esc(s.tool || 'tool')}</code><span class="muted">${esc(TOOL_NAME[s.tool] || '')}</span></div>
+        <div class="tl-head">${icon('tool', 'sm')}调用工具 <code>${esc(s.tool || 'tool')}</code><span class="muted">${esc(cnName)}</span></div>
         ${args.length ? `<div class="tl-args">${args.map(([k, v]) => `<span class="tl-arg"><b>${esc(k)}</b>${esc(stringify(v, 80).replace(/\s+/g, ' '))}</span>`).join('')}</div>` : s.args ? `<div class="tl-text mono">${esc(stringify(s.args, 300))}</div>` : ''}
       </div></div>`;
     }
@@ -397,6 +464,7 @@ export function mountCockpit(el, ctx) {
     t.status = t.error && !t.answer ? 'error' : 'done';
     current = null;
     setRunning(false);
+    ctx.setAgentVisual && ctx.setAgentVisual({ active: false });
     renderTurn(t);
     ctx.onFinished && ctx.onFinished();
   }
@@ -410,14 +478,24 @@ export function mountCockpit(el, ctx) {
     current = t;
     setRunning(true);
     render();
-    ctx.pulse && ctx.pulse({ kind: 'agent', strength: 2 });
+    ctx.setAgentVisual && ctx.setAgentVisual({ active: true, tool: 'agent_plan', label: '意图推演规划', stage: 0 });
+    ctx.pulse && ctx.pulse({ source: 'agent', kind: 'agent', stage: 1, strength: 2 });
     try {
       const res = await post('/agent/chat', { message: msg, sessionId: sessionId || undefined, stream: true }, { timeout: 600000 });
       const sid = pick(res, 'sessionId', 'session_id', 'session.id');
       if (sid) { sessionId = sid; t.sessionId = sid; persist.set('heyang-pan.agentSession', sid); }
-      // SSE 未送达时，用响应体中的步骤补全时间轴
+      // SSE 未送达时，用响应体中的步骤补全时间轴并驱动顶栏画布可视化回放
       const steps = asList(res, 'events', 'steps', 'trace', 'timeline');
-      if (steps.length && t.steps.length === 0) steps.forEach((s) => addStep(t, normEvent(s)));
+      if (steps.length && t.steps.length === 0) {
+        steps.forEach((s) => {
+          const ne = normEvent(s);
+          addStep(t, ne);
+          if (ne.type === 'tool_call' && ne.tool && ctx.setAgentVisual) {
+            const meta = agentToolInfo(ne.tool);
+            ctx.setAgentVisual({ active: true, tool: ne.tool, label: meta.label, stage: meta.stage });
+          }
+        });
+      }
       const answer = pick(res, 'answer', 'reply', 'content', 'message.content', 'final', 'text');
       if (answer && !t.answer) t.answer = typeof answer === 'string' ? answer : stringify(answer);
       if (res && res.ok === false && !t.answer) t.error = pick(res, 'message', 'error') || '执行失败';
@@ -481,6 +559,7 @@ export function mountCockpit(el, ctx) {
     turns = [];
     current = null;
     setRunning(false);
+    ctx.setAgentVisual && ctx.setAgentVisual({ active: false, immediate: true });
     render();
   }
 
@@ -506,6 +585,16 @@ export function mountCockpit(el, ctx) {
     if (b) send(b.dataset.quickText);
   });
   el.addEventListener('click', async (e) => {
+    const promoCopyBtn = e.target.closest('[data-copy-promo]');
+    if (promoCopyBtn) {
+      const card = promoCopyBtn.closest('[data-promo-card]');
+      const text = card?.querySelector('[data-promo-body]')?.textContent || '';
+      if (text.trim()) {
+        const ok = await copyText(text.trim());
+        toast(ok ? '推广文案已复制' : '复制失败', ok ? '可直接粘贴到小红书 / 微信群 / 朋友圈' : '', ok ? 'ok' : 'warn', 2600);
+      }
+      return;
+    }
     const b = e.target.closest('[data-ck]');
     const c = e.target.closest('[data-copy-turn]');
     if (c) {
@@ -518,9 +607,9 @@ export function mountCockpit(el, ctx) {
     if (act === 'new') newSession();
     if (act === 'history') openHistory();
     if (act === 'settings') {
-      ctx.navigate('pool', {
-        section: 'ai-model-config-section',
-        toastTitle: '已定位到 AI 模型配置',
+      ctx.navigate('settings', {
+        drawer: 'engine',
+        toastTitle: '已打开引擎与 AI 模型配置',
         toastMsg: '可切换本机 Magpie / 禾杨 AI 网关 / 自带密钥',
         exitCockpitFull: true,
         closeMobileCockpit: true,

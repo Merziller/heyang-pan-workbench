@@ -1,11 +1,10 @@
 /**
- * 工作舱 04 · 网盘号池 & 四形态节点设置
+ * 工作舱 04 · 网盘号池 & 多账号矩阵
  */
-import { get, post, put, patch, del, asList } from '../api.js';
+import { get, post, patch, del, asList, browserLoginApi } from '../api.js';
 import { icon } from '../icons.js';
 import { esc, delegate, toast, toastError, busy, empty, openModal, confirmDialog, badge, switchEl, formData, copyText } from '../ui.js';
 import { PANS, panInfo, fmtBytes, fmtRel, pick, pct } from '../domain.js';
-import { openSourcesModal, sourceRows } from '../sources.js';
 
 const CAP_NAME = {
   direct_upload: '本地直传',
@@ -20,18 +19,6 @@ const GROUP = {
   cold_backup: { name: '大空间冷备', cls: 'ok', icon: 'snow' },
   extended_probe: { name: '免登录测活', cls: 'muted', icon: 'activity' },
 };
-const DEPLOY_ICON = { local: 'monitor', laptop: 'laptop', 'spare-laptop': 'laptop', spare_laptop: 'laptop', server: 'server', docker: 'container', server_docker: 'container', nas: 'nas', nas_docker: 'nas' };
-const DEFAULT_PROFILES = [
-  { id: 'local', name: '本机', desc: '在当前电脑静默启动，浏览器访问 127.0.0.1:43120，私密隔舱可用。', command: 'node bin/heyang-pan-cli.mjs studio --open' },
-  { id: 'spare-laptop', name: '空闲笔记本', desc: '把闲置笔记本作为 7×24 下载与转存节点，局域网内访问。', command: 'node scripts/start-spare-laptop.mjs' },
-  { id: 'server', name: '服务器 Docker', desc: '云服务器容器化部署，强制访问令牌鉴权，自动关闭私密隔舱。', command: 'docker compose -f deploy/server/docker-compose.yml up -d' },
-  { id: 'nas', name: 'NAS Docker', desc: '群晖 / 威联通 / 飞牛 NAS 部署，挂载热文件夹与资料目录。', command: 'docker compose -f deploy/nas/docker-compose.nas.yml up -d' },
-];
-const AI_PRESETS = [
-  { id: 'magpie', name: '本机 Magpie（免费）', baseUrl: 'http://127.0.0.1:3425/v1', desc: '默认：本机免费模型网关，零成本、数据不出本机' },
-  { id: 'heyangai', name: '禾杨 AI 网关', baseUrl: 'https://api.heyangai.com/v1', desc: '禾杨智绘托管网关，需填写访问密钥' },
-  { id: 'byok', name: '自带密钥（BYOK）', baseUrl: '', desc: '任意 OpenAI 兼容接口，自填地址、模型与密钥' },
-];
 
 /** 支持本机辅助扫码一键登录的主力网盘 */
 const BROWSER_LOGIN_PROVIDERS = new Set(['quark', 'baidu', 'uc', 'xunlei', 'aliyun', 'caiyun']);
@@ -131,17 +118,17 @@ const FALLBACK_LOGIN_GUIDES = {
   google_drive: {
     provider: 'google_drive',
     name: 'Google Drive',
-    loginUrl: 'https://rclone.org/drive/',
-    credentialLabel: 'rclone remote 名称或 OAuth JSON',
-    requiredFields: ['rclone remote（如 gdrive:）'],
+    loginUrl: 'https://console.cloud.google.com/apis/credentials?hl=zh-CN',
+    credentialLabel: 'Google 官方 OAuth 2.0 / Service Account / rclone',
+    requiredFields: ['Client ID & Client Secret（或 Service Account JSON / rclone remote）'],
     supportsBrowserLogin: false,
     steps: [
-      '在本机安装 rclone，打开终端执行下方 rclone config 命令，选择 n 新建 remote（如命名为 gdrive），类型选择 drive。',
-      '按提示在浏览器完成一次 Google 账号 OAuth 授权，确认能执行 rclone lsd gdrive: 列出目录。',
-      '在上方凭据框直接填写 remote 名称（例如 gdrive:），角色建议选择「冷备通道」用于大空间备份。',
+      '方式一（推荐 · 免装 rclone）：在 Google Cloud Console 创建 OAuth 桌面应用凭据或导入 credentials.json，点击「打开 Google 官方安全授权页」即可一键授权直连官方 Drive API v3。',
+      '也可在方式一内展开直接粘贴 Google Cloud Service Account JSON（JWT RS256 零依赖直连）。',
+      '方式二（可选兼容）：如本机已安装配置好 rclone，可直接切换至 rclone 兼容模式填写 remote 名称（如 gdrive:）。',
     ],
     consoleCommand: 'rclone config',
-    hint: '填写 rclone remote 名称（如 gdrive:）或 OAuth 凭据 JSON',
+    hint: '填写 rclone remote 名称（如 gdrive:）或粘贴 Google Service Account JSON',
   },
 };
 
@@ -237,30 +224,29 @@ async function fetchLoginGuidesMap() {
   }
 }
 
-const mem = { deploy: null };
-
 export default {
   id: 'pool',
   no: '04',
   icon: 'pool',
   short: '号池节点',
-  long: '设置',
-  title: '网盘号池 · 节点设置',
+  long: '多账号',
+  title: '网盘号池 · 多账号矩阵',
   mount(el, ctx) {
     const { state } = ctx;
     let overview = state.poolOverview;
-    let profiles = null;
-    let agentCfg = null;
-    let prefs = state.prefs || {};
+    let highlightedAccId = '';
+    let highlightClearTimer = null;
 
     el.innerHTML = `
       <div class="view-head">
         <div>
-          <div class="eyebrow">${icon('pool', 'sm')}Bay 04 · Pool &amp; Nodes</div>
-          <h1 class="view-title">网盘号池 · 四形态节点设置</h1>
-          <p class="view-desc">8+1+扩展网盘全景状态矩阵，多账号平滑加权轮询与容量熔断；本机 / 空闲笔记本 / 服务器 / NAS 四形态部署，搜索源、合规过滤与 AI 模型集中配置。</p>
+          <div class="eyebrow">${icon('pool', 'sm')}Bay 04 · Pool &amp; Accounts</div>
+          <h1 class="view-title">网盘号池 · 多账号矩阵</h1>
+          <p class="view-desc">8+1+扩展网盘全景状态矩阵，多账号平滑加权轮询、本机双保险扫码登录与容量熔断保护。</p>
         </div>
         <div class="view-actions">
+          <button type="button" class="btn ghost" data-act="go-settings" title="前往独立的系统设置中心（引擎、部署、推送、品牌件、通知与备份）">${icon('sliders', 'sm')}系统设置</button>
+          <button type="button" class="btn ghost" data-act="monetize" title="免费开通右豹官方多网盘拉新推广资质">${icon('coins', 'sm')}开通拉新资质</button>
           <button class="btn" data-act="probe-all">${icon('activity', 'sm')}一键探活</button>
           <button class="btn" data-act="cleanup">${icon('broom', 'sm')}清理临时转存区</button>
           <button class="btn primary" data-act="add-account">${icon('plus', 'sm')}添加账号</button>
@@ -272,33 +258,6 @@ export default {
       <div class="panel mt" id="pool-accounts-section">
         <div class="panel-head"><h3>${icon('key')}多账号池</h3><span class="panel-sub">凭据经 AES-256-GCM 加密保存，界面永远脱敏显示</span></div>
         <div class="panel-body flush" data-accounts></div>
-      </div>
-      <div class="section-label">${icon('server', 'sm')}四形态部署</div>
-      <div data-deploy id="deploy-profiles-section"></div>
-      <div class="section-label">${icon('sliders', 'sm')}引擎设置</div>
-      <div class="grid grid-2">
-        <div class="panel" id="ai-model-config-section">
-          <div class="panel-head"><h3>${icon('brain')}AI 模型配置</h3><span class="panel-sub" data-ai-status></span></div>
-          <div class="panel-body" data-ai></div>
-        </div>
-        <div class="stack" style="gap:16px">
-          <div class="panel">
-            <div class="panel-head"><h3>${icon('globe')}聚合搜索源</h3><div class="panel-actions"><button class="btn xs" data-act="sources">${icon('sliders', 'sm')}管理</button></div></div>
-            <div class="panel-body flush" data-sources></div>
-          </div>
-          <div class="panel">
-            <div class="panel-head"><h3>${icon('shield')}合规与对接</h3></div>
-            <div class="panel-body stack" data-prefs></div>
-          </div>
-          <div class="panel">
-            <div class="panel-head"><h3>${icon('database')}演示数据</h3><span class="panel-sub">带明确演示标签，可一键清空</span></div>
-            <div class="panel-body row">
-              <button class="btn" data-act="demo-seed">${icon('download', 'sm')}加载演示数据</button>
-              <button class="btn danger" data-act="demo-clear">${icon('trash', 'sm')}清空演示数据</button>
-              <span class="muted small">默认开机保持干净真实状态，不会自动造数</span>
-            </div>
-          </div>
-        </div>
       </div>`;
 
     const $ = (s) => el.querySelector(s);
@@ -351,7 +310,7 @@ export default {
             <div class="liquid ${liquidCls} mt-s"><i style="--v:${total ? usage : 0}%"></i></div>
           </div>
           <div class="row small muted" style="gap:14px"><span>账号 <b class="mono" style="color:var(--text)">${pv.activeCount ?? 0}</b>/${pv.accountCount ?? 0}</span>${pv.circuitOpenCount ? `<span style="color:var(--warn)">熔断 ${pv.circuitOpenCount}</span>` : ''}</div>`}
-          ${pv.group === 'cold_backup' && env ? `<div class="small ${pick(env, 'available', 'rcloneAvailable', 'ok') ? '' : 'muted'}">${icon(pick(env, 'available', 'rcloneAvailable', 'ok') ? 'okCircle' : 'info', 'sm')} ${esc(pick(env, 'message', 'summary') || (pick(env, 'available', 'rcloneAvailable') ? `已探测到 rclone ${pick(env, 'version') || ''}` : '未探测到 rclone，可按指引配置 remote'))}</div>` : ''}
+          ${pv.group === 'cold_backup' ? `<div class="small ${pv.activeCount > 0 || pick(env, 'available', 'oauthAvailable', 'ok') ? '' : 'muted'}">${icon(pv.activeCount > 0 ? 'okCircle' : 'cloud', 'sm')} ${esc(pv.activeCount > 0 ? 'Google Drive 冷备通道在线 · 官方 OAuth 极简授权' : '大空间冷备 · 支持一键官方 OAuth 极简授权')}</div>` : ''}
           <div class="rc-pans">${caps.map((c) => `<span class="badge plain ${c === 'cold_backup' ? 'ok' : c === 'link_check_only' ? 'muted' : 'accent'}">${esc(CAP_NAME[c] || c)}</span>`).join('')}</div>
         </article>`;
       }).join('')}</div>`;
@@ -376,168 +335,45 @@ export default {
         <tbody>${list.map((a) => {
           const usage = Number(a.usagePercent ?? pct(a.quotaUsedBytes, a.quotaTotalBytes));
           const info = panInfo(a.provider);
-          return `<tr data-aid="${esc(a.id)}">
+          const isNew = highlightedAccId && String(a.id) === String(highlightedAccId);
+          return `<tr data-aid="${esc(a.id)}" class="${isNew ? 'acc-just-added focus-flash' : ''}">
             <td><span class="pan-tag" style="--pan-c:${info.color}"><i>${esc(info.mark)}</i>${esc(info.short)}</span></td>
-            <td><div class="row-title" style="max-width:200px">${esc(a.name)}</div><div class="tiny muted mono">${esc(a.credentialHint || '—')}${a.isDemo ? ' · 演示' : ''}</div></td>
+            <td><div class="row nowrap" style="gap:6px"><span class="row-title" style="max-width:200px">${esc(a.name)}</span>${isNew ? badge('刚刚导入', 'ok plain') : ''}</div><div class="tiny muted mono">${esc(a.credentialHint || '—')}${a.isDemo ? ' · 演示' : ''}</div></td>
             <td class="small">${esc(a.role === 'backup' ? '冷备' : a.role === 'promo' ? '推广' : a.role || '推广')} · T${esc(a.tier ?? 1)}</td>
             <td class="num">${esc(a.weight ?? 10)}</td>
-            <td>${accountStatus(a)}${a.lastError ? `<div class="tiny" style="color:var(--danger);max-width:200px" title="${esc(a.lastError)}">${esc(a.lastError).slice(0, 40)}</div>` : ''}</td>
+            <td>${accountStatus(a)}${(() => {
+              const isReady = Boolean(a.enabled && !a.circuitOpen && a.hasCredential && a.status !== 'error' && a.status !== 'auth_expired');
+              const quotaFallback = Boolean(pick(a, 'quotaFallback', 'probe.quotaFallback', 'meta.quotaFallback', 'lastProbe.quotaFallback'));
+              const writeWarn = pick(a, 'writeWarning', 'probe.writeWarning', 'meta.writeWarning', 'lastProbe.writeWarning');
+              const warnText = typeof writeWarn === 'string' && writeWarn.trim()
+                ? writeWarn.trim()
+                : '当前账号可读目录与容量，若上传或转存提示令牌过期，点击「编辑 → 本机扫码」重新同步网页会话即可';
+              const parts = [];
+              if (isReady && (quotaFallback || writeWarn)) {
+                parts.push(`<div class="acc-write-hint" title="${esc(warnText)}">目录正常 · 写入若受限请重扫</div>`);
+              }
+              if (a.lastError) {
+                parts.push(`<div class="tiny" style="color:var(--danger);max-width:200px" title="${esc(a.lastError)}">${esc(a.lastError).slice(0, 40)}</div>`);
+              }
+              return parts.join('');
+            })()}</td>
             <td>${a.quotaTotalBytes ? `<div class="liquid ${usage > 92 ? 'danger' : usage > 80 ? 'warn' : ''}" style="height:8px"><i style="--v:${usage}%"></i></div><div class="tiny muted mono mt-s">${fmtBytes(a.quotaFreeBytes)} 可用 · 阈值 ${fmtBytes(a.minFreeBytes)}</div>` : '<span class="muted small">待探活</span>'}</td>
             <td class="small muted">${esc(fmtRel(a.lastProbedAt))}</td>
             <td style="text-align:right;white-space:nowrap">
-              <button class="btn xs" data-act="probe" data-aid="${esc(a.id)}">${icon('activity', 'sm')}探活</button>
+              <button type="button" class="btn xs" data-act="probe" data-aid="${esc(a.id)}">${icon('activity', 'sm')}探活</button>
               <label class="switch inline" title="启用 / 停用" style="display:inline-flex;vertical-align:middle;margin:0 4px"><input type="checkbox" data-toggle-acc="${esc(a.id)}" ${a.enabled ? 'checked' : ''}/><span class="track"></span></label>
-              <button class="icon-btn sm bare" data-act="edit-account" data-aid="${esc(a.id)}" title="编辑" aria-label="编辑">${icon('sliders', 'sm')}</button>
-              <button class="icon-btn sm bare" data-act="del-account" data-aid="${esc(a.id)}" title="删除" aria-label="删除">${icon('trash', 'sm')}</button>
+              <button type="button" class="icon-btn sm bare" data-act="edit-account" data-aid="${esc(a.id)}" title="编辑" aria-label="编辑">${icon('sliders', 'sm')}</button>
+              <button type="button" class="icon-btn sm bare" data-act="del-account" data-aid="${esc(a.id)}" title="删除" aria-label="删除">${icon('trash', 'sm')}</button>
             </td>
           </tr>`;
         }).join('')}</tbody></table></div>`;
-    }
-
-    /* ---------- 部署 ---------- */
-    function renderDeploy() {
-      const list = (profiles && profiles.length ? profiles : DEFAULT_PROFILES).map((p) => ({
-        id: String(pick(p, 'id', 'mode', 'key') || ''),
-        name: pick(p, 'name', 'title', 'label') || p.id,
-        desc: pick(p, 'description', 'desc', 'summary') || '',
-        command: pick(p, 'command', 'startCommand', 'cmd') || (Array.isArray(p.commands) ? p.commands.join('\n') : ''),
-        url: pick(p, 'url', 'accessUrl', 'endpoint') || '',
-        active: Boolean(pick(p, 'active', 'current', 'isCurrent')),
-        status: pick(p, 'status', 'connectivity', 'connected'),
-        notes: asList(p, 'notes', 'features', 'highlights'),
-        badge: pick(p, 'badge') || '',
-        authRequired: Boolean(p.authRequired),
-        isolationAllowed: p.isolationAllowed !== false,
-      }));
-      const curMode = pick(state.health, 'deployMode', 'runMode', 'mode') || prefs.deployMode;
-      if (!mem.deploy) mem.deploy = (list.find((p) => p.active || p.id === curMode) || list[0]).id;
-      const sel = list.find((p) => p.id === mem.deploy) || list[0];
-      const statusTxt = (p) => {
-        if (p.active || p.id === curMode) return badge('当前运行', 'ok live');
-        if (p.status === true || p.status === 'online' || p.status === 'connected') return badge('已连通', 'ok');
-        if (p.status === false || p.status === 'offline') return badge('未连通', 'muted');
-        return badge('可部署', 'muted');
-      };
-      $('[data-deploy]').innerHTML = `
-        <div class="grid grid-4 deploy-grid">${list.map((p) => `
-          <button class="res-card deploy-card ${p.id === sel.id ? 'selected' : ''}" data-act="deploy" data-id="${esc(p.id)}" aria-pressed="${p.id === sel.id}" style="text-align:left">
-            <div class="row between"><span class="file-ico">${icon(DEPLOY_ICON[p.id] || 'server')}</span>${statusTxt(p)}</div>
-            <div class="rc-title">${esc(p.name)}</div>
-            ${p.badge ? `<div><span class="badge plain accent">${esc(p.badge)}</span></div>` : ''}
-            <div class="muted small">${esc(p.desc)}</div>
-          </button>`).join('')}
-        </div>
-        <div class="panel mt">
-          <div class="panel-head"><h3>${icon('terminal')}${esc(sel.name)} · 启动命令</h3><div class="panel-actions"><button class="btn xs" data-act="copy-cmd">${icon('copy', 'sm')}复制</button></div></div>
-          <div class="panel-body stack">
-            <pre class="code" data-cmd>${esc(sel.command || '（该形态暂无启动命令）')}</pre>
-            ${sel.url ? `<div class="small">${icon('link', 'sm')} 访问地址：<span class="mono">${esc(sel.url)}</span></div>` : ''}
-            ${sel.notes.length ? `<ul class="small dim" style="margin:0;padding-left:18px">${sel.notes.map((n) => `<li>${esc(typeof n === 'string' ? n : pick(n, 'text', 'title') || '')}</li>`).join('')}</ul>` : ''}
-            ${sel.authRequired || !sel.isolationAllowed || /server/.test(sel.id) ? `<div class="notice warn">${icon('lock')}<div>服务器与 NAS 形态强制启用访问令牌，并<b>自动关闭本机私密隔离舱</b>，私密资料只在本机 127.0.0.1 下可见。</div></div>` : ''}
-          </div>
-        </div>`;
-    }
-
-    /* ---------- AI 模型 ---------- */
-    function renderAi() {
-      const c = agentCfg || {};
-      const provider = pick(c, 'providerPreset', 'provider', 'preset') || 'magpie';
-      const presetInfo = asList(c, 'presets').find((p) => p.id === provider);
-      const preset = AI_PRESETS.find((p) => p.id === provider) || AI_PRESETS[0];
-      const baseUrl = pick(c, 'baseUrl', 'base_url', 'endpoint') || preset.baseUrl;
-      const model = pick(c, 'model', 'modelId') || '';
-      const defaultModel = presetInfo ? presetInfo.defaultModel : '';
-      const models = asList(c, 'availableModels', 'models');
-      const connected = pick(c, 'connected', 'online', 'reachable', 'status.ok');
-      $('[data-ai-status]').innerHTML = connected === undefined ? '' : connected ? `<span class="badge ok live">已连通</span>` : `<span class="badge warn">未连通</span>`;
-      $('[data-ai]').innerHTML = `
-        <form class="stack" data-ai-form autocomplete="off">
-          <div class="target-grid" style="grid-template-columns:repeat(auto-fill,minmax(150px,1fr))">
-            ${AI_PRESETS.map((p) => `<label class="target" title="${esc(p.desc)}"><input type="radio" name="provider" value="${p.id}" ${p.id === preset.id ? 'checked' : ''}/><span class="pan-dot" style="--pan-c:var(--accent)">${icon(p.id === 'magpie' ? 'monitor' : p.id === 'heyangai' ? 'cloud' : 'key', 'sm')}</span><span>${esc(p.name)}</span>${icon('check', 'tick')}</label>`).join('')}
-          </div>
-          <div class="muted small" data-ai-desc>${esc(preset.desc)}</div>
-          <label class="field"><span>接口地址（OpenAI 兼容）</span><input class="input mono" name="baseUrl" value="${esc(baseUrl)}" placeholder="http://127.0.0.1:3425/v1" /></label>
-          <div class="grid grid-2">
-            <label class="field"><span>模型</span>
-              ${models.length ? `<select class="select" name="model"><option value="">自动选择可用免费模型</option>${models.map((m) => { const id = typeof m === 'string' ? m : pick(m, 'id', 'name'); return `<option value="${esc(id)}" ${id === model ? 'selected' : ''}>${esc(id)}</option>`; }).join('')}</select>` : `<input class="input mono" name="model" value="${esc(model)}" placeholder="${esc(defaultModel ? `留空自动选择（默认 ${defaultModel}）` : '留空自动探测 /v1/models')}" />`}
-            </label>
-            <label class="field" data-key-field ${preset.id === 'magpie' ? 'hidden' : ''}><span>访问密钥 ${c.hasApiKey ? '<span class="badge plain ok">已保存</span>' : ''}</span><input class="input mono" name="apiKey" type="password" placeholder="${c.hasApiKey ? '留空保持不变' : '请输入访问密钥'}" /></label>
-          </div>
-          <div class="row"><button type="submit" class="btn primary">${icon('check', 'sm')}保存模型配置</button><button type="button" class="btn ghost" data-act="ai-test">${icon('zap', 'sm')}测试连通</button></div>
-        </form>`;
-      const form = $('[data-ai-form]');
-      form.addEventListener('change', (e) => {
-        if (e.target.name !== 'provider') return;
-        const p = AI_PRESETS.find((x) => x.id === e.target.value);
-        form.querySelector('[data-ai-desc]').textContent = p.desc;
-        if (p.baseUrl) form.querySelector('[name=baseUrl]').value = p.baseUrl;
-        else form.querySelector('[name=baseUrl]').value = '';
-        form.querySelector('[data-key-field]').hidden = p.id === 'magpie';
-      });
-      form.addEventListener('submit', (e) => {
-        e.preventDefault();
-        const d = formData(form);
-        const body = { providerPreset: d.provider, provider: d.provider, baseUrl: d.baseUrl.trim(), model: d.model || '' };
-        if (d.apiKey) body.apiKey = d.apiKey;
-        busy(form.querySelector('[type=submit]'), async () => {
-          try {
-            agentCfg = await put('/agent/config', body) || body;
-            if (agentCfg && agentCfg.config) agentCfg = agentCfg.config;
-            toast('模型配置已保存', body.baseUrl, 'ok');
-            renderAi();
-            ctx.bus.emit('agent:config', agentCfg);
-          } catch (err) { toastError(err, '保存失败'); }
-        });
-      });
-    }
-
-    /* ---------- 偏好 ---------- */
-    function renderPrefs() {
-      const cf = prefs.complianceFilter;
-      const cfOn = cf === undefined ? true : typeof cf === 'object' ? cf.enabled !== false : Boolean(cf);
-      const opc = prefs.opc || {};
-      $('[data-prefs]').innerHTML = `
-        ${switchEl({ name: 'complianceFilter', title: '商用合规过滤', desc: '默认开启：拦截涉黄 / 低俗 / 明确侵权盗版词条，并统计拦截数', checked: cfOn })}
-        <form class="stack" data-opc-form autocomplete="off">
-          ${switchEl({ name: 'opcEnabled', title: '推送合规包到 OPC', desc: '仅在配置 OPC 地址后于资料库显示推送入口', checked: Boolean(opc.enabled) })}
-          <div class="input-group">
-            <input class="input mono" name="opcUrl" value="${esc(opc.endpoint || opc.baseUrl || '')}" placeholder="OPC 服务地址，例如 http://127.0.0.1:8787" />
-            <button class="btn sm" type="submit">保存</button>
-          </div>
-        </form>`;
-      $('[data-prefs]').querySelector('[name=complianceFilter]').addEventListener('change', async (e) => {
-        const enabled = e.target.checked;
-        try {
-          const next = typeof cf === 'object' && cf ? { ...cf, enabled } : { enabled };
-          await put('/preferences', { complianceFilter: next });
-          prefs.complianceFilter = next;
-          toast(enabled ? '合规过滤已开启' : '合规过滤已关闭', enabled ? '' : '请确保仅分发合法合规资料', enabled ? 'ok' : 'warn');
-        } catch (err) { e.target.checked = !enabled; toastError(err); }
-      });
-      $('[data-opc-form]').addEventListener('submit', async (e) => {
-        e.preventDefault();
-        const d = formData(e.currentTarget);
-        const next = { ...(prefs.opc || {}), enabled: Boolean(d.opcEnabled), endpoint: d.opcUrl.trim() };
-        try {
-          await put('/preferences', { opc: next });
-          prefs.opc = next;
-          state.prefs = { ...state.prefs, opc: next };
-          toast('OPC 对接已保存', next.endpoint || '未填写地址', 'ok');
-        } catch (err) { toastError(err); }
-      });
-    }
-
-    async function renderSources() {
-      try {
-        const res = await get('/sources');
-        const list = asList(res, 'sources');
-        $('[data-sources]').innerHTML = sourceRows(list.slice(0, 4)) + (list.length > 4 ? `<div class="muted small" style="padding:10px 16px">另有 ${list.length - 4} 个源，点击「管理」查看</div>` : '');
-      } catch (err) {
-        $('[data-sources]').innerHTML = `<div class="muted small" style="padding:14px 16px">${esc(err.message)}</div>`;
+      if (highlightedAccId) {
+        const row = el.querySelector(`tr[data-aid="${CSS.escape(String(highlightedAccId))}"]`);
+        if (row) setTimeout(() => row.scrollIntoView({ behavior: 'smooth', block: 'center' }), 80);
       }
     }
 
-    /* ---------- 账号表单（支持本机扫码一键登录 + 3 步取 Cookie 指引） ---------- */
+    /* ---------- 账号表单（双保险扫码登录：桌面弹窗 + 实时官方二维码 + 3 步取 Cookie 指引） ---------- */
     function accountModal(acc) {
       const editing = Boolean(acc);
       const provs = providers().filter((p) => !(p.group === 'extended_probe' || (p.capabilities || []).includes('link_check_only')));
@@ -545,23 +381,73 @@ export default {
       let guidesMap = cachedGuidesMap || {};
       let activeSessionId = '';
       let pollTimer = null;
+      let qrTimer = null;
+      let qrFetching = false;
+      let statusFetching = false;
       let modalClosed = false;
-      let loginState = { phase: 'idle', message: '', detail: '', error: '' };
+      let loginState = { phase: 'idle', message: '', detail: '', error: '', desktopIsolated: false, extractFeedback: null };
+      let qrState = { loading: false, dataUrl: '', updatedAt: '', pageUrl: '', error: '' };
+      let gdriveMode = 'quick'; // 'quick' (极简 2 步 rclone 一键登录) | 'advanced' (自有 Google Cloud 凭据 / Service Account)
+      let gdriveDraft = { clientId: '', clientSecret: '', baseDir: 'HeyangPan_ColdBackup', serviceAccountJson: '', manualRemote: '' };
+      let gdriveOAuth = { sessionId: '', authUrl: '', phase: 'idle', message: '', error: '' };
+      const initGdEnv = providers().find((p) => p.id === 'google_drive')?.environment || null;
+      let rcloneEnv = {
+        checked: Boolean(initGdEnv && (initGdEnv.available !== undefined || initGdEnv.installed !== undefined)),
+        loading: false,
+        installing: false,
+        installed: Boolean(initGdEnv && (initGdEnv.available || initGdEnv.installed)),
+        version: String(pick(initGdEnv, 'version', 'rcloneVersion') || ''),
+        binaryPath: String(pick(initGdEnv, 'binaryPath', 'path') || ''),
+        source: String(pick(initGdEnv, 'source') || ''),
+        error: '',
+      };
+      let rcloneAuth = { sessionId: '', authUrl: '', phase: 'idle', message: '', error: '' };
+      let gdrivePollTimer = null;
+      let gdrivePolling = false;
+      let rclonePollTimer = null;
+      let rclonePolling = false;
+
+      const stopGdrivePolling = () => {
+        if (gdrivePollTimer) { clearInterval(gdrivePollTimer); gdrivePollTimer = null; }
+        gdrivePolling = false;
+        if (rclonePollTimer) { clearInterval(rclonePollTimer); rclonePollTimer = null; }
+        rclonePolling = false;
+      };
+
+      const GUIDE_BANNER_DEFAULT = '已为您在桌面弹出官方登录窗口，也可直接用手机扫描左侧二维码登录';
+      const GUIDE_BANNER_ISOLATED = '当前服务运行在后台隔离会话中，请直接用手机扫描左侧实时高清二维码登录（如需桌面同步弹出浏览器窗口，可改用双击桌面『启动禾杨云盘工坊』启动）';
+      const readDesktopIsolated = (payload, fallback = false) => {
+        if (payload && typeof payload.desktopIsolated === 'boolean') return payload.desktopIsolated;
+        if (payload && payload.session && typeof payload.session.desktopIsolated === 'boolean') return payload.session.desktopIsolated;
+        return Boolean(fallback);
+      };
+      const guideBannerText = () => (loginState.desktopIsolated ? GUIDE_BANNER_ISOLATED : GUIDE_BANNER_DEFAULT);
+
+      const fmtClock = (iso) => {
+        const d = iso ? new Date(iso) : new Date();
+        if (Number.isNaN(d.getTime())) return '';
+        const pad = (x) => String(x).padStart(2, '0');
+        return `${pad(d.getHours())}:${pad(d.getMinutes())}:${pad(d.getSeconds())}`;
+      };
 
       const stopPolling = () => {
         if (pollTimer) { clearInterval(pollTimer); pollTimer = null; }
+        if (qrTimer) { clearInterval(qrTimer); qrTimer = null; }
+        qrFetching = false;
+        statusFetching = false;
       };
 
       const cancelBrowserSession = async (silent = false) => {
         stopPolling();
         const sid = activeSessionId;
         activeSessionId = '';
+        qrState = { loading: false, dataUrl: '', updatedAt: '', pageUrl: '', error: '' };
         if (!sid) return;
         try {
-          await post('/pool/browser-login/cancel', { sessionId: sid, id: sid }, { timeout: 10000, allowFail: true });
+          await browserLoginApi.cancel(sid);
         } catch { /* 忽略取消异常 */ }
         if (!silent) {
-          loginState = { phase: 'idle', message: '', detail: '', error: '' };
+          loginState = { phase: 'idle', message: '', detail: '', error: '', desktopIsolated: false, extractFeedback: null };
         }
       };
 
@@ -611,6 +497,7 @@ export default {
         foot: `<button type="button" class="btn ghost" data-close>取消</button><button type="button" class="btn primary" data-save>${icon('check', 'sm')}${editing ? '保存修改' : '保存手动凭据并添加'}</button>`,
         onClose: () => {
           modalClosed = true;
+          stopGdrivePolling();
           cancelBrowserSession(true);
         },
         onMount: (m, close) => {
@@ -619,18 +506,326 @@ export default {
           const nameInput = form.querySelector('[name=name]');
           const roleSel = form.querySelector('[name=role]');
           const browserSlot = m.querySelector('[data-browser-login-slot]');
+          const manualBox = m.querySelector('[data-manual-box]');
           const guideSlot = m.querySelector('[data-guide-slot]');
           const manualTitle = m.querySelector('[data-manual-title]');
           const credBadge = m.querySelector('[data-cred-badge]');
           const authHint = m.querySelector('[data-auth-hint]');
+          const saveBtn = m.querySelector('[data-save]');
 
           const currentGuide = () => {
             const pv = sel.value;
             return normalizeGuide(guidesMap[pv], pv);
           };
 
+          const updateScanLiveNodes = () => {
+            const box = browserSlot.querySelector('[data-qr-dual]');
+            if (!box) return false;
+            const msgEl = box.querySelector('[data-scan-msg]');
+            const detEl = box.querySelector('[data-scan-detail]');
+            const badgeEl = box.querySelector('[data-scan-badge]');
+            const guideBannerEl = box.querySelector('[data-guide-banner-text]');
+            if (guideBannerEl) guideBannerEl.textContent = guideBannerText();
+            if (msgEl) msgEl.textContent = loginState.message || guideBannerText();
+            if (detEl) {
+              detEl.textContent = loginState.detail || '';
+              detEl.hidden = !loginState.detail;
+            }
+            if (badgeEl) {
+              badgeEl.textContent = loginState.phase === 'extracting' ? '正在提取探活' : loginState.phase === 'starting' ? '启动窗口中' : '等待扫码';
+            }
+            const img = box.querySelector('[data-qr-img]');
+            const skel = box.querySelector('[data-qr-skel]');
+            const skelText = box.querySelector('[data-qr-skel-text]');
+            const meta = box.querySelector('[data-qr-meta]');
+            const hasImg = Boolean(qrState.dataUrl);
+            if (img) {
+              if (hasImg && img.getAttribute('src') !== qrState.dataUrl) {
+                img.src = qrState.dataUrl;
+              }
+              img.hidden = !hasImg;
+            }
+            if (skel) skel.hidden = hasImg;
+            if (skelText) {
+              skelText.textContent = qrState.error || '正在打开官方登录页并定位扫码二维码…';
+            }
+            if (meta) {
+              meta.textContent = hasImg
+                ? `实时同步 · ${fmtClock(qrState.updatedAt)} · 点击放大`
+                : (qrState.loading ? '正在刷新实时画面…' : (qrState.error ? '点击右侧「刷新二维码」重试' : '每 1.5s 自动刷新'));
+            }
+            const focusBtn = box.querySelector('[data-bl="focus"]');
+            const refreshBtn = box.querySelector('[data-bl="refresh-qr"]');
+            const extractBtn = box.querySelector('[data-bl="extract"]');
+            const ready = Boolean(activeSessionId);
+            const extracting = loginState.phase === 'extracting';
+            if (focusBtn) focusBtn.disabled = !ready;
+            if (refreshBtn) refreshBtn.disabled = !ready || extracting;
+            if (extractBtn) {
+              extractBtn.disabled = !ready || extracting;
+              extractBtn.classList.toggle('busy', extracting);
+              extractBtn.innerHTML = extracting
+                ? `<span class="spinner" style="width:14px;height:14px;border-width:2px" aria-hidden="true"></span>正在提取登录态…`
+                : `${icon('check', 'sm')}我已扫码完成，立即提取`;
+            }
+            const fbSlot = box.querySelector('[data-extract-feedback]');
+            if (fbSlot) {
+              const fb = loginState.extractFeedback;
+              if (fb && fb.message) {
+                fbSlot.hidden = false;
+                fbSlot.className = `notice ${fb.tone === 'danger' ? 'danger' : 'warn'} scan-feedback-banner mt-s`;
+                fbSlot.innerHTML = `${icon('alert')}<div><b>${esc(fb.title || '暂未提取到登录态')}</b>${fb.code ? ` <span class="mono tiny">(${esc(fb.code)})</span>` : ''}<div class="small mt-s">${esc(fb.message)}</div></div>`;
+              } else {
+                fbSlot.hidden = true;
+                fbSlot.innerHTML = '';
+              }
+            }
+            return true;
+          };
+
+          const snapshotGdriveDraft = () => {
+            const box = browserSlot.querySelector('[data-gdrive-oauth]');
+            if (!box) return;
+            const cid = box.querySelector('[name=gdClientId]');
+            const csec = box.querySelector('[name=gdClientSecret]');
+            const bdir = box.querySelector('[name=gdBaseDir]') || box.querySelector('[name=gdQuickBaseDir]');
+            const sa = box.querySelector('[name=gdServiceAccount]');
+            const mr = box.querySelector('[name=gdManualRemote]');
+            if (cid) gdriveDraft.clientId = cid.value;
+            if (csec) gdriveDraft.clientSecret = csec.value;
+            if (bdir) gdriveDraft.baseDir = bdir.value;
+            if (sa) gdriveDraft.serviceAccountJson = sa.value;
+            if (mr) gdriveDraft.manualRemote = mr.value;
+          };
+
+          const applyRcloneEnvPayload = (raw) => {
+            if (!raw || typeof raw !== 'object') return;
+            const rc = (raw.rclone && typeof raw.rclone === 'object') ? raw.rclone : raw;
+            const installed = Boolean(rc.installed ?? rc.available ?? rc.rcloneAvailable ?? raw.rcloneAvailable);
+            const ver = String(pick(rc, 'version', 'rcloneVersion') || pick(raw, 'version', 'rcloneVersion') || '').trim();
+            const bpath = String(pick(rc, 'binaryPath', 'path', 'binPath') || pick(raw, 'binaryPath', 'path') || '').trim();
+            const src = String(pick(rc, 'source', 'location') || '').trim();
+            rcloneEnv = {
+              ...rcloneEnv,
+              checked: true,
+              loading: false,
+              installing: false,
+              installed,
+              version: ver,
+              binaryPath: bpath,
+              source: src,
+              error: '',
+            };
+          };
+
+          const probeRcloneEnv = async (force = false) => {
+            if (rcloneEnv.loading || rcloneEnv.installing) return;
+            if (rcloneEnv.checked && !force) return;
+            rcloneEnv = { ...rcloneEnv, loading: true, error: '' };
+            renderGoogleDrivePanel({ preserveDom: true });
+            try {
+              const res = await get('/pool/google-rclone/status', undefined, { timeout: 10000, allowFail: true });
+              if (modalClosed) return;
+              if (res && (res.rclone || res.installed !== undefined || res.available !== undefined || res.rcloneAvailable !== undefined)) {
+                applyRcloneEnvPayload(res);
+              } else {
+                rcloneEnv = { ...rcloneEnv, checked: true, loading: false };
+              }
+            } catch {
+              rcloneEnv = { ...rcloneEnv, checked: true, loading: false };
+            }
+            if (!modalClosed && sel.value === 'google_drive') renderGoogleDrivePanel({ preserveDom: true });
+          };
+
+          const renderGoogleDrivePanel = ({ preserveDom = true } = {}) => {
+            if (preserveDom) snapshotGdriveDraft();
+            const isQuick = gdriveMode === 'quick';
+            if (manualBox) manualBox.hidden = true;
+            if (saveBtn) {
+              saveBtn.innerHTML = isQuick
+                ? `${icon('check', 'sm')}${editing ? '保存修改' : '保存手工 remote（可选）'}`
+                : `${icon('check', 'sm')}${editing ? '保存修改 / Service Account' : '保存 Service Account 凭据'}`;
+            }
+            const oauthBusy = gdriveOAuth.phase === 'waiting' || gdriveOAuth.phase === 'starting';
+            const rcloneAuthBusy = rcloneAuth.phase === 'waiting' || rcloneAuth.phase === 'starting';
+            const callbackPort = Number(location.port || 43120) || 43120;
+            const callbackUrl = `http://127.0.0.1:${callbackPort}/api/pool/google-oauth/callback`;
+            const rcloneVerText = rcloneEnv.version
+              ? (/^rclone/i.test(rcloneEnv.version) ? rcloneEnv.version : `rclone ${rcloneEnv.version}`)
+              : 'rclone';
+            browserSlot.innerHTML = `
+              <div class="login-way recommended" data-gdrive-oauth>
+                <div class="row between" style="gap:8px;flex-wrap:wrap">
+                  <div class="login-way-title">${icon('snow', 'sm')}Google Drive 接入方式</div>
+                  <div class="seg" data-gd-mode-seg role="tablist" aria-label="Google Drive 接入模式">
+                    <button type="button" role="tab" data-gd-mode="quick" aria-pressed="${isQuick}">方式一：极简一键授权登录（推荐 · 免英文控制台）</button>
+                    <button type="button" role="tab" data-gd-mode="advanced" aria-pressed="${!isQuick}">方式二：高级自有 Google Cloud 凭据（API v3）</button>
+                  </div>
+                </div>
+                ${isQuick ? `
+                  <div class="notice mt-s">${icon('shield')}<div><b>极简安全说明（零英文 Google Cloud 控制台 · 无需 Client ID）</b>：采用开源界 50k+ Stars 官方认证的 <code class="mono">rclone</code> 私有绿色组件直连 Google 官方 OAuth 2.0 授权页（与登录手机 Google Drive App 同等官方安全，绝不碰 Cookie 抓包、零封号风险；仅存放于工坊私有目录，不修改系统环境变量）。</div></div>
+                  <div class="gd-quick-steps mt-s">
+                    <div class="gd-qstep ${rcloneEnv.installed ? 'is-done' : 'is-active'}" data-gd-step="1">
+                      <div class="gd-qstep-head">
+                        <span class="guide-step-no mono">01</span>
+                        <div style="min-width:0;flex:1">
+                          <div class="row-title" style="font-size:13.5px">第 1 步 · 准备官方授权组件</div>
+                          <div class="tiny muted">自动检测工坊私有目录绿色版 <code class="mono">rclone</code>，不改系统 PATH、不装任何流氓软件</div>
+                        </div>
+                        ${rcloneEnv.installed
+                          ? `<span class="badge ok live" data-rclone-ready>${icon('check', 'sm')}已就绪 (${esc(rcloneVerText)})</span>`
+                          : rcloneEnv.installing
+                            ? `<span class="badge accent live"><span class="spinner" style="width:12px;height:12px"></span>下载准备中…</span>`
+                            : rcloneEnv.loading
+                              ? `<span class="badge muted">检测中…</span>`
+                              : `<span class="badge warn">待准备</span>`}
+                      </div>
+                      ${rcloneEnv.installed ? `
+                        <div class="tiny muted mt-s">官方授权组件已就绪${rcloneEnv.source === 'private' ? '（工坊私有目录绿色版）' : ''}，请直接进行下方第 2 步一键登录 Google 账号。</div>
+                      ` : `
+                        <div class="row mt-s" style="gap:8px;flex-wrap:wrap;align-items:center">
+                          <button type="button" class="btn primary sm" data-gd="rclone-install" ${!state.isLoopback || rcloneEnv.installing ? 'disabled' : ''}>${rcloneEnv.installing ? '<span class="spinner" style="width:13px;height:13px"></span>正在自动下载官方组件…' : `${icon('download', 'sm')}一键自动准备官方组件（免手动安装）`}</button>
+                          <button type="button" class="btn ghost xs" data-gd="rclone-recheck" ${rcloneEnv.loading || rcloneEnv.installing ? 'disabled' : ''}>${icon('refresh', 'sm')}重新检测</button>
+                        </div>
+                        ${rcloneEnv.installing ? `<div class="tiny muted mt-s">正在从官方下载绿色版 rclone 并解压到工坊私有目录（约 15~30 秒），完成后自动亮绿勾…</div>` : ''}
+                        ${rcloneEnv.error ? `<div class="notice danger mt-s">${icon('alert')}<div>${esc(rcloneEnv.error)}</div></div>` : ''}
+                      `}
+                    </div>
+
+                    <div class="gd-qstep ${rcloneEnv.installed ? 'is-active' : 'is-locked'}" data-gd-step="2">
+                      <div class="gd-qstep-head">
+                        <span class="guide-step-no mono">02</span>
+                        <div style="min-width:0;flex:1">
+                          <div class="row-title" style="font-size:13.5px">第 2 步 · 浏览器一键登录 Google 账号</div>
+                          <div class="tiny muted">自动弹出 Google 官方登录授权页，选择您的谷歌账号并点「允许」即可自动加密入池并探活真实容量</div>
+                        </div>
+                      </div>
+                      <div class="grid grid-2 mt-s">
+                        <label class="field"><span>冷备根目录名</span><input class="input mono" name="gdQuickBaseDir" value="${esc(gdriveDraft.baseDir || 'HeyangPan_ColdBackup')}" placeholder="HeyangPan_ColdBackup" /></label>
+                        <div class="field" style="justify-content:flex-end">
+                          <span>官方授权登录</span>
+                          <div class="row" style="gap:8px;flex-wrap:wrap">
+                            <button type="button" class="btn primary" data-gd="rclone-auth" ${!state.isLoopback || !rcloneEnv.installed || rcloneAuthBusy ? 'disabled' : ''}>${rcloneAuthBusy ? '<span class="spinner" style="width:13px;height:13px"></span>等待浏览器授权完成…' : `${icon('externalLink', 'sm')}一键打开 Google 官方登录授权`}</button>
+                            ${rcloneAuthBusy ? `<button type="button" class="btn sm ghost" data-gd="rclone-cancel">取消等待</button>` : ''}
+                          </div>
+                        </div>
+                      </div>
+                      ${!rcloneEnv.installed ? `<div class="tiny muted mt-s">请先完成上方「第 1 步 · 准备官方授权组件」，完成后此按钮立即点亮。</div>` : ''}
+                      ${!state.isLoopback ? `<div class="notice warn mt-s">${icon('alert')}<div>一键浏览器授权仅在本机 127.0.0.1 访问时可用；远程服务器请切换到「方式二」粘贴 Service Account JSON 或在下方填写已配好的 rclone remote。</div></div>` : ''}
+                      ${rcloneAuth.error ? `<div class="notice danger mt-s">${icon('alert')}<div>${esc(rcloneAuth.error)}</div></div>` : ''}
+                      ${rcloneAuthBusy ? `
+                        <div class="notice mt-s" data-rclone-auth-live>
+                          <span class="spinner" aria-hidden="true" style="flex:none"></span>
+                          <div style="flex:1;min-width:0">
+                            <div><b>${esc(rcloneAuth.message || '已拉起 Google 官方登录页，请在浏览器选择账号并点击「允许」…')}</b></div>
+                            <div class="small mt-s">授权同意后工坊将自动加密落盘并实时探活容量。${rcloneAuth.authUrl ? `<a class="btn xs secondary" href="${esc(rcloneAuth.authUrl)}" target="_blank" rel="noopener noreferrer" data-rclone-manual-url style="margin-left:8px">${icon('externalLink', 'sm')}若浏览器未自动打开，点击此处手动打开官方授权页</a>` : ''}</div>
+                          </div>
+                        </div>` : ''}
+                    </div>
+                  </div>
+                  <details class="guide-box mt-s" ${gdriveDraft.manualRemote ? 'open' : ''}>
+                    <summary>${icon('sliders', 'sm')}<span>已有本机 rclone remote？展开手工填入 remote 名称（可选）</span></summary>
+                    <div class="guide-box-body stack">
+                      <label class="field">
+                        <span>rclone remote 名称（例如 <code class="mono">gdrive:</code>，填完后点底部保存按钮）</span>
+                        <input class="input mono" name="gdManualRemote" value="${esc(gdriveDraft.manualRemote)}" placeholder="例如：gdrive: 或 heyang_gdrive:" />
+                      </label>
+                    </div>
+                  </details>
+                ` : `
+                  <details class="guide-box gd-quickstart mt-s" open>
+                    <summary>${icon('help', 'sm')}<span>高级模式 · 自有 Google Cloud 凭据 4 步指南（全部简体中文直达）</span></summary>
+                    <div class="guide-box-body stack">
+                      <ol class="guide-steps gd-steps">
+                        <li>
+                          <span class="guide-step-no mono">01</span>
+                          <div class="gd-step-text">
+                            <span>登录谷歌账号新建免费项目（随便起名如 <code class="mono">HeyangPan</code> 点创建）：</span>
+                            <a class="btn xs secondary" href="https://console.cloud.google.com/projectcreate?hl=zh-CN" target="_blank" rel="noopener noreferrer">${icon('externalLink', 'sm')}打开 Google Cloud 建项目</a>
+                          </div>
+                        </li>
+                        <li>
+                          <span class="guide-step-no mono">02</span>
+                          <div class="gd-step-text">
+                            <span>在刚建好的项目中点蓝色「启用 / Enable」按钮打开官方网盘接口：</span>
+                            <a class="btn xs secondary" href="https://console.cloud.google.com/apis/library/drive.googleapis.com?hl=zh-CN" target="_blank" rel="noopener noreferrer">${icon('externalLink', 'sm')}一键启用 Drive API</a>
+                          </div>
+                        </li>
+                        <li>
+                          <span class="guide-step-no mono">03</span>
+                          <div class="gd-step-text">
+                            <span>创建凭据 → 应用类型选 <b>「Web 应用」</b> → 在「已获授权的重定向 URI」粘贴右侧回调地址 → 点创建 → 点弹窗「下载 JSON」再点下方「导入 credentials.json」：</span>
+                            <div class="row mt-s" style="gap:6px;flex-wrap:wrap;align-items:center">
+                              <a class="btn xs secondary" href="https://console.cloud.google.com/apis/credentials/oauthclient?hl=zh-CN" target="_blank" rel="noopener noreferrer">${icon('externalLink', 'sm')}创建 OAuth 凭据</a>
+                              <code class="mono tiny gd-cb-code" data-gd-callback-url title="${esc(callbackUrl)}">${esc(callbackUrl)}</code>
+                              <button type="button" class="btn xs primary" data-gd="copy-callback" data-cb-url="${esc(callbackUrl)}">${icon('copy', 'sm')}一键复制回调地址</button>
+                            </div>
+                          </div>
+                        </li>
+                        <li>
+                          <span class="guide-step-no mono">04</span>
+                          <div class="gd-step-text">
+                            <span>点击下方<b>「打开 Google 官方安全授权页」</b>，同意授权后自动回跳本机加密入池并探活！</span>
+                          </div>
+                        </li>
+                      </ol>
+                      <div class="gd-why-note tiny muted">${icon('shield', 'sm')} <span>适合有独立 Google Cloud 项目的进阶用户：纯原生 Drive REST API v3（免 rclone、支持零落盘内存分片上传与 Service Account 免交互直连），凭据仅 AES-256-GCM 加密存本机。</span></div>
+                    </div>
+                  </details>
+                  <div class="row between mt-s" style="gap:8px;flex-wrap:wrap">
+                    <span class="small muted">可直接导入下载的 <code class="mono">credentials.json</code> 自动回填，或手工粘贴下方两项：</span>
+                    <div class="row" style="gap:6px">
+                      <input type="file" accept=".json,application/json" data-gd-json-file hidden />
+                      <button type="button" class="btn xs secondary" data-gd="import-json">${icon('importIco', 'sm')}导入 credentials.json</button>
+                      <a class="btn xs ghost" href="https://console.cloud.google.com/apis/credentials?hl=zh-CN" target="_blank" rel="noopener noreferrer">${icon('externalLink', 'sm')}管理已有凭据</a>
+                    </div>
+                  </div>
+                  <div class="grid grid-2 mt-s">
+                    <label class="field"><span>OAuth Client ID</span><input class="input mono" name="gdClientId" value="${esc(gdriveDraft.clientId)}" placeholder="xxxx.apps.googleusercontent.com" /></label>
+                    <label class="field"><span>OAuth Client Secret</span><input class="input mono" name="gdClientSecret" type="password" value="${esc(gdriveDraft.clientSecret)}" placeholder="GOCSPX-xxxxxxxx（本机加密存储）" /></label>
+                  </div>
+                  <div class="grid grid-2 mt-s">
+                    <label class="field"><span>冷备根目录名</span><input class="input mono" name="gdBaseDir" value="${esc(gdriveDraft.baseDir || 'HeyangPan_ColdBackup')}" placeholder="HeyangPan_ColdBackup" /></label>
+                    <div class="field" style="justify-content:flex-end">
+                      <span>一键官方授权</span>
+                      <div class="row" style="gap:8px">
+                        <button type="button" class="btn primary" data-gd="start-oauth" ${!state.isLoopback || oauthBusy ? 'disabled' : ''}>${icon('externalLink', 'sm')}${oauthBusy ? '等待 Google 官方授权回调…' : '打开 Google 官方安全授权页'}</button>
+                        ${oauthBusy ? `<button type="button" class="btn sm ghost" data-gd="cancel-oauth">取消等待</button>` : ''}
+                      </div>
+                    </div>
+                  </div>
+                  ${!state.isLoopback ? `<div class="notice warn mt-s">${icon('alert')}<div>OAuth 2.0 Loopback 回调仅在本机 127.0.0.1 访问时可用；远程节点可直接在下方粘贴 Service Account JSON。</div></div>` : ''}
+                  ${gdriveOAuth.error ? `<div class="notice danger mt-s">${icon('alert')}<div>${esc(gdriveOAuth.error)}</div></div>` : ''}
+                  ${oauthBusy ? `
+                    <div class="notice mt-s">
+                      <span class="spinner" aria-hidden="true" style="flex:none"></span>
+                      <div style="flex:1;min-width:0">
+                        <div><b>${esc(gdriveOAuth.message || '请在刚打开的 Google 官方页面完成授权并允许 Drive 访问')}</b></div>
+                        <div class="small mt-s">授权后将自动回跳本机加密入池并探活。${gdriveOAuth.authUrl ? `<a href="${esc(gdriveOAuth.authUrl)}" target="_blank" rel="noopener noreferrer" style="margin-left:6px;text-decoration:underline">若浏览器拦截了弹窗，点此手动打开授权页</a>` : ''}</div>
+                      </div>
+                    </div>` : ''}
+                  <details class="guide-box mt-s" ${gdriveDraft.serviceAccountJson ? 'open' : ''}>
+                    <summary>${icon('key', 'sm')}<span>免交互直连：粘贴 Google Cloud Service Account JSON（可选 · JWT RS256 零依赖）</span></summary>
+                    <div class="guide-box-body stack">
+                      <label class="field">
+                        <span>Service Account 密钥 JSON（粘贴后点击下方「保存 Service Account 凭据」）</span>
+                        <textarea class="textarea mono small" name="gdServiceAccount" rows="4" placeholder='{"type": "service_account", "project_id": "...", "private_key": "...", "client_email": "..."}'>${esc(gdriveDraft.serviceAccountJson)}</textarea>
+                      </label>
+                    </div>
+                  </details>
+                `}
+              </div>`;
+          };
+
           const renderBrowserLogin = () => {
             const pv = sel.value;
+            if (pv === 'google_drive') {
+              renderGoogleDrivePanel();
+              probeRcloneEnv(false);
+              return;
+            }
+            if (manualBox) manualBox.hidden = false;
+            if (saveBtn) saveBtn.innerHTML = `${icon('check', 'sm')}${editing ? '保存修改' : '保存手动凭据并添加'}`;
             const g = currentGuide();
             const canBrowser = BROWSER_LOGIN_PROVIDERS.has(pv) && g.supportsBrowserLogin !== false;
             if (!canBrowser) {
@@ -642,32 +837,61 @@ export default {
               return;
             }
             const busyPhase = ['starting', 'launching', 'waiting', 'extracting'].includes(loginState.phase);
+            if (busyPhase && browserSlot.querySelector('[data-qr-dual]')) {
+              updateScanLiveNodes();
+              return;
+            }
             const browserMissing = cachedBrowserMeta.available === false;
-            const browserTag = cachedBrowserMeta.name ? `${cachedBrowserMeta.name} 就绪` : '100% 本地闭环';
+            const browserTag = cachedBrowserMeta.name ? `${cachedBrowserMeta.name} 就绪` : '双保险闭环';
             browserSlot.innerHTML = `
               <div class="login-way recommended">
                 <div class="login-way-head">
                   <div class="login-way-title">${icon('qrCode', 'sm')}方式一（推荐小白）：本机扫码一键登录（免找 Cookie）</div>
                   <div class="row" style="gap:6px">
-                    <span class="badge accent plain">推荐</span>
+                    <span class="badge accent plain">双保险扫码</span>
                     <span class="badge ${browserMissing ? 'warn' : 'ok'} plain">${esc(browserMissing ? '未探测到浏览器' : browserTag)}</span>
                   </div>
                 </div>
-                <p class="muted small" style="margin:6px 0 0">${esc(g.browserLoginLabel || `自动弹出本机 Edge / Chrome 打开「${g.name}」官方登录页，手机扫码后后台自动提取加密凭据并探测真实剩余空间，随后自动关闭临时窗口并清理痕迹。`)}</p>
+                <p class="muted small" style="margin:6px 0 0">${esc(g.browserLoginLabel || `强拉起可见桌面官方登录窗，同时在弹窗内实时同步「${g.name}」官方二维码画面；手机一扫即自动提取加密凭据与真实容量并自动清理临时窗口。`)}</p>
                 ${browserMissing ? `<div class="notice warn mt-s">${icon('alert')}<div>本机未探测到 Edge 或 Chrome 可执行文件，安装浏览器后即可使用扫码一键登录；当前可直接使用下方方式二手动粘贴。</div></div>` : ''}
                 ${busyPhase ? `
-                  <div class="scan-status mt-s">
-                    <div class="scan-status-row">
-                      <span class="spinner" aria-hidden="true"></span>
-                      <div style="min-width:0;flex:1">
-                        <div class="row-title">${esc(loginState.message || '等待扫码登录中…')}</div>
-                        ${loginState.detail ? `<div class="tiny muted">${esc(loginState.detail)}</div>` : ''}
+                  <div class="qr-dual-box mt-s" data-qr-dual>
+                    <div class="qr-stage">
+                      <div class="qr-frame" data-bl="zoom-qr" title="点击放大二维码画面">
+                        <span class="qr-corner qr-tl" aria-hidden="true"></span>
+                        <span class="qr-corner qr-tr" aria-hidden="true"></span>
+                        <span class="qr-corner qr-bl" aria-hidden="true"></span>
+                        <span class="qr-corner qr-br" aria-hidden="true"></span>
+                        <div class="qr-skeleton" data-qr-skel>
+                          <div class="qr-scanline" aria-hidden="true"></div>
+                          ${icon('qrCode', 'xl')}
+                          <span class="tiny muted" data-qr-skel-text>正在打开官方登录页并定位扫码二维码…</span>
+                        </div>
+                        <img class="qr-img" data-qr-img alt="${esc(g.name)}官方实时登录二维码" hidden />
                       </div>
-                      <span class="badge accent live">${loginState.phase === 'extracting' ? '正在提取' : loginState.phase === 'starting' ? '启动中' : '等待扫码'}</span>
+                      <div class="qr-meta tiny muted mono" data-qr-meta>每 1.5s 自动刷新</div>
                     </div>
-                    <div class="row mt-s">
-                      <button type="button" class="btn primary sm" data-bl="extract">${icon('check', 'sm')}我已扫码完成，立即提取</button>
-                      <button type="button" class="btn ghost sm" data-bl="cancel">${icon('close', 'sm')}取消</button>
+                    <div class="qr-panel">
+                      <div class="qr-guide-banner">
+                        ${icon('monitor', 'sm')}
+                        <span data-guide-banner-text>${esc(guideBannerText())}</span>
+                      </div>
+                      <div class="scan-status-row mt-s">
+                        <span class="spinner" aria-hidden="true"></span>
+                        <div style="min-width:0;flex:1">
+                          <div class="row-title" data-scan-msg>${esc(loginState.message || '正在打开官方登录页并定位扫码二维码…')}</div>
+                          <div class="tiny muted" data-scan-detail>${esc(loginState.detail || '')}</div>
+                        </div>
+                        <span class="badge accent live" data-scan-badge>${loginState.phase === 'extracting' ? '正在提取探活' : loginState.phase === 'starting' ? '启动窗口中' : '等待扫码'}</span>
+                      </div>
+                      <div class="qr-actions mt-s">
+                        <button type="button" class="btn sm secondary" data-bl="focus" ${activeSessionId ? '' : 'disabled'}>${icon('externalLink', 'sm')}置顶登录窗口</button>
+                        <button type="button" class="btn sm" data-bl="refresh-qr" ${activeSessionId ? '' : 'disabled'}>${icon('refresh', 'sm')}刷新二维码</button>
+                        <button type="button" class="btn sm primary ${loginState.phase === 'extracting' ? 'busy' : ''}" data-bl="extract" ${activeSessionId && loginState.phase !== 'extracting' ? '' : 'disabled'}>${loginState.phase === 'extracting' ? '<span class="spinner" style="width:14px;height:14px;border-width:2px" aria-hidden="true"></span>正在提取登录态…' : `${icon('check', 'sm')}我已扫码完成，立即提取`}</button>
+                        <button type="button" class="btn sm ghost" data-bl="cancel">${icon('close', 'sm')}取消</button>
+                      </div>
+                      <div data-extract-feedback ${loginState.extractFeedback?.message ? '' : 'hidden'}></div>
+                      ${g.loginUrl ? `<div class="row mt-s" style="justify-content:flex-end"><a class="tiny muted" href="${esc(g.loginUrl)}" target="_blank" rel="noopener noreferrer" data-bl-fallback>${icon('externalLink', 'sm')} 官方页独立打开（备用）</a></div>` : ''}
                     </div>
                   </div>
                 ` : `
@@ -678,6 +902,7 @@ export default {
                   </div>
                 `}
               </div>`;
+            if (busyPhase) updateScanLiveNodes();
           };
 
           const renderGuide = () => {
@@ -693,6 +918,9 @@ export default {
               ? 'Google Drive · rclone config 3 步配置指引'
               : `3 步图文取「${g.name}」凭据指引 + 一键复制控制台命令`;
 
+            const guideLoginUrl = isGdrive && g.loginUrl && /console\.cloud\.google\.com/i.test(g.loginUrl) && !/[?&]hl=/i.test(g.loginUrl)
+              ? `${g.loginUrl}${g.loginUrl.includes('?') ? '&' : '?'}hl=zh-CN`
+              : g.loginUrl;
             guideSlot.innerHTML = `
               <details class="guide-box" ${isGdrive ? 'open' : ''}>
                 <summary>${icon('help', 'sm')}<span>${esc(summaryText)}</span></summary>
@@ -701,7 +929,7 @@ export default {
                     <div class="row" style="gap:6px">
                       ${g.requiredFields.map((f) => `<span class="badge plain accent">${esc(f)}</span>`).join('')}
                     </div>
-                    ${g.loginUrl ? `<a class="btn xs" href="${esc(g.loginUrl)}" target="_blank" rel="noopener noreferrer">${icon('externalLink', 'sm')}打开${isGdrive ? ' Google Drive / 文档' : '官方登录页'}</a>` : ''}
+                    ${guideLoginUrl ? `<a class="btn xs" href="${esc(guideLoginUrl)}" target="_blank" rel="noopener noreferrer">${icon('externalLink', 'sm')}打开${isGdrive ? ' Google Drive / 文档' : '官方登录页'}</a>` : ''}
                   </div>
                   <ol class="guide-steps">
                     ${g.steps.map((st, idx) => `<li><span class="guide-step-no mono">0${idx + 1}</span><span>${st.title ? `<b>${esc(st.title)}</b>：${esc(st.detail)}` : esc(st.detail)}</span></li>`).join('')}
@@ -719,17 +947,57 @@ export default {
               </details>`;
           };
 
+          const fetchQrOnce = async (manual = false) => {
+            if (modalClosed || !activeSessionId) return;
+            if (qrFetching && !manual) return;
+            qrFetching = true;
+            qrState.loading = true;
+            if (manual) updateScanLiveNodes();
+            try {
+              const r = await browserLoginApi.qr(activeSessionId, { refresh: manual });
+              if (modalClosed || !activeSessionId) return;
+              const imgUrl = pick(r, 'dataUrl', 'qrDataUrl', 'image', 'screenshot') || '';
+              if (imgUrl && /^data:image\//i.test(imgUrl)) {
+                qrState = {
+                  loading: false,
+                  dataUrl: imgUrl,
+                  updatedAt: pick(r, 'updatedAt', 'capturedAt') || new Date().toISOString(),
+                  pageUrl: pick(r, 'pageUrl', 'url') || '',
+                  error: '',
+                };
+                if (manual) toast('二维码画面已刷新', '可直接用手机扫描登录', 'ok', 1600);
+              } else {
+                qrState.loading = false;
+                qrState.error = pick(r, 'message', 'error') || '登录页正在加载中，稍候自动重试…';
+                if (manual && qrState.error) toast('正在等待页面渲染', qrState.error, 'info', 2200);
+              }
+            } catch (err) {
+              qrState.loading = false;
+              qrState.error = err?.message || '获取二维码暂未就绪，稍候自动重试';
+              if (manual) toastError(err, '刷新二维码失败');
+            } finally {
+              qrFetching = false;
+              if (!modalClosed) updateScanLiveNodes();
+            }
+          };
+
           const handleLoginSuccess = async (payload) => {
             stopPolling();
             activeSessionId = '';
-            const acct = payload?.account || payload?.data?.account || null;
+            const acct = payload?.account || payload?.data?.account || (payload?.session?.accountId ? { id: payload.session.accountId, name: payload.session.accountName, provider: sel.value } : null);
             const freeBytes = pick(payload, 'quotaFreeBytes', 'account.quotaFreeBytes', 'probe.quotaFreeBytes', 'probe.freeBytes', 'quota.freeBytes');
             const totalBytes = pick(payload, 'quotaTotalBytes', 'account.quotaTotalBytes', 'probe.quotaTotalBytes', 'probe.totalBytes', 'quota.totalBytes');
-            const accName = pick(payload, 'account.name', 'label', 'name') || nameInput.value.trim() || panInfo(sel.value).name;
+            const accName = pick(payload, 'account.name', 'session.accountName', 'label', 'name') || nameInput.value.trim() || panInfo(sel.value).name;
             const quotaMsg = Number(totalBytes) > 0
-              ? `剩余 ${fmtBytes(Number(freeBytes || 0))} / 总计 ${fmtBytes(Number(totalBytes))}`
-              : (pick(payload, 'message') || '已加密写入号池并完成探活');
-            toast('扫码登录成功', `${accName} · ${quotaMsg}`, 'ok', 4200);
+              ? `真实剩余 ${fmtBytes(Number(freeBytes || 0))} / 总计 ${fmtBytes(Number(totalBytes))}`
+              : (pick(payload, 'session.message', 'message') || '已加密写入号池并完成探活');
+            if (acct && acct.id !== undefined) {
+              highlightedAccId = String(acct.id);
+              clearTimeout(highlightClearTimer);
+              highlightClearTimer = setTimeout(() => { highlightedAccId = ''; }, 9000);
+            }
+            const okTitle = sel.value === 'google_drive' ? 'Google Drive 官方授权成功并已入池' : '扫码登录成功并已入池';
+            toast(okTitle, `${accName} · ${quotaMsg}`, 'ok', 5200);
             if (!modalClosed) close();
             await reloadPool();
             if (acct && ctx.pulse) ctx.pulse({ pan: acct.provider || sel.value, kind: 'quota', strength: 3 });
@@ -740,34 +1008,46 @@ export default {
             const st = String(pick(r, 'status', 'state', 'phase', 'session.status') || '').toLowerCase();
             const msg = pick(r, 'message', 'statusMessage', 'detail', 'session.message') || '';
             const errMsg = pick(r, 'error', 'lastError', 'session.error') || '';
+            const isolated = readDesktopIsolated(r, loginState.desktopIsolated);
             if (['failed', 'error', 'cancelled', 'canceled', 'timeout', 'expired', 'closed'].includes(st)) {
               stopPolling();
               activeSessionId = '';
-              loginState = { phase: 'idle', message: '', detail: '', error: errMsg || msg || '扫码登录未完成或已取消，可重新启动或改用下方方式二。' };
+              qrState = { loading: false, dataUrl: '', updatedAt: '', pageUrl: '', error: '' };
+              loginState = { phase: 'idle', message: '', detail: '', error: errMsg || msg || '扫码登录未完成或已取消，可重新启动或改用下方方式二。', desktopIsolated: false };
               renderBrowserLogin();
               return;
             }
-            if (['succeeded', 'success', 'completed', 'done', 'saved', 'imported'].includes(st) || r.completed === true || (r.account && st !== 'waiting')) {
+            if (['succeeded', 'success', 'completed', 'done', 'saved', 'imported'].includes(st) || r.completed === true || (r.account && st !== 'waiting' && st !== 'waiting_login')) {
               await handleLoginSuccess(r);
               return;
             }
             loginState = {
               phase: st === 'extracting' || st === 'probing' ? 'extracting' : st === 'starting' ? 'starting' : 'waiting',
-              message: msg || '浏览器已打开官方登录页，请使用手机扫码登录…',
-              detail: '扫码登录成功后将自动识别并提取凭据；若已进入网盘首页，也可直接点击「我已扫码完成，立即提取」。',
+              message: msg || '等待手机扫码完成官方登录…',
+              detail: '扫码成功后后台自动加密提取 HttpOnly Cookie 并探测真实剩余容量；若已进入网盘首页也可直接点击「我已扫码完成，立即提取」。',
               error: '',
+              desktopIsolated: isolated,
+              extractFeedback: loginState.extractFeedback,
             };
             renderBrowserLogin();
           };
 
           const startPolling = () => {
             stopPolling();
+            // 立即抓首帧官方二维码 + 1.5s 周期同步
+            fetchQrOnce(false);
+            qrTimer = setInterval(() => {
+              if (modalClosed || !activeSessionId || loginState.phase === 'extracting') return;
+              fetchQrOnce(false);
+            }, 1500);
             pollTimer = setInterval(async () => {
-              if (modalClosed || !activeSessionId) { stopPolling(); return; }
+              if (modalClosed || !activeSessionId || statusFetching) return;
+              statusFetching = true;
               try {
-                const r = await get('/pool/browser-login/status', { sessionId: activeSessionId }, { timeout: 10000, allowFail: true });
+                const r = await browserLoginApi.status(activeSessionId);
                 await applyStatusPayload(r);
               } catch { /* 轮询抖动时忽略单次失败 */ }
+              finally { statusFetching = false; }
             }, 1500);
           };
 
@@ -778,11 +1058,232 @@ export default {
 
           sel.addEventListener('change', async () => {
             if (activeSessionId) await cancelBrowserSession(false);
+            stopGdrivePolling();
+            gdriveOAuth = { sessionId: '', authUrl: '', phase: 'idle', message: '', error: '' };
+            rcloneAuth = { sessionId: '', authUrl: '', phase: 'idle', message: '', error: '' };
             loginState = { phase: 'idle', message: '', detail: '', error: '' };
             syncProviderUI();
           });
 
+          m.addEventListener('change', async (e) => {
+            if (e.target.matches('[data-gd-json-file]')) {
+              const file = e.target.files && e.target.files[0];
+              if (!file) return;
+              try {
+                const rawText = await file.text();
+                const parsed = JSON.parse(rawText);
+                if (parsed && parsed.type === 'service_account' && parsed.private_key && parsed.client_email) {
+                  snapshotGdriveDraft();
+                  gdriveDraft.serviceAccountJson = rawText;
+                  renderGoogleDrivePanel({ preserveDom: false });
+                  toast('已识别 Service Account JSON', parsed.client_email, 'ok', 2800);
+                } else {
+                  const cfg = parsed.installed || parsed.web || parsed;
+                  const cid = String(cfg.client_id || cfg.clientId || '').trim();
+                  const csec = String(cfg.client_secret || cfg.clientSecret || '').trim();
+                  if (!cid) throw new Error('JSON 中未找到 client_id 或 service_account 字段');
+                  snapshotGdriveDraft();
+                  gdriveDraft.clientId = cid;
+                  if (csec) gdriveDraft.clientSecret = csec;
+                  renderGoogleDrivePanel({ preserveDom: false });
+                  toast('已导入 Google OAuth 凭据', '点击「打开 Google 官方安全授权页」完成授权', 'ok', 2800);
+                }
+              } catch (err) {
+                toast('解析 JSON 失败', err.message || '请确认导入的是 Google Cloud 官方下载的凭据 JSON', 'error', 4200);
+              }
+              e.target.value = '';
+            }
+          });
+
           m.addEventListener('click', async (e) => {
+            const gdModeBtn = e.target.closest('[data-gd-mode]');
+            if (gdModeBtn) {
+              snapshotGdriveDraft();
+              gdriveMode = gdModeBtn.dataset.gdMode === 'advanced' ? 'advanced' : 'quick';
+              renderGoogleDrivePanel({ preserveDom: false });
+              if (gdriveMode === 'quick') probeRcloneEnv(false);
+              return;
+            }
+            const gdAct = e.target.closest('[data-gd]');
+            if (gdAct) {
+              const act = gdAct.dataset.gd;
+              if (act === 'rclone-recheck') {
+                await probeRcloneEnv(true);
+                return;
+              }
+              if (act === 'rclone-install') {
+                if (rcloneEnv.installing) return;
+                rcloneEnv = { ...rcloneEnv, installing: true, error: '' };
+                renderGoogleDrivePanel({ preserveDom: true });
+                try {
+                  const res = await post('/pool/google-rclone/auto-install', {}, { timeout: 180000 });
+                  if (modalClosed) return;
+                  if (res && res.ok === false) {
+                    throw new Error(res.message || res.error || '自动下载官方组件未成功');
+                  }
+                  applyRcloneEnvPayload({ ...(res || {}), installed: true });
+                  renderGoogleDrivePanel({ preserveDom: true });
+                  toast('官方授权组件已就绪', rcloneEnv.version ? `rclone ${rcloneEnv.version} 已存放于工坊私有目录` : '请继续点击第 2 步一键打开 Google 登录', 'ok', 3600);
+                } catch (err) {
+                  if (modalClosed) return;
+                  rcloneEnv = { ...rcloneEnv, installing: false, error: err?.message || '自动下载官方组件失败，请检查网络或切换方式二' };
+                  renderGoogleDrivePanel({ preserveDom: true });
+                  toastError(err, '自动准备官方组件失败');
+                }
+                return;
+              }
+              if (act === 'rclone-cancel') {
+                stopGdrivePolling();
+                rcloneAuth = { sessionId: '', authUrl: '', phase: 'idle', message: '', error: '' };
+                renderGoogleDrivePanel({ preserveDom: true });
+                return;
+              }
+              if (act === 'rclone-auth') {
+                snapshotGdriveDraft();
+                if (!rcloneEnv.installed) {
+                  toast('请先完成第 1 步', '先点击「一键自动准备官方组件」再打开 Google 登录', 'warn', 2800);
+                  return;
+                }
+                stopGdrivePolling();
+                rcloneAuth = { sessionId: '', authUrl: '', phase: 'starting', message: '正在启动官方授权会话并打开 Google 登录页…', error: '' };
+                renderGoogleDrivePanel({ preserveDom: true });
+                try {
+                  const res = await post('/pool/google-rclone/authorize', {
+                    accountName: (nameInput.value || '').trim() || 'Google Drive 冷备通道',
+                    baseDir: (gdriveDraft.baseDir || 'HeyangPan_ColdBackup').trim() || 'HeyangPan_ColdBackup',
+                    accountId: editing ? acc.id : undefined,
+                  }, { timeout: 30000 });
+                  if (modalClosed) return;
+                  const sess = (res && res.session && typeof res.session === 'object') ? res.session : res;
+                  const sessionId = String(pick(sess, 'sessionId', 'id') || pick(res, 'sessionId', 'id') || '');
+                  const authUrl = safeExternalUrl(pick(sess, 'authUrl', 'url', 'authorizeUrl') || pick(res, 'authUrl', 'url', 'authorizeUrl'));
+                  const initPhase = String(pick(sess, 'status', 'state', 'phase') || '').toLowerCase();
+                  if (['succeeded', 'success', 'completed', 'done', 'saved'].includes(initPhase) || res?.completed === true || res?.account) {
+                    await handleLoginSuccess(res);
+                    return;
+                  }
+                  if (!sessionId) throw new Error(pick(res, 'message', 'error') || '未获取到官方授权会话 ID');
+                  rcloneAuth = {
+                    sessionId,
+                    authUrl,
+                    phase: 'waiting',
+                    message: pick(sess, 'message') || '已拉起 Google 官方登录页，请在浏览器选择账号并点击「允许」…',
+                    error: '',
+                  };
+                  renderGoogleDrivePanel({ preserveDom: true });
+                  if (authUrl) {
+                    try { window.open(authUrl, '_blank', 'noopener,noreferrer'); } catch { /* 界面自带手动按钮 */ }
+                  }
+                  rclonePollTimer = setInterval(async () => {
+                    if (modalClosed || !rcloneAuth.sessionId || rclonePolling) return;
+                    rclonePolling = true;
+                    try {
+                      const st = await get('/pool/google-rclone/status', { sessionId: rcloneAuth.sessionId }, { timeout: 10000, allowFail: true });
+                      if (modalClosed) return;
+                      const stSess = (st && st.session && typeof st.session === 'object') ? st.session : st;
+                      const phase = String(pick(stSess, 'status', 'state', 'phase') || '').toLowerCase();
+                      const nextAuthUrl = safeExternalUrl(pick(stSess, 'authUrl', 'url', 'authorizeUrl') || pick(st, 'authUrl', 'url'));
+                      const nextMsg = String(pick(stSess, 'message') || '');
+                      if (['succeeded', 'success', 'completed', 'done', 'saved'].includes(phase) || st?.completed === true || st?.account) {
+                        stopGdrivePolling();
+                        await handleLoginSuccess(st);
+                        return;
+                      }
+                      if (['failed', 'error', 'cancelled', 'canceled', 'expired'].includes(phase)) {
+                        stopGdrivePolling();
+                        rcloneAuth = { sessionId: '', authUrl: '', phase: 'idle', message: '', error: pick(stSess, 'error', 'message') || pick(st, 'error', 'message') || 'Google 登录授权未完成，请重试' };
+                        renderGoogleDrivePanel({ preserveDom: true });
+                        return;
+                      }
+                      if ((nextAuthUrl && nextAuthUrl !== rcloneAuth.authUrl) || (nextMsg && nextMsg !== rcloneAuth.message)) {
+                        const firstGotUrl = Boolean(nextAuthUrl && !rcloneAuth.authUrl);
+                        rcloneAuth = { ...rcloneAuth, authUrl: nextAuthUrl || rcloneAuth.authUrl, message: nextMsg || rcloneAuth.message };
+                        renderGoogleDrivePanel({ preserveDom: true });
+                        if (firstGotUrl) {
+                          try { window.open(nextAuthUrl, '_blank', 'noopener,noreferrer'); } catch { /* 忽略拦截 */ }
+                        }
+                      }
+                    } catch { /* 忽略单次轮询抖动 */ }
+                    finally { rclonePolling = false; }
+                  }, 1500);
+                } catch (err) {
+                  if (modalClosed) return;
+                  rcloneAuth = { sessionId: '', authUrl: '', phase: 'idle', message: '', error: err?.message || '启动 Google 官方授权失败' };
+                  renderGoogleDrivePanel({ preserveDom: true });
+                  toastError(err, '启动 Google 官方授权失败');
+                }
+                return;
+              }
+              if (act === 'import-json') {
+                browserSlot.querySelector('[data-gd-json-file]')?.click();
+                return;
+              }
+              if (act === 'copy-callback') {
+                const cbUrl = gdAct.dataset.cbUrl || `http://127.0.0.1:${Number(location.port || 43120) || 43120}/api/pool/google-oauth/callback`;
+                const ok = await copyText(cbUrl);
+                toast(ok ? '回调地址已复制' : '复制失败', ok ? '粘贴到 Google Cloud「已获授权的重定向 URI」即可' : cbUrl, ok ? 'ok' : 'warn', 2800);
+                return;
+              }
+              if (act === 'cancel-oauth') {
+                stopGdrivePolling();
+                gdriveOAuth = { sessionId: '', authUrl: '', phase: 'idle', message: '', error: '' };
+                renderGoogleDrivePanel();
+                return;
+              }
+              if (act === 'start-oauth') {
+                snapshotGdriveDraft();
+                const clientId = (gdriveDraft.clientId || '').trim();
+                const clientSecret = (gdriveDraft.clientSecret || '').trim();
+                const baseDir = (gdriveDraft.baseDir || 'HeyangPan_ColdBackup').trim();
+                if (!clientId) {
+                  toast('请先填写 Google Cloud Client ID', '或点击上方「导入 credentials.json」一键填入', 'warn', 3200);
+                  return;
+                }
+                stopGdrivePolling();
+                gdriveOAuth = { sessionId: '', authUrl: '', phase: 'starting', message: '正在创建 Google 官方 OAuth 2.0 PKCE 授权会话…', error: '' };
+                renderGoogleDrivePanel();
+                try {
+                  const res = await post('/pool/google-oauth/start', {
+                    clientId,
+                    clientSecret,
+                    accountName: (nameInput.value || '').trim() || 'Google Drive 冷备通道',
+                    baseDir,
+                    accountId: editing ? acc.id : undefined,
+                  }, { timeout: 20000 });
+                  const authUrl = safeExternalUrl(pick(res, 'authUrl', 'url', 'authorizeUrl'));
+                  const sessionId = String(pick(res, 'sessionId', 'session.sessionId', 'id') || '');
+                  if (!authUrl || !sessionId) throw new Error(pick(res, 'message', 'error') || '未获取到 Google 官方授权地址');
+                  gdriveOAuth = { sessionId, authUrl, phase: 'waiting', message: '已打开 Google 官方安全授权页，请完成登录并同意授权…', error: '' };
+                  renderGoogleDrivePanel();
+                  try { window.open(authUrl, '_blank', 'noopener,noreferrer'); } catch { /* 忽略拦截，界面有手动链接 */ }
+                  gdrivePollTimer = setInterval(async () => {
+                    if (modalClosed || !gdriveOAuth.sessionId || gdrivePolling) return;
+                    gdrivePolling = true;
+                    try {
+                      const st = await get('/pool/google-oauth/status', { sessionId: gdriveOAuth.sessionId }, { timeout: 10000, allowFail: true });
+                      const sess = (st && st.session && typeof st.session === 'object') ? st.session : st;
+                      const phase = String(pick(sess, 'status', 'state', 'phase') || '').toLowerCase();
+                      if (['succeeded', 'success', 'completed', 'done', 'saved'].includes(phase) || st?.completed === true || st?.account) {
+                        stopGdrivePolling();
+                        await handleLoginSuccess(st);
+                        return;
+                      }
+                      if (['failed', 'error', 'cancelled', 'expired'].includes(phase)) {
+                        stopGdrivePolling();
+                        gdriveOAuth = { sessionId: '', authUrl: '', phase: 'idle', message: '', error: pick(sess, 'error', 'message') || pick(st, 'error', 'message') || 'Google 授权未完成，请重试' };
+                        renderGoogleDrivePanel();
+                      }
+                    } catch { /* 忽略单次轮询抖动 */ }
+                    finally { gdrivePolling = false; }
+                  }, 1500);
+                } catch (err) {
+                  gdriveOAuth = { sessionId: '', authUrl: '', phase: 'idle', message: '', error: err?.message || '启动 Google OAuth 授权失败' };
+                  renderGoogleDrivePanel();
+                  toastError(err, '启动 Google 官方授权失败');
+                }
+                return;
+              }
+            }
             const copyBtn = e.target.closest('[data-copy-guide-cmd]');
             if (copyBtn) {
               const ok = await copyText(copyBtn.dataset.copyGuideCmd);
@@ -792,14 +1293,28 @@ export default {
             const bl = e.target.closest('[data-bl]');
             if (!bl) return;
             const act = bl.dataset.bl;
+            if (act === 'zoom-qr') {
+              if (!qrState.dataUrl) return;
+              openModal({
+                title: `${currentGuide().name} · 高清官方扫码画面`,
+                icon: 'qrCode',
+                body: `<div style="display:flex;flex-direction:column;align-items:center;gap:12px">
+                  <div class="qr-zoom-wrap"><img src="${esc(qrState.dataUrl)}" alt="官方登录二维码高清放大" /></div>
+                  <div class="muted small">请使用「${esc(currentGuide().name)}」手机 App 扫一扫登录，扫码后可关闭此放大窗等待自动提取。</div>
+                </div>`,
+                foot: `<button type="button" class="btn primary" data-close>关闭放大</button>`,
+              });
+              return;
+            }
             if (act === 'start') {
               const pv = sel.value;
               const d = formData(form);
               const label = nameInput.value.trim() || `${panInfo(pv).short}账号`;
-              loginState = { phase: 'starting', message: '正在启动本机浏览器并打开官方登录页…', detail: '请稍候，系统将自动创建干净临时窗口', error: '' };
+              qrState = { loading: true, dataUrl: '', updatedAt: '', pageUrl: '', error: '' };
+              loginState = { phase: 'starting', message: '正在拉起可见桌面官方登录窗并同步二维码…', detail: '请稍候，系统将创建干净临时窗口并自动置顶', error: '' };
               renderBrowserLogin();
               try {
-                const r = await post('/pool/browser-login/start', {
+                const r = await browserLoginApi.start({
                   provider: pv,
                   label,
                   name: label,
@@ -808,58 +1323,117 @@ export default {
                   tier: d.tier,
                   weight: d.weight,
                   minFreeBytes: Math.round(Number(d.minFreeGiB || 0) * 1073741824),
-                }, { timeout: 30000 });
+                });
                 activeSessionId = String(pick(r, 'sessionId', 'id', 'session.id') || '');
                 if (!activeSessionId) {
                   await applyStatusPayload(r);
                   return;
                 }
+                const isolated = readDesktopIsolated(r, false);
                 loginState = {
                   phase: 'waiting',
-                  message: pick(r, 'message') || `已弹出浏览器打开「${panInfo(pv).name}」官方登录页，请扫码登录…`,
-                  detail: '登录成功后会自动写入 AES-256-GCM 凭据保险箱并探测真实容量',
+                  message: pick(r, 'message') || (isolated ? `已加载「${panInfo(pv).name}」官方登录二维码，请用手机扫描左侧二维码登录…` : `已拉起「${panInfo(pv).name}」官方登录窗口，请用手机扫码登录…`),
+                  detail: '登录成功后自动写入 AES-256-GCM 凭据保险箱并探测真实容量',
                   error: '',
+                  desktopIsolated: isolated,
                 };
                 renderBrowserLogin();
                 startPolling();
               } catch (err) {
                 activeSessionId = '';
-                loginState = { phase: 'idle', message: '', detail: '', error: err.message || '启动本机浏览器失败，请确认本机已安装 Edge 或 Chrome，或改用方式二手动粘贴。' };
+                qrState = { loading: false, dataUrl: '', updatedAt: '', pageUrl: '', error: '' };
+                loginState = { phase: 'idle', message: '', detail: '', error: err.message || '启动本机浏览器失败，请确认本机已安装 Edge 或 Chrome，或改用方式二手动粘贴。', desktopIsolated: false };
                 renderBrowserLogin();
               }
-            } else if (act === 'extract') {
+            } else if (act === 'focus') {
               if (!activeSessionId) return;
+              await busy(bl, async () => {
+                try {
+                  const r = await browserLoginApi.focus(activeSessionId);
+                  const isolated = readDesktopIsolated(r, loginState.desktopIsolated);
+                  if (isolated !== loginState.desktopIsolated) {
+                    loginState.desktopIsolated = isolated;
+                    updateScanLiveNodes();
+                  }
+                  if (r && r.ok === false) toast('置顶提示', pick(r, 'message', 'error') || '未能将桌面窗口置顶，可直接扫描左侧实时二维码', 'warn', 3200);
+                  else if (isolated) toast('后台隔离会话提示', '当前服务运行在后台隔离会话中，请直接扫描左侧实时高清二维码登录', 'info', 3600);
+                  else toast('已置顶官方登录窗口', '已将桌面浏览器窗口切换至最前台', 'ok', 2200);
+                } catch (err) { toastError(err, '置顶窗口失败'); }
+              });
+            } else if (act === 'refresh-qr') {
+              if (!activeSessionId) return;
+              await busy(bl, () => fetchQrOnce(true));
+            } else if (act === 'extract') {
+              if (!activeSessionId || loginState.phase === 'extracting') return;
               const pv = sel.value;
               const label = nameInput.value.trim() || `${panInfo(pv).short}账号`;
-              loginState = { phase: 'extracting', message: '正在从浏览器安全提取登录态并探测真实容量…', detail: '完成后将自动关闭临时浏览器并清理临时目录', error: '' };
+              loginState = {
+                ...loginState,
+                phase: 'extracting',
+                message: '正在安全提取登录态并探测真实剩余容量…',
+                detail: '正在扫描官方会话 Cookie / Token 并执行真实探活，请稍候…',
+                error: '',
+                extractFeedback: null,
+              };
               renderBrowserLogin();
               try {
-                const r = await post('/pool/browser-login/extract', {
+                const r = await browserLoginApi.extract({
                   sessionId: activeSessionId,
                   id: activeSessionId,
                   provider: pv,
                   label,
                   name: label,
-                }, { timeout: 45000, allowFail: true });
-                if (r && r.ok === false) {
+                });
+                const isolated = readDesktopIsolated(r, loginState.desktopIsolated);
+                const st = String(pick(r, 'status', 'state', 'phase', 'session.status') || '').toLowerCase();
+                const succeeded = Boolean(
+                  r && r.ok !== false && (
+                    ['succeeded', 'success', 'completed', 'done', 'saved', 'imported'].includes(st)
+                    || r.completed === true
+                    || (r.account && st !== 'waiting' && st !== 'waiting_login')
+                  )
+                );
+                if (succeeded) {
+                  await applyStatusPayload(r);
+                } else {
+                  const code = String(pick(r, 'code', 'errorCode', 'session.code') || '');
+                  const reason = String(pick(r, 'message', 'error', 'diagnostic', 'detail', 'session.message') || '尚未检测到完整登录态，请确认手机已点击「确认登录」且页面已进入网盘首页后重试。');
+                  const tone = /FAIL|ERROR|EXPIRED|DENIED|PROBE/i.test(code) ? 'danger' : 'warn';
                   loginState = {
+                    ...loginState,
                     phase: 'waiting',
-                    message: pick(r, 'message', 'error') || '尚未检测到完整登录态，请确认已在弹出窗口中完成扫码进入网盘首页后重试',
-                    detail: '可继续等待自动检测，或再次点击「我已扫码完成，立即提取」',
+                    desktopIsolated: isolated,
+                    message: '尚未完成登录态提取，请查看下方诊断提示',
+                    detail: '可点「刷新二维码」确认当前画面是否已进入网盘首页，再点「立即提取」',
                     error: '',
+                    extractFeedback: {
+                      tone,
+                      code,
+                      title: tone === 'danger' ? '提取 / 探活未通过' : '暂未检测到完整登录态',
+                      message: reason,
+                    },
                   };
                   renderBrowserLogin();
-                } else {
-                  await applyStatusPayload(r);
+                  toast(tone === 'danger' ? '提取未通过' : '暂未检测到登录态', reason, tone === 'danger' ? 'error' : 'warn', 5600);
                 }
               } catch (err) {
+                const code = String(err?.payload?.code || '');
+                const reason = err?.message || '提取登录态请求失败，请确认已在扫码后进入网盘首页再试。';
                 loginState = {
+                  ...loginState,
                   phase: 'waiting',
-                  message: err.message || '暂未读取到登录态，请确认已登录网盘后再试',
-                  detail: '窗口仍然保留，你也可以直接点击取消改用手动粘贴',
+                  message: '本次提取未成功，请查看下方具体原因',
+                  detail: '窗口与左侧二维码保持在线，你也可以随时取消改用方式二手动粘贴',
                   error: '',
+                  extractFeedback: {
+                    tone: 'danger',
+                    code,
+                    title: '立即提取失败',
+                    message: reason,
+                  },
                 };
                 renderBrowserLogin();
+                toast('立即提取失败', reason, 'error', 5600);
               }
             } else if (act === 'cancel') {
               await cancelBrowserSession(false);
@@ -878,6 +1452,7 @@ export default {
           });
 
           m.querySelector('[data-save]').addEventListener('click', (e) => busy(e.currentTarget, async () => {
+            snapshotGdriveDraft();
             const d = formData(form);
             const body = {
               name: d.name || undefined,
@@ -888,10 +1463,37 @@ export default {
               tempDir: d.tempDir,
               tempTtlHours: d.tempTtlHours,
             };
-            if (d.credential && d.credential.trim()) body.credential = d.credential.trim();
+            if (sel.value === 'google_drive' && gdriveMode === 'quick') {
+              const mr = (gdriveDraft.manualRemote || '').trim();
+              if (mr) {
+                body.credential = mr;
+              } else if (!editing) {
+                toast('请点击上方第 2 步完成 Google 一键授权', '授权同意后会自动加密入池，无需手动点保存；如已有本机 rclone remote 可展开下方折叠区填写', 'warn', 4200);
+                return;
+              }
+            } else if (sel.value === 'google_drive' && gdriveMode === 'advanced') {
+              const sa = (gdriveDraft.serviceAccountJson || '').trim();
+              if (sa) {
+                try {
+                  const parsed = JSON.parse(sa);
+                  parsed.authMode = parsed.type === 'service_account' ? 'service_account' : (parsed.authMode || 'oauth2');
+                  if (gdriveDraft.baseDir) parsed.baseDir = gdriveDraft.baseDir.trim();
+                  body.credential = JSON.stringify(parsed);
+                } catch {
+                  toast('Service Account JSON 格式有误', '请粘贴完整的标准 JSON，或使用上方一键 OAuth 2.0 授权', 'warn', 3600);
+                  return;
+                }
+              } else if (!editing) {
+                toast('请先完成 Google 官方 OAuth 授权', '点击「打开 Google 官方安全授权页」，或展开粘贴 Service Account JSON', 'warn', 3600);
+                return;
+              }
+            } else if (d.credential && d.credential.trim()) {
+              body.credential = d.credential.trim();
+            }
             try {
               if (editing) await patch(`/pool/accounts/${encodeURIComponent(acc.id)}`, body);
               else await post('/pool/accounts', { ...body, provider: sel.value });
+              stopGdrivePolling();
               await cancelBrowserSession(true);
               toast(editing ? '账号已更新' : '账号已添加', d.name || panInfo(sel.value).name, 'ok');
               close();
@@ -917,16 +1519,13 @@ export default {
     }
 
     async function loadAll() {
-      reloadPool();
-      get('/deploy/profiles').then((r) => { profiles = asList(r, 'profiles'); renderDeploy(); }).catch(() => renderDeploy());
-      get('/agent/config').then((r) => { agentCfg = (r && r.config) || r; renderAi(); }).catch(() => renderAi());
-      get('/preferences').then((p) => { prefs = (p && (p.preferences || p)) || {}; state.prefs = prefs; renderPrefs(); }).catch(() => renderPrefs());
-      renderSources();
+      await reloadPool();
     }
 
     /* ---------- 事件 ---------- */
     const findAcc = (id) => accounts().find((a) => String(a.id) === String(id));
     const off = delegate(el, {
+      'go-settings': () => ctx.navigate('settings'),
       'add-account': () => accountModal(null),
       'edit-account': (b) => { const a = findAcc(b.dataset.aid); if (a) accountModal(a); },
       'del-account': async (b) => {
@@ -945,12 +1544,20 @@ export default {
       'probe-all': (b) => busy(b, async () => {
         const list = accounts().filter((a) => a.enabled && a.hasCredential);
         if (!list.length) { toast('没有可探活的账号', '请先添加并启用带凭据的账号', 'warn'); return; }
-        ctx.pulse({ kind: 'probe', strength: 3 });
-        let ok = 0;
-        await Promise.all(list.map(async (a) => {
-          try { const r = await post(`/pool/accounts/${encodeURIComponent(a.id)}/probe`, {}, { timeout: 60000 }); if (!r || r.ok !== false) ok++; } catch { /* 单个失败不影响 */ }
-        }));
-        toast('一键探活完成', `${ok}/${list.length} 个账号正常`, ok === list.length ? 'ok' : 'warn');
+        ctx.pulse({ kind: 'probe', stage: 2, providers: [...new Set(list.map((a) => a.provider))], strength: 3 });
+        try {
+          const r = await post('/pool/probe-all', {}, { timeout: 120000, allowFail: true });
+          const results = asList(r, 'results');
+          const okCount = Number(pick(r, 'succeeded', 'okCount') ?? results.filter((x) => x.ok !== false).length);
+          const totalCount = Number(pick(r, 'total', 'count') ?? (results.length || list.length));
+          toast('一键全池探活完成', `${okCount}/${totalCount} 个账号状态正常`, okCount === totalCount ? 'ok' : 'warn');
+        } catch {
+          let ok = 0;
+          await Promise.all(list.map(async (a) => {
+            try { const r = await post(`/pool/accounts/${encodeURIComponent(a.id)}/probe`, {}, { timeout: 60000 }); if (!r || r.ok !== false) ok++; } catch { /* 单个失败不影响 */ }
+          }));
+          toast('一键全池探活完成', `${ok}/${list.length} 个账号正常`, ok === list.length ? 'ok' : 'warn');
+        }
         reloadPool();
       }),
       cleanup: async (b) => {
@@ -965,33 +1572,7 @@ export default {
           } catch (err) { toastError(err, '清理失败'); }
         });
       },
-      deploy: (b) => { mem.deploy = b.dataset.id; renderDeploy(); },
-      'copy-cmd': async () => { const ok = await copyText($('[data-cmd]').textContent); toast(ok ? '命令已复制' : '复制失败', '', ok ? 'ok' : 'warn', 1800); },
-      sources: () => openSourcesModal({ onChange: renderSources }),
-      'ai-test': (b) => busy(b, async () => {
-        try {
-          const r = await get('/agent/probe', undefined, { timeout: 20000, allowFail: true });
-          const okv = r && r.ok !== false;
-          agentCfg = { ...(agentCfg || {}), connected: okv, availableModels: asList(r, 'models', 'availableModels').length ? asList(r, 'models', 'availableModels') : (agentCfg && agentCfg.availableModels) };
-          toast(okv ? '模型连通正常' : '模型未连通', pick(r, 'model', 'activeModel', 'resolvedModel', 'message') || '', okv ? 'ok' : 'warn');
-          renderAi();
-          ctx.bus.emit('agent:config', agentCfg);
-        } catch (err) { toastError(err, '连通测试失败'); }
-      }),
-      'demo-seed': (b) => busy(b, async () => {
-        try {
-          const r = await post('/demo/seed', {});
-          toast('演示数据已加载', pick(r, 'message') || '资料库与号池已注入带「演示」标签的样例', 'ok');
-          reloadPool();
-          ctx.bus.emit('data:refresh');
-        } catch (err) { toastError(err, '加载演示数据失败'); }
-      }),
-      'demo-clear': async (b) => {
-        if (!(await confirmDialog({ title: '清空演示数据', message: '仅删除带演示标签的样例，不会影响真实资料与账号。', okText: '清空', danger: true }))) return;
-        busy(b, async () => {
-          try { await post('/demo/clear', {}); toast('演示数据已清空', '', 'ok'); reloadPool(); ctx.bus.emit('data:refresh'); } catch (err) { toastError(err); }
-        });
-      },
+      monetize: () => ctx.openMonetize && ctx.openMonetize(),
     });
     el.addEventListener('change', async (e) => {
       const t = e.target;
@@ -1001,14 +1582,11 @@ export default {
     });
 
     if (overview) { renderTotals(); renderMatrix(); renderAccounts(); }
-    renderDeploy();
-    renderAi();
-    renderPrefs();
     loadAll();
 
     return {
-      unmount() { off(); },
-      refresh: loadAll,
+      unmount() { off(); clearTimeout(highlightClearTimer); },
+      refresh() { loadAll(); },
       onEvent(type) { if (type === 'pool.quota') reloadPool(); },
     };
   },

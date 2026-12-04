@@ -11,7 +11,7 @@ const GUARDS = [
   { icon: 'database', title: '物理独立库', desc: '私密资料写入独立的 personal-vault.db，与商业资料库完全分离' },
   { icon: 'monitor', title: '仅限本机回环', desc: '只接受 127.0.0.1 / ::1 访问，局域网与公网请求一律 403' },
   { icon: 'unlink', title: '禁止生成分享链', desc: '代码级硬拦截：私密条目绝不创建任何公开分享链接' },
-  { icon: 'shieldOff', title: '禁止进入商业号池', desc: '绝不进入推广号池、资料库列表、OPC 交接与 Agent 外发' },
+  { icon: 'shieldOff', title: '禁止进入商业号池', desc: '绝不进入推广号池、资料库列表、外部站点 Webhook 推送与 Agent 外发' },
 ];
 
 export function openVault(ctx) {

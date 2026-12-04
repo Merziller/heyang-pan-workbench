@@ -3,7 +3,12 @@
    ===================================================================== */
 
 *, *::before, *::after { box-sizing: border-box; }
-html, body { margin: 0; padding: 0; }
+html, body {
+  margin: 0;
+  padding: 0;
+  max-width: 100%;
+  overflow-x: clip;
+}
 html {
   -webkit-text-size-adjust: 100%;
   text-size-adjust: 100%;
@@ -59,7 +64,10 @@ img, svg, canvas { display: block; }
    --------------------------------------------------------------------- */
 .app {
   display: grid;
+  grid-template-columns: minmax(0, 1fr);
   grid-template-rows: auto minmax(0, 1fr) auto;
+  width: 100%;
+  max-width: 100%;
   height: 100vh;
   height: 100dvh;
   overflow: hidden;
@@ -68,6 +76,9 @@ img, svg, canvas { display: block; }
 .band {
   position: relative;
   z-index: var(--z-band);
+  width: 100%;
+  max-width: 100%;
+  min-width: 0;
   border-bottom: 1px solid var(--line);
   background: color-mix(in srgb, var(--bg) 78%, transparent);
   backdrop-filter: blur(var(--blur)) saturate(1.2);
@@ -76,7 +87,10 @@ img, svg, canvas { display: block; }
 .band-bar {
   display: flex;
   align-items: center;
-  gap: 18px;
+  gap: 14px;
+  width: 100%;
+  max-width: 100%;
+  min-width: 0;
   height: var(--band-bar-h);
   padding: 0 18px;
 }
@@ -84,42 +98,57 @@ img, svg, canvas { display: block; }
 .brand {
   display: flex;
   align-items: center;
-  gap: 11px;
+  gap: 10px;
   color: var(--text);
-  flex: none;
+  flex: 0 1 auto;
+  min-width: 0;
   text-decoration: none !important;
 }
 .brand-mark { width: 34px; height: 34px; display: grid; place-items: center; flex: none; }
 .brand-mark svg { width: 34px; height: 34px; }
-.brand-text { display: flex; flex-direction: column; line-height: 1.12; }
+.brand-text { display: flex; flex-direction: column; line-height: 1.12; min-width: 0; }
 .brand-name {
   font-family: var(--font-display);
   font-weight: 700;
   font-size: 16.5px;
   letter-spacing: var(--tracking-display);
+  white-space: nowrap;
 }
 .brand-sub {
   font-family: var(--font-mono);
   font-size: 9.5px;
-  letter-spacing: .14em;
+  letter-spacing: .12em;
   text-transform: uppercase;
   color: var(--text-3);
   margin-top: 3px;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
 }
 
 .tabs {
   display: flex;
   align-items: center;
   gap: 4px;
-  flex: 1;
+  flex: 1 1 0%;
   min-width: 0;
+  overflow: hidden;
   justify-content: center;
 }
-.band-controls { display: flex; align-items: center; gap: 8px; flex: none; }
+.band-controls {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  flex: 0 0 auto;
+  min-width: 0;
+}
 
 /* 动态引擎画布舞台 */
 .stage {
   position: relative;
+  width: 100%;
+  max-width: 100%;
+  min-width: 0;
   height: var(--stage-h);
   overflow: hidden;
   border-top: 1px solid var(--line);
@@ -144,12 +173,16 @@ img, svg, canvas { display: block; }
 .workspace {
   display: grid;
   grid-template-columns: minmax(0, 1fr) var(--cockpit-w);
+  width: 100%;
+  max-width: 100%;
+  min-width: 0;
   min-height: 0;
   transition: grid-template-columns var(--dur-slow) var(--ease-out);
 }
 .app.cockpit-closed .workspace { grid-template-columns: minmax(0, 1fr) 0px; }
 .deck {
   min-width: 0;
+  max-width: 100%;
   min-height: 0;
   overflow: auto;
   padding: 20px 22px 28px;
@@ -159,6 +192,7 @@ img, svg, canvas { display: block; }
 .cockpit {
   min-height: 0;
   min-width: 0;
+  max-width: 100%;
   overflow: hidden;
   border-left: 1px solid var(--line);
   background: color-mix(in srgb, var(--bg) 70%, transparent);
@@ -178,6 +212,9 @@ img, svg, canvas { display: block; }
 }
 
 .copyright {
+  width: 100%;
+  max-width: 100%;
+  min-width: 0;
   min-height: var(--footer-h);
   display: flex;
   align-items: center;
@@ -210,15 +247,44 @@ img, svg, canvas { display: block; }
 }
 
 /* ---------------------------------------------------------------------
-   响应式
+   响应式（6 个主导航 Tab × 7 大分辨率 1280~1920 + 390px 移动端全零溢出）
    --------------------------------------------------------------------- */
-@media (max-width: 1280px) {
-  :root { --cockpit-w: 340px; }
-  .brand-sub { display: none; }
+@media (max-width: 1759px) {
+  .band-bar { gap: 10px; padding: 0 14px; }
+  .band-controls { gap: 6px; }
+  .tabs .tab { padding: 0 11px; gap: 5px; }
 }
-@media (max-width: 1100px) {
+@media (max-width: 1560px) {
+  .brand-sub { display: none; }
+  .tabs .tab .tab-no { display: none; }
+  .tabs .tab { padding: 0 9px; gap: 5px; font-size: 13px; }
+}
+@media (max-width: 1440px) {
+  :root { --cockpit-w: 356px; }
+  .band-bar { gap: 8px; padding: 0 12px; }
+  .band-controls { gap: 4px; }
+  .band-controls .icon-btn { width: 31px; height: 31px; }
+  .tabs .tab { padding: 0 8px; gap: 4px; font-size: 12.5px; }
+  .theme-toggle { width: 48px; height: 30px; padding: 0 6px; }
+  .theme-toggle .knob { width: 22px; height: 22px; top: 3px; left: 3px; }
+  :root[data-theme="light"] .theme-toggle .knob { transform: translateX(18px); }
+}
+@media (max-width: 1360px) {
+  :root { --cockpit-w: 344px; }
+  .band-bar { gap: 6px; padding: 0 10px; }
+  .brand-name { font-size: 14.5px; }
+  .brand-mark, .brand-mark svg { width: 32px; height: 32px; }
+  .tabs { gap: 2px; }
+  .tabs .tab { padding: 0 6.5px; gap: 4px; font-size: 12px; }
+  .tabs .tab .ico { width: 15px; height: 15px; }
+  .monetize-pill { padding: 0 8px; height: 30px; font-size: 11.5px; }
+  .monetize-pill .pill-text-full { display: none; }
+  .monetize-pill .pill-text-short { display: inline; }
+  .band-controls .icon-btn { width: 30px; height: 30px; }
+}
+@media (max-width: 1180px) {
   .tab-label { display: none; }
-  .tabs .tab { padding: 0 12px; }
+  .tabs .tab { padding: 0 10px; }
 }
 
 @media (max-width: 900px) {

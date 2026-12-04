@@ -3,7 +3,7 @@
  * 转义、吐司、模态、事件委托、常用片段
  */
 import { icon, CHECK_MARKS } from './icons.js';
-import { panInfo, linkStatus } from './domain.js';
+import { panInfo, linkStatus, fmtBytes } from './domain.js';
 
 export const $ = (sel, rootEl = document) => rootEl.querySelector(sel);
 export const $$ = (sel, rootEl = document) => Array.from(rootEl.querySelectorAll(sel));
@@ -48,18 +48,35 @@ export async function busy(btn, task) {
 
 /* ---------------- 吐司 ---------------- */
 const TOAST_ICON = { ok: 'okCircle', warn: 'alert', error: 'xCircle', info: 'info' };
-export function toast(title, msg = '', kind = 'info', ms = 3800) {
+export function toast(title, msg = '', kind = 'info', ms = 3800, opts = null) {
   const host = document.getElementById('toastHost');
   if (!host) return;
+  const act = opts && opts.action && typeof opts.action.onClick === 'function' ? opts.action : null;
   const el = document.createElement('div');
-  el.className = `toast ${kind}`;
+  el.className = `toast ${kind}${act ? ' has-act' : ''}`;
   el.setAttribute('role', kind === 'error' ? 'alert' : 'status');
-  el.innerHTML = `${icon(TOAST_ICON[kind] || 'info')}<div><div class="toast-title">${esc(title)}</div>${msg ? `<div class="toast-msg">${esc(msg)}</div>` : ''}</div>`;
+  el.innerHTML = `${icon(TOAST_ICON[kind] || 'info')}<div style="min-width:0;flex:1"><div class="toast-title">${esc(title)}</div>${msg ? `<div class="toast-msg">${esc(msg)}</div>` : ''}${act ? `<div class="toast-act-row"><button type="button" class="btn xs primary toast-act" data-toast-act>${esc(act.label || '查看')}</button></div>` : ''}</div>`;
   host.appendChild(el);
   while (host.children.length > 4) host.firstElementChild.remove();
-  const close = () => { el.classList.add('out'); setTimeout(() => el.remove(), 260); };
+  let closed = false;
+  const close = () => {
+    if (closed) return;
+    closed = true;
+    el.classList.add('out');
+    setTimeout(() => el.remove(), 260);
+  };
+  if (act) {
+    const actBtn = el.querySelector('[data-toast-act]');
+    if (actBtn) {
+      actBtn.addEventListener('click', (e) => {
+        e.stopPropagation();
+        close();
+        try { act.onClick(); } catch (err) { console.error(err); }
+      });
+    }
+  }
   el.addEventListener('click', close);
-  setTimeout(close, ms);
+  setTimeout(close, act ? Math.max(ms, 5200) : ms);
 }
 
 export function toastError(err, title = '操作未完成') {
@@ -99,7 +116,7 @@ export function openModal(o) {
     if (prevFocus && prevFocus.focus) prevFocus.focus();
     o.onClose && o.onClose();
   };
-  const onKey = (e) => { if (e.key === 'Escape') { e.stopPropagation(); close(); } };
+  const onKey = (e) => { if (e.key === 'Escape' && wrap === host.lastElementChild) { e.stopPropagation(); close(); } };
   document.addEventListener('keydown', onKey, true);
   wrap.addEventListener('mousedown', (e) => { if (e.target === wrap) close(); });
   wrap.querySelectorAll('[data-close]').forEach((b) => b.addEventListener('click', close));
@@ -142,9 +159,9 @@ export async function copyText(text) {
 }
 
 /* ---------------- 片段 ---------------- */
-export function panTag(raw, { dead = false, cold = false, title = '' } = {}) {
+export function panTag(raw, { dead = false, cold = false, savedNoShare = false, suffix = '', title = '' } = {}) {
   const p = panInfo(raw);
-  return `<span class="pan-tag ${dead ? 'dead' : ''} ${cold ? 'cold' : ''}" style="--pan-c:${p.color}" title="${esc(title || p.name)}"><i>${esc(p.mark)}</i>${esc(p.short)}</span>`;
+  return `<span class="pan-tag ${dead ? 'dead' : ''} ${cold ? 'cold' : ''} ${savedNoShare ? 'saved-no-share' : ''}" style="--pan-c:${p.color}" title="${esc(title || p.name)}"><i>${esc(p.mark)}</i>${esc(p.short)}${suffix ? `<span class="pan-tag-sub">${esc(suffix)}</span>` : ''}</span>`;
 }
 
 export function badge(text, cls = 'muted') {
@@ -182,6 +199,51 @@ export function targetPicker(pans, { name = 'targets', checked = [], disabled = 
       <span class="pan-dot">${esc(p.mark)}</span><span class="ellipsis">${esc(p.short)}</span>${icon('check', 'tick')}
     </label>`;
   }).join('')}</div>`;
+}
+
+/** 仅展示「真正已登录且探活就绪」的网盘目标选择器（带账号数与合计可用空间） */
+export function readyTargetPicker(groups, { name = 'targets', checked = [], emptyActionAct = 'go-pool', compact = false } = {}) {
+  if (!groups || !groups.length) {
+    return `<div class="ready-targets-empty ${compact ? 'compact' : ''}">
+      ${icon('key', 'sm')}
+      <span class="small muted">当前暂无已登录且探活就绪的网盘账号</span>
+      <button type="button" class="btn xs primary" data-act="${esc(emptyActionAct)}">${icon('qrCode', 'sm')}前往号池扫码添加网盘</button>
+    </div>`;
+  }
+  return `<div class="target-grid ready">${groups.map((g) => {
+    const p = g.pan;
+    const isChecked = checked.includes(g.id);
+    return `<label class="target target-ready" style="--pan-c:${p.color}" title="${esc(`${p.name} · ${g.subText}`)}">
+      <input type="checkbox" name="${esc(name)}" value="${esc(g.id)}" ${isChecked ? 'checked' : ''} />
+      <span class="pan-dot">${esc(p.mark)}</span>
+      <span class="target-meta">
+        <span class="target-name ellipsis">${esc(p.short)}</span>
+        <span class="target-sub mono ellipsis">${esc(g.subText)}</span>
+      </span>
+      ${icon('check', 'tick')}
+    </label>`;
+  }).join('')}</div>`;
+}
+
+/** 当已勾选的某个目标网盘存在 >= 2 个就绪账号时，渲染精致的「账号调度策略」选择行 */
+export function accountScheduleHtml(groups, selectedPanIds, selectedMap = {}, { attrName = 'data-target-acc' } = {}) {
+  const selSet = new Set(selectedPanIds || []);
+  const multi = (groups || []).filter((g) => selSet.has(g.id) && g.count >= 2);
+  if (!multi.length) return '';
+  return `<div class="acc-schedule-bar" data-acc-schedule>
+    <div class="acc-schedule-head tiny muted">${icon('sliders', 'sm')}<span>账号调度策略</span></div>
+    <div class="acc-schedule-list">${multi.map((g) => {
+      const val = selectedMap[g.id] || 'auto';
+      const roleLabel = (r) => (r === 'backup' ? '冷备' : '推广');
+      return `<label class="acc-schedule-item">
+        <span class="pan-tag" style="--pan-c:${g.pan.color}"><i>${esc(g.pan.mark)}</i>${esc(g.pan.short)}</span>
+        <select class="select sm" ${attrName}="${esc(g.id)}" aria-label="${esc(g.pan.name)}账号调度策略">
+          <option value="auto" ${val === 'auto' ? 'selected' : ''}>智能轮询（SWRR 按权重与余量自动选号 · ${g.count}号）</option>
+          ${g.accounts.map((a) => `<option value="${esc(a.id)}" ${String(val) === String(a.id) ? 'selected' : ''}>指定：${esc(a.name)}${a.quotaFreeBytes ? ` · 余 ${fmtBytes(a.quotaFreeBytes)}` : ''} · ${roleLabel(a.role)}</option>`).join('')}
+        </select>
+      </label>`;
+    }).join('')}</div>
+  </div>`;
 }
 
 export function readChecks(rootEl, name) {

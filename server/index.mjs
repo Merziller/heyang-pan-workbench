@@ -8,7 +8,10 @@
 import { createPanWorkbenchServer } from './http-server.mjs';
 
 export async function startPanWorkbenchServer(options = {}) {
-  const instance = createPanWorkbenchServer(options);
+  const instance = createPanWorkbenchServer({
+    seedOfficialSource: options.seedOfficialSource ?? true,
+    ...options,
+  });
   const info = await instance.listen();
   const deployMode = instance.runtime.db.getPreference('deployMode') || 'local';
   console.log(`[heyang-pan-workbench] 服务已启动: ${info.url} (mode=${deployMode})`);

@@ -26,8 +26,8 @@ export const PROVIDER_MATRIX = Object.freeze([
     group: 'domestic_core',
     protocol: 'pure_http',
     authType: 'cookie',
-    capabilities: ['direct_upload', 'relay_transfer', 'share_link', 'quota_check'],
-    summary: '纯 HTTP 秒传/分片直传、云端转存去广告、自动生成分享链与配额探活',
+    capabilities: ['direct_upload', 'direct_download', 'relay_transfer', 'cross_disk_bridge', 'share_link', 'quota_check'],
+    summary: '纯 HTTP 秒传/分片直传、直链流式下载、同盘秒转与跨盘桥接、自动建链与配额探活',
   },
   {
     id: 'baidu',
@@ -35,8 +35,8 @@ export const PROVIDER_MATRIX = Object.freeze([
     group: 'domestic_core',
     protocol: 'pure_http',
     authType: 'cookie',
-    capabilities: ['direct_upload', 'relay_transfer', 'share_link', 'quota_check'],
-    summary: '纯 HTTP superfile2 直传（可选 BaiduPCS-Go 加速）、同盘转存、生成提取码分享链与配额查询',
+    capabilities: ['direct_upload', 'direct_download', 'relay_transfer', 'cross_disk_bridge', 'share_link', 'quota_check'],
+    summary: '纯 HTTP superfile2 直传（可选 BaiduPCS-Go 加速）、locateDownload/dlink 流式下载、同盘转存与跨盘桥接',
   },
   {
     id: 'uc',
@@ -44,8 +44,8 @@ export const PROVIDER_MATRIX = Object.freeze([
     group: 'domestic_core',
     protocol: 'pure_http',
     authType: 'cookie',
-    capabilities: ['relay_transfer', 'share_link', 'quota_check'],
-    summary: '纯 HTTP 同盘转存（stoken 规范化）、云端去广告、自动建分享链与配额探活',
+    capabilities: ['direct_upload', 'direct_download', 'relay_transfer', 'cross_disk_bridge', 'share_link', 'quota_check'],
+    summary: '纯 HTTP 分片直传、直链下载、同盘转存（stoken 规范化）、跨盘桥接与配额探活',
   },
   {
     id: 'xunlei',
@@ -53,8 +53,8 @@ export const PROVIDER_MATRIX = Object.freeze([
     group: 'domestic_core',
     protocol: 'pure_http',
     authType: 'oauth_refresh_token',
-    capabilities: ['relay_transfer', 'share_link', 'quota_check'],
-    summary: '纯 HTTP OAuth 自动轮换 + 10 轮 MD5 签名、同盘转存、创建分享链与配额查询',
+    capabilities: ['direct_upload', 'direct_download', 'relay_transfer', 'cross_disk_bridge', 'share_link', 'quota_check'],
+    summary: '纯 HTTP OAuth 自动轮换 + 10 轮 MD5 签名、可续传直传、直链下载、同盘转存与跨盘桥接',
   },
   {
     id: 'aliyun',
@@ -62,8 +62,8 @@ export const PROVIDER_MATRIX = Object.freeze([
     group: 'domestic_core',
     protocol: 'pure_http',
     authType: 'oauth_refresh_token',
-    capabilities: ['relay_transfer', 'share_link', 'quota_check'],
-    summary: '纯 HTTP refresh_token 自动轮换、批量转存、生成分享链与容量查询',
+    capabilities: ['direct_upload', 'direct_download', 'relay_transfer', 'cross_disk_bridge', 'share_link', 'quota_check'],
+    summary: '纯 HTTP refresh_token 自动轮换、SHA1 秒传/分片直传、直链下载、批量转存与跨盘桥接',
   },
   {
     id: 'caiyun',
@@ -71,17 +71,17 @@ export const PROVIDER_MATRIX = Object.freeze([
     group: 'domestic_core',
     protocol: 'pure_http',
     authType: 'basic_token',
-    capabilities: ['relay_transfer', 'share_link', 'quota_check'],
-    summary: '原生 AES-128-CBC + mcloud-sign 签名、同盘秒转存、创建分享链与配额探活',
+    capabilities: ['direct_upload', 'direct_download', 'relay_transfer', 'cross_disk_bridge', 'share_link', 'quota_check'],
+    summary: '原生 AES-128-CBC + mcloud-sign 签名、分片直传、直链下载、同盘转存与跨盘桥接',
   },
   {
     id: 'google_drive',
     name: 'Google Drive',
     group: 'cold_backup',
-    protocol: 'rclone',
-    authType: 'rclone_remote_or_oauth',
-    capabilities: ['direct_upload', 'quota_check', 'cold_backup'],
-    summary: 'rclone 自动探测大空间冷备通道：断点上传、容量监测、完整性校验与私密隔舱备份',
+    protocol: 'oauth2_native_or_rclone',
+    authType: 'oauth2_or_service_account',
+    capabilities: ['direct_upload', 'direct_download', 'cross_disk_bridge', 'quota_check', 'cold_backup'],
+    summary: 'Google 官方 OAuth 2.0 / Service Account 原生 Drive API v3（免装第三方 rclone，支持零落盘分片直传，保留 rclone 可选兼容）',
   },
   {
     id: '123pan',
@@ -164,6 +164,7 @@ export function providerSupports(providerId, capability) {
 export function createProviderClient({
   provider,
   credential = null,
+  dataDir = '',
   httpClient = null,
   execFileFn = null,
   spawnFn = null,
@@ -229,8 +230,11 @@ export function createProviderClient({
       return new GoogleDriveColdBackupProvider({
         credential: credObj,
         remoteName: credObj ? '' : credStr,
+        dataDir,
+        httpClient,
         execFileFn,
         spawnFn,
+        onCredentialRotated,
         timeoutMs,
       });
     default:

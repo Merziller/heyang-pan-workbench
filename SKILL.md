@@ -46,6 +46,7 @@ description: >-
 | `check_library_health` | 资料库 | 资料库全量链接批量测活巡检 | 无 |
 | `pool_overview` | 号池 | 查看 8+1 网盘能力矩阵与账号池容量水位 | 无 |
 | `cleanup_temp_space` | 号池 | 清理商业号池过期临时转存目录释放空间 | `provider` |
+| `share_cloud_files` | 云盘管理 | 为网盘里已有历史文件/自行转存目录一键生成分享链并自动收录资料库 | `accountId`, `items`, `mode`, `title`, `passcode`, `autoIndex`, `autoPush` |
 | `agent_chat` | 领航 | 委托内置真 AI Agent 自动串联复杂云盘编排任务 | `message`, `sessionId` |
 | `list_tasks` | 任务 | 查看加工/上传/转存任务队列与实时进度 | `status` |
 

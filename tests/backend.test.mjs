@@ -12,25 +12,77 @@
  */
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import crypto from 'node:crypto';
 import fs from 'node:fs';
+import http from 'node:http';
 import os from 'node:os';
 import path from 'node:path';
 
+import { EventEmitter } from 'node:events';
 import { PanDatabase } from '../server/db/database.mjs';
+import { computeFileHashes, createRemoteChunkReader, streamComputeSourceHashes, truncateNameByUtf8Bytes } from '../server/cloud/base.mjs';
 import { CredentialVault, maskSecret, redactSensitiveObject } from '../server/cloud/vault.mjs';
 import { detectNetdiskProvider, extractLinksFromText, probeShareLinkMultiDisk } from '../server/cloud/link-checker.mjs';
 import { PROVIDER_MATRIX } from '../server/cloud/registry.mjs';
-import { extractProviderCredential, PROVIDER_LOGIN_GUIDES } from '../server/cloud/browser-login.mjs';
+import { QUARK_CLIENT_DOWNLOAD_UA, QuarkPanHttpProvider } from '../server/cloud/quark.mjs';
+import { BaiduPanHttpProvider, BAIDU_NETDISK_DOWNLOAD_UA } from '../server/cloud/baidu.mjs';
+import { UcPanHttpProvider } from '../server/cloud/uc.mjs';
+import {
+  ALIYUN_DEFAULT_API_BASE_URL,
+  ALIYUN_DEFAULT_AUTH_BASE_URL,
+  AliyunPanHttpProvider,
+  computeAliyunProofRange,
+  encodeAliyunProofCode,
+} from '../server/cloud/aliyun.mjs';
+import { XunleiPanHttpProvider, signAliyunOssV1Request } from '../server/cloud/xunlei.mjs';
+import { CaiyunPanHttpProvider, computeCaiyunMcloudSign } from '../server/cloud/caiyun.mjs';
+import {
+  GoogleDriveColdBackupProvider,
+  buildGoogleServiceAccountJwt,
+  detectRcloneBinary,
+  parseRcloneAuthorizeOutput,
+  writeRcloneDriveConfig,
+} from '../server/cloud/google-drive.mjs';
+import {
+  BrowserLoginManager,
+  detectLocalBrowser,
+  extractCustomSiteCookies,
+  extractProviderCredential,
+  PROVIDER_LOGIN_GUIDES,
+} from '../server/cloud/browser-login.mjs';
+import { computeBridgeCacheLimit } from '../server/relay/cross-disk-bridge.mjs';
 import { filterCompliantItems } from '../server/relay/compliance-filter.mjs';
-import { SearchGateway, sanitizeHtmlForFallback, stripHtmlTags } from '../server/relay/search-gateway.mjs';
+import {
+  SearchGateway,
+  decodeAspUnicodeEscape,
+  decodeHtmlBuffer,
+  encodeAspUnicodeEscape,
+  encodeKeywordForCharset,
+  extractCandidateDetailUrls,
+  inferSearchUrlTemplate,
+  parseCustomHtmlSearchResults,
+  parseTelegramChannelList,
+  sanitizeHtmlForFallback,
+  stripHtmlTags,
+} from '../server/relay/search-gateway.mjs';
+import { buildBatchRenamePreview, detectSystemProtectedEntry, getPinyinInitial } from '../server/cloud/file-manager.mjs';
+import { detectLanIpv4Addresses, generateQrSvg } from '../server/system/remote-access.mjs';
+import { computeDingtalkSign, computeFeishuSign } from '../server/notify/notifier.mjs';
+import { buildMcpTools } from '../hosts/mcp/server.mjs';
 import { AccountPoolManager } from '../server/relay/pool.mjs';
+import { TaskQueueManager } from '../server/tasks/queue.mjs';
 import {
   assertSafeLocalDeleteTarget,
+  captureLocalTargetSnapshot,
   checkLocalTargetStability,
   cleanLocalAdFiles,
   createZipArchive,
   detectFfmpegTools,
+  extractSeriesBaseName,
+  findConflictingActiveTaskPath,
+  inferArchiveFolderName,
   isIncompleteDownloadFile,
+  safeDeleteVerifiedLocalSource,
   scanLocalTarget,
 } from '../server/media/processor.mjs';
 import { PersonalIsolationVault, isLoopbackAddress } from '../server/isolation/personal-vault.mjs';
@@ -686,7 +738,7 @@ test('10. 本地上传后自动删源四道防误删铁律 + 热文件夹循环�
   const waitTaskDone = async (taskId) => {
     for (let i = 0; i < 60; i++) {
       const t = runtime.tasks.getTask(taskId);
-      if (t && ['completed', 'failed', 'cancelled'].includes(t.status)) return t;
+      if (t && ['completed', 'partial', 'failed', 'cancelled'].includes(t.status)) return t;
       await new Promise((r) => setTimeout(r, 25));
     }
     return runtime.tasks.getTask(taskId);
@@ -745,8 +797,10 @@ test('10. 本地上传后自动删源四道防误删铁律 + 热文件夹循环�
       })
     ).json();
     const partialTask = await waitTaskDone(partialRes.task.id);
-    assert.equal(partialTask.status, 'failed');
+    assert.equal(partialTask.status, 'partial');
+    assert.equal(partialTask.progress, 100);
     assert.equal(partialTask.localDeleted, false);
+    assert.equal(partialTask.localDeleteProtection?.blocked, true);
     assert.equal(fs.existsSync(partialFile), true, '任一目标网盘失败时必须硬拦截绝不删本地源');
 
     // 全部目标成功 + 显式开启删源 -> 成功删源、清理空目录、累加 reclaimedBytesTotal、写审计与发 SSE
@@ -1232,5 +1286,5398 @@ test('12. 7 大网盘新手指引 API 与本机扫码一键登录提取闭环（
   } finally {
     await srv.close();
     fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test('13. 六大网盘直链下载协议 + 智能双轨跨盘同步桥接（聚合入库/熔断防爆盘/缺源盘提示/临时区零残留/SSE脉冲）', async () => {
+  const tmp = makeTempDir('heyang-pan-bridge-');
+  const dlDir = path.join(tmp, 'driver-dl');
+  fs.mkdirSync(dlDir, { recursive: true });
+
+  // A. 校验 6 大网盘驱动真实直链提取与流式写盘能力（Quark/Baidu/UC/Aliyun/Xunlei/Caiyun）
+  const samplePayload = Buffer.from('HEYANG-PAN-CROSS-DISK-STREAM-PAYLOAD-2026', 'utf8');
+  const mockBinaryRes = (buf) => ({
+    ok: true,
+    status: 200,
+    headers: { 'content-length': String(buf.length), 'content-type': 'application/octet-stream' },
+    async arrayBuffer() {
+      return buf.buffer.slice(buf.byteOffset, buf.byteOffset + buf.byteLength);
+    },
+  });
+
+  // A1. Quark: POST /file/download -> 带 Cookie 直链流式下载
+  let quarkDlHeaders = null;
+  const quarkClient = new QuarkPanHttpProvider({
+    cookie: 'demo_quark_cookie=fake_val_01',
+    httpClient: async (url, opts) => {
+      if (String(url).includes('/file/download')) {
+        return mockJsonRes({ code: 0, data: [{ fid: 'qf_1', file_name: 'demo.pdf', size: samplePayload.length, download_url: 'https://dl.quark.example/f1' }] });
+      }
+      if (String(url).startsWith('https://dl.quark.example/')) {
+        quarkDlHeaders = opts.headers;
+        return mockBinaryRes(samplePayload);
+      }
+      return mockJsonRes({ code: 0, data: {} });
+    },
+  });
+  const qProgress = [];
+  const qDlPath = path.join(dlDir, 'quark.bin');
+  const qDl = await quarkClient.downloadFileToLocal('qf_1', qDlPath, (p) => qProgress.push(p));
+  assert.equal(qDl.ok, true);
+  assert.equal(fs.readFileSync(qDlPath).toString('utf8'), samplePayload.toString('utf8'));
+  assert.ok(String(quarkDlHeaders?.Cookie || '').includes('demo_quark_cookie'));
+  assert.ok(qProgress.length >= 1 && qProgress[qProgress.length - 1].percent === 100);
+
+  // A2. Baidu: locateDownload + filemetas dlink + netdisk User-Agent + Cookie
+  let baiduDlHeaders = null;
+  const baiduClient = new BaiduPanHttpProvider({
+    cookie: 'BDUSS=demo_fake_bduss_001; STOKEN=demo_fake_stoken_001',
+    httpClient: async (url, opts) => {
+      if (String(url).includes('method=locatedownload')) {
+        return mockJsonRes({ errno: 0, urls: [{ url: 'https://dl.baidu.example/fast1' }] });
+      }
+      if (String(url).startsWith('https://dl.baidu.example/')) {
+        baiduDlHeaders = opts.headers;
+        return mockBinaryRes(samplePayload);
+      }
+      return mockJsonRes({ errno: 0 });
+    },
+  });
+  const bDlPath = path.join(dlDir, 'baidu.bin');
+  const bDl = await baiduClient.downloadFileToLocal('/HeyangPan_Bridge_Tmp/demo.pdf', bDlPath);
+  assert.equal(bDl.ok, true);
+  assert.equal(baiduDlHeaders?.['User-Agent'], BAIDU_NETDISK_DOWNLOAD_UA);
+  assert.ok(String(baiduDlHeaders?.Cookie || '').includes('BDUSS=demo_fake_bduss_001'));
+
+  // A3. UC / Aliyun / Xunlei / Caiyun 标准直链接口可用
+  const ucClient = new UcPanHttpProvider({
+    cookie: 'demo_uc_cookie=fake_val',
+    httpClient: async (url) => (String(url).includes('/file/download') ? mockJsonRes({ code: 0, data: [{ download_url: 'https://dl.uc.example/1' }] }) : mockBinaryRes(samplePayload)),
+  });
+  assert.equal((await ucClient.getDownloadUrl('uf_1')).download_url, 'https://dl.uc.example/1');
+
+  const aliClient = new AliyunPanHttpProvider({
+    accessToken: 'demo_ali_access',
+    driveId: 'drv_1',
+    httpClient: async (url) => (String(url).includes('/v2/file/get_download_url') ? mockJsonRes({ url: 'https://dl.ali.example/1', size: samplePayload.length }) : mockBinaryRes(samplePayload)),
+  });
+  assert.equal((await aliClient.getDownloadUrl('af_1')).download_url, 'https://dl.ali.example/1');
+
+  const xlClient = new XunleiPanHttpProvider({
+    accessToken: 'demo_xl_access',
+    httpClient: async (url) => (String(url).includes('/drive/v1/files/xf_1') ? mockJsonRes({ id: 'xf_1', name: 'a.zip', size: samplePayload.length, web_content_link: 'https://dl.xl.example/1' }) : mockJsonRes({})),
+  });
+  assert.equal((await xlClient.getDownloadUrl('xf_1')).download_url, 'https://dl.xl.example/1');
+
+  const cyClient = new CaiyunPanHttpProvider({
+    authToken: 'Basic ZGVtbzpkZW1v',
+    httpClient: async (url) => (String(url).includes('/hcy/file/getDownloadUrl') ? mockJsonRes({ success: true, data: { downloadUrl: 'https://dl.cy.example/1' } }) : mockJsonRes({ success: true })),
+  });
+  assert.equal((await cyClient.getDownloadUrl('cf_1')).download_url, 'https://dl.cy.example/1');
+
+  // B. 端到端智能双轨跨盘同步测试（轨道 A 夸克秒转 + 轨道 B 夸克→百度+Google Drive 聚合写入 1 条资料库 + 零残留）
+  let sourceTempDeletedFids = [];
+  let simulatedFileBytes = samplePayload.length;
+  let simulatedDiskFreeBytes = 200 * 1024 * 1024 * 1024; // 200 GB
+  const uploadedPayloads = [];
+
+  const srv = createPanWorkbenchServer({
+    dataDir: path.join(tmp, 'data'),
+    getDiskSpaceFn: () => ({ ok: true, totalBytes: 500 * 1024 ** 3, freeBytes: simulatedDiskFreeBytes, usedBytes: 300 * 1024 ** 3 }),
+    providerFactory: ({ account }) => {
+      if (account.provider === 'quark') {
+        return {
+          async checkAuthAndQuota() {
+            return { ok: true, total_capacity: 6e12, use_capacity: 1e12, free_capacity: 5e12 };
+          },
+          async ensureDir({ dirName }) {
+            return { ok: true, fid: `dir_${dirName.replace(/\W+/g, '_')}`, file_name: dirName };
+          },
+          async transferShareUrl({ shareUrl }) {
+            return { ok: true, share_title: '2026全套AI效率课件', saved_fids: ['qf_saved_01'], source_fids: ['qf_src_01'], shareUrl };
+          },
+          async listSavedFiles() {
+            return {
+              ok: true,
+              files: [{ fid: 'qf_saved_01', file_name: 'AI效率课件.pdf', relPath: 'AI效率课件.pdf', size: simulatedFileBytes }],
+              totalBytes: simulatedFileBytes,
+            };
+          },
+          async downloadFileToLocal(fid, localPath, onProgress) {
+            fs.mkdirSync(path.dirname(localPath), { recursive: true });
+            fs.writeFileSync(localPath, samplePayload);
+            if (onProgress) onProgress({ downloadedBytes: samplePayload.length, totalBytes: samplePayload.length, percent: 100, speedBps: 18 * 1024 * 1024 });
+            return { ok: true, localPath, size: samplePayload.length, speedBps: 18 * 1024 * 1024 };
+          },
+          async createShareLink({ title }) {
+            return { ok: true, share_url: 'https://pan.quark.cn/s/heyang_same_disk_01', passcode: 'qk88', title };
+          },
+          async deleteFiles({ fids }) {
+            sourceTempDeletedFids.push(...(fids || []));
+            return { ok: true, deleted_fids: fids || [] };
+          },
+        };
+      }
+      if (account.provider === 'baidu') {
+        return {
+          async checkAuthAndQuota() {
+            return { ok: true, total: 5e12, used: 1e12, free: 4e12 };
+          },
+          async uploadLocalFile({ localPath, onProgress }) {
+            assert.equal(fs.existsSync(localPath), true, '上传百度期间本地临时中转文件应存在');
+            const content = fs.readFileSync(localPath, 'utf8');
+            uploadedPayloads.push({ provider: 'baidu', content });
+            if (onProgress) onProgress({ uploadedBytes: content.length, totalBytes: content.length, percent: 100 });
+            return { ok: true, verified: true, fs_id: 'bd_fs_9001', fid: 'bd_fs_9001', file_name: path.basename(localPath), size: content.length };
+          },
+          async createShareLink() {
+            return { ok: true, share_url: 'https://pan.baidu.com/s/1heyang_bridge_bd01', passcode: 'bd66' };
+          },
+        };
+      }
+      if (account.provider === 'google_drive') {
+        return {
+          async checkAuthAndQuota() {
+            return { ok: true, total: 2e12, used: 2e11, free: 1.8e12 };
+          },
+          async uploadLocalFile({ localPath, onProgress }) {
+            assert.equal(fs.existsSync(localPath), true, '冷备上传 Google Drive 期间本地临时中转文件应存在');
+            uploadedPayloads.push({ provider: 'google_drive', file: path.basename(localPath) });
+            if (onProgress) onProgress({ percent: 100 });
+            return { ok: true, verified: true, remote: 'gdrive', remote_path: `HeyangPan_ColdBackup/${path.basename(localPath)}` };
+          },
+        };
+      }
+      return null;
+    },
+  });
+
+  const { url } = await srv.listen(0, '127.0.0.1');
+  try {
+    // B1. 未配置源盘（夸克）账号时尝试夸克→百度跨盘桥接，必须返回清晰可操作的中文提示，绝不假成功
+    srv.runtime.pool.createAccount({ provider: 'baidu', name: '百度主号', credential: 'BDUSS=demo_fake_bduss_acc' });
+    const noSrcRes = await (
+      await fetch(`${url}/api/discover/relay`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          shareUrl: 'https://pan.quark.cn/s/extsrc001',
+          targetProviders: ['baidu'],
+          crossDiskBridge: true,
+        }),
+      })
+    ).json();
+    assert.equal(noSrcRes.ok, false);
+    assert.equal(noSrcRes.code, 'SOURCE_ACCOUNT_REQUIRED');
+    assert.ok(noSrcRes.message.includes('源网盘（夸克网盘）账号'), `缺少源盘提示应清晰可操作，实际：${noSrcRes.message}`);
+
+    // B2. 补齐夸克与 Google Drive 账号，走异步 batch_relay 双轨同步（夸克同盘秒转 + 百度跨盘桥接 + Google Drive 冷备）
+    srv.runtime.pool.createAccount({ provider: 'quark', name: '夸克主号', credential: 'demo_quark_cookie=fake_val' });
+    srv.runtime.pool.createAccount({ provider: 'google_drive', name: 'Google冷备号', credential: { remote: 'gdrive' } });
+
+    const pulses = [];
+    srv.runtime.eventBus.on('topology.pulse', (p) => pulses.push(p));
+
+    const queueRes = await (
+      await fetch(`${url}/api/discover/relay`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          async: true,
+          crossDiskBridge: true,
+          targetProviders: ['quark', 'baidu'],
+          coldBackupGoogle: true,
+          items: [{ title: '2026全套AI效率课件', shareUrl: 'https://pan.quark.cn/s/extsrc002', passcode: '1234', provider: 'quark' }],
+        }),
+      })
+    );
+    assert.equal(queueRes.status, 202);
+    const queued = await queueRes.json();
+    assert.equal(queued.ok, true);
+
+    // 等待任务执行完成
+    let taskDone = null;
+    for (let i = 0; i < 40; i++) {
+      const t = await (await fetch(`${url}/api/tasks/${queued.task.id}`)).json();
+      if (['completed', 'failed', 'cancelled'].includes(t.task?.status)) {
+        taskDone = t.task;
+        break;
+      }
+      await new Promise((r) => setTimeout(r, 50));
+    }
+    assert.equal(taskDone?.status, 'completed', `batch_relay 应成功完成，实际: ${JSON.stringify(taskDone)}`);
+    const singleResult = taskDone.result.results[0];
+    assert.equal(singleResult.mode, 'dual_track');
+    assert.equal(singleResult.links.length, 2, '应聚合产出夸克 + 百度 2 条真实分享链');
+    assert.equal(singleResult.googleBackupStatus, 'backed_up');
+    assert.ok(singleResult.googleBackupPath.includes('HeyangPan_ColdBackup/'));
+    assert.equal(singleResult.cleanup.localCleaned, true, '必须清空本地 data/tmp-bridge/<jobId>');
+    assert.equal(fs.existsSync(singleResult.cleanup.localDir), false, '本地临时中转目录必须零残留');
+    assert.equal(singleResult.cleanup.sourceTempCleaned, true, '必须清理源盘临时区');
+    assert.ok(sourceTempDeletedFids.length >= 1, '应真实调用源盘 deleteFiles 清理临时区');
+
+    // 验证同一资源自动聚合写入同一条 library_items + 2 条 library_links + Google 冷备状态
+    const lib = await (await fetch(`${url}/api/library`)).json();
+    assert.equal(lib.items.length, 1, '同一资源多盘同步应聚合为 1 条资料库记录');
+    assert.deepEqual(lib.items[0].providers.sort(), ['baidu', 'quark']);
+    assert.equal(lib.items[0].links.length, 2);
+    assert.equal(lib.items[0].googleBackupStatus, 'backed_up');
+
+    // 验证 SSE topology.pulse 收到带 fromProvider / toProvider / stage / speedBps 的跨盘脉冲
+    assert.ok(
+      pulses.some((p) => p.fromProvider === 'quark' && p.toProvider === 'baidu' && p.stage >= 3),
+      'SSE topology.pulse 应包含 quark -> baidu 的跨盘流光事件'
+    );
+
+    // B3. 缓存熔断保护校验：超过 min(本机剩余空间 * 50%, preferences.crossDiskMaxBytes) 立刻熔断并零残留
+    const limitCalc = computeBridgeCacheLimit({ freeBytes: 10 * 1024 ** 3, crossDiskMaxBytes: 20 * 1024 ** 3 });
+    assert.equal(limitCalc.limitBytes, 5 * 1024 ** 3, '上限应取 50% 剩余空间 (5GB) 与 20GB 的最小值');
+
+    await fetch(`${url}/api/preferences`, {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ crossDiskMaxBytes: 100 * 1024 * 1024 }), // 100 MB
+    });
+    simulatedFileBytes = 250 * 1024 * 1024; // 模拟 250 MB 文件触发熔断
+    sourceTempDeletedFids = [];
+    const fuseRes = await (
+      await fetch(`${url}/api/discover/relay`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          shareUrl: 'https://pan.quark.cn/s/extsrc_huge',
+          targetProviders: ['baidu'],
+          crossDiskBridge: true,
+        }),
+      })
+    ).json();
+    assert.equal(fuseRes.ok, false);
+    assert.equal(fuseRes.code, 'BRIDGE_DISK_QUOTA_EXCEEDED');
+    assert.ok(fuseRes.message.includes('熔断保护'));
+    assert.equal(fs.existsSync(fuseRes.cleanup.localDir), false, '熔断中断后本地临时中转目录也必须零残留');
+    assert.ok(sourceTempDeletedFids.length >= 1, '熔断中断后也必须自动清理源盘临时区');
+  } finally {
+    await srv.close();
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test('14. 双保险扫码登录（/focus & /qr JSON+PNG 路由 + 非 loopback 403 + Windows 真机 Edge 可见窗 MainWindowHandle!==0 与实拍 QR 验证）', async () => {
+  const tmp = makeTempDir('heyang-pan-blg-v2-');
+  const fakePng = Buffer.from([
+    0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00, 0x00, 0x0d, 0x49, 0x48, 0x44, 0x52,
+    0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x08, 0x06, 0x00, 0x00, 0x00, 0x1f, 0x15, 0xc4, 0x89,
+  ]);
+  const fakeDataUrl = `data:image/png;base64,${fakePng.toString('base64')}`;
+
+  const srv = createPanWorkbenchServer({
+    dataDir: path.join(tmp, 'data'),
+    detectBrowserFn: () => ({ available: true, kind: 'edge', name: 'Mock Edge', executablePath: 'mock-edge' }),
+    findPortFn: async () => 59124,
+    browserSpawnFn: () => ({ pid: 99911, on() {}, kill() {} }),
+    cdpReaderFn: async () => ({ ready: true, cookies: [], storage: null, pageUrl: 'https://pan.quark.cn/' }),
+    focusWindowFn: async () => ({ ok: true, focused: true, pid: 99911, hwnd: 123456, windowTitle: '夸克网盘' }),
+    qrCaptureFn: async () => ({
+      ok: true,
+      dataUrl: fakeDataUrl,
+      buffer: fakePng,
+      contentType: 'image/png',
+      pageUrl: 'https://pan.quark.cn/',
+      strategy: 'qr_element',
+      width: 210,
+      height: 210,
+    }),
+  });
+
+  const { url } = await srv.listen(0, '127.0.0.1');
+  try {
+    // A. 非 loopback 请求 /focus 与 /qr 必须 403 拦截
+    for (const [method, ep] of [
+      ['POST', '/api/pool/browser-login/focus'],
+      ['GET', '/api/pool/browser-login/qr?sessionId=test'],
+      ['POST', '/api/pan-workbench/pool/browser-login/focus'],
+      ['GET', '/api/pan-workbench/pool/browser-login/qr?sessionId=test'],
+    ]) {
+      const blocked = await fetch(`${url}${ep}`, {
+        method,
+        headers: { 'Content-Type': 'application/json', 'X-Forwarded-For': '198.51.100.77' },
+        body: method === 'POST' ? JSON.stringify({}) : undefined,
+      });
+      assert.equal(blocked.status, 403, `非本机请求 ${method} ${ep} 必须 403`);
+    }
+
+    // B. 双前缀测试 /start -> /focus -> /qr (JSON) -> /qr?raw=1 (PNG) -> /cancel
+    const started = await (
+      await fetch(`${url}/api/pool/browser-login/start`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ provider: 'quark', label: '双保险测试号' }),
+      })
+    ).json();
+    assert.equal(started.ok, true);
+    const sid = started.sessionId;
+
+    const focusRes = await (
+      await fetch(`${url}/api/pan-workbench/pool/browser-login/focus`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ sessionId: sid }),
+      })
+    ).json();
+    assert.equal(focusRes.ok, true);
+    assert.equal(focusRes.focused, true);
+
+    const qrJson = await (await fetch(`${url}/api/pool/browser-login/qr?sessionId=${encodeURIComponent(sid)}`)).json();
+    assert.equal(qrJson.ok, true);
+    assert.equal(qrJson.strategy, 'qr_element');
+    assert.ok(qrJson.dataUrl.startsWith('data:image/png;base64,'));
+
+    const qrRawRes = await fetch(`${url}/api/pan-workbench/pool/browser-login/qr?sessionId=${encodeURIComponent(sid)}&raw=1`);
+    assert.equal(qrRawRes.status, 200);
+    assert.ok(String(qrRawRes.headers.get('content-type') || '').includes('image/png'));
+    const rawBuf = Buffer.from(await qrRawRes.arrayBuffer());
+    assert.equal(rawBuf[0], 0x89);
+    assert.equal(rawBuf[1], 0x50);
+
+    await fetch(`${url}/api/pool/browser-login/cancel`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ sessionId: sid }),
+    });
+  } finally {
+    await srv.close();
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+
+  // C. Windows 真机实测：真实拉起本机 Edge 前台可见窗（夸克 + 百度 + 迅雷冷启动）-> 校验 CDP + Chrome_WidgetWin_1 + IsWindowVisible + Rect(140,70,1240x820) + 真实二维码 PNG -> 立即 cancel 清理
+  if (process.platform === 'win32' && detectLocalBrowser().available) {
+    const liveMgr = new BrowserLoginManager({ pool: {}, pollIntervalMs: 30000 });
+    for (const check of [
+      { provider: 'quark', hostPart: 'pan.quark.cn', expectStrategy: 'qr_element' },
+      { provider: 'baidu', hostPart: 'passport.baidu.com', expectStrategy: 'qr_element' },
+      { provider: 'xunlei', hostPart: 'pan.xunlei.com', expectStrategy: 'qr_element' },
+    ]) {
+      const liveStart = await liveMgr.startSession({ provider: check.provider, label: `真机可见窗校验_${check.provider}` });
+      assert.equal(liveStart.ok, true);
+      assert.ok(
+        ['win32_wscript', 'win32_start_process'].includes(liveStart.session.launchMode),
+        `Windows 启动模式应为 WScript/Start-Process，实际: ${liveStart.session.launchMode}`
+      );
+      const sess = liveMgr._sessions.get(liveStart.sessionId);
+      const liveProfileDir = sess._profileDir;
+      try {
+        const cdpRes = await fetch(`http://127.0.0.1:${sess._port}/json/list`);
+        assert.equal(cdpRes.status, 200);
+        const targets = await cdpRes.json();
+        assert.ok(
+          targets.some((t) => t.type === 'page' && String(t.url || '').includes(check.hostPart)),
+          `真机 CDP /json/list 应包含真实 ${check.hostPart} 页面`
+        );
+
+        const liveFocus = await liveMgr.focusSession(liveStart.sessionId);
+        assert.equal(liveFocus.ok, true);
+        assert.equal(liveFocus.windowVisible, true, 'Win32 IsWindowVisible(hwnd) 必须为 true');
+        assert.ok(Number(liveFocus.hwnd) !== 0, `真机 Edge 主窗 HWND 必须非 0，实际: ${liveFocus.hwnd}`);
+        assert.ok(
+          liveFocus.rect && liveFocus.rect.width >= 1000 && liveFocus.rect.height >= 700 && liveFocus.rect.left >= 0 && liveFocus.rect.top >= 0,
+          `真机 Edge 主窗必须落在主屏可见区而非 50x50 幽灵窗，实际 rect: ${JSON.stringify(liveFocus.rect)}`
+        );
+
+        let liveQr = null;
+        for (let attempt = 0; attempt < 8; attempt++) {
+          await new Promise((r) => setTimeout(r, attempt === 0 ? 1800 : 1000));
+          liveQr = await liveMgr.captureLoginQr(liveStart.sessionId, { refresh: true });
+          if (liveQr.ok) break;
+        }
+        assert.equal(liveQr?.ok, true, `${check.provider} 应成功截取真实官方二维码`);
+        assert.equal(liveQr.strategy, check.expectStrategy, `${check.provider} 应精准定位二维码元素而非宣传着陆页`);
+        assert.ok(liveQr.dataUrl.startsWith('data:image/png;base64,'));
+        assert.ok(liveQr.buffer.length > 500 && liveQr.buffer[0] === 0x89 && liveQr.buffer[1] === 0x50, '应截到真实 PNG 图像');
+      } finally {
+        const cancelLive = await liveMgr.cancelSession(liveStart.sessionId);
+        assert.equal(cancelLive.ok, true);
+        assert.equal(fs.existsSync(liveProfileDir), false, '真机实测结束后必须彻底删除临时 profile 目录');
+      }
+    }
+  }
+});
+
+test('15. AI Agent 顶栏动态画布 SSE 联动 + pan_relay 流式真探活（拒首页HTML）+ 资料库死链跨盘补链 + 全量按钮真逻辑', async () => {
+  const tmp = makeTempDir('heyang-pan-agent-heal-');
+  const sampleBuf = Buffer.from('HEAL-BRIDGE-PAYLOAD', 'utf8');
+  let agentTurn = 0;
+
+  const mockHttp = async (url, opts) => {
+    const u = String(url);
+    // 1. 模拟 AI 模型网关（2 轮：调 pool_overview -> 最终中文回答）
+    if (u.endsWith('/models')) {
+      return mockJsonRes({ data: [{ id: 'gptfree-pool/gpt-6-luna' }] });
+    }
+    if (u.endsWith('/chat/completions')) {
+      agentTurn += 1;
+      if (agentTurn === 1) {
+        return mockJsonRes({ choices: [{ message: { content: '{"tool":"pool_overview","arguments":{}}' } }] });
+      }
+      return mockJsonRes({ choices: [{ message: { content: '已完成全部号池容量巡检，一切正常。' } }] });
+    }
+    // 2. 模拟只返回首页 HTML 的假 Pan-Relay 站点（/api/search_stream 404，首页 HTML 200）
+    if (u.startsWith('http://html-only.mock/')) {
+      if (u.includes('/api/')) return mockJsonRes('Not Found', 404, { 'content-type': 'text/plain' });
+      return mockJsonRes('<html><body><h1>普通网页首页</h1></body></html>', 200, { 'content-type': 'text/html' });
+    }
+    // 3. 模拟真实 Pan-Relay SSE 流式接口
+    if (u.startsWith('http://real-relay.mock/api/search_stream')) {
+      const sseBody = [
+        `data: ${JSON.stringify({ type: 'results', results: [['tg', '测试课件', 'https://pan.quark.cn/s/test999', '夸克网盘', '2026-05-01']] })}`,
+        `data: ${JSON.stringify({ type: 'complete', results: [['tg', '测试课件', 'https://pan.quark.cn/s/test999', '夸克网盘', '2026-05-01']] })}`,
+      ].join('\n\n');
+      return mockJsonRes(sseBody, 200, { 'content-type': 'text/event-stream' });
+    }
+    // 4. 模拟测活：夸克活、百度死
+    if (u.includes('drive-pc.quark.cn') || u.includes('pan.quark.cn/s/alive_q1')) {
+      return mockJsonRes({ code: 0, status: 200, data: { stoken: 'ok_tok', title: '存活夸克资料' } });
+    }
+    if (u.includes('pan.baidu.com/s/1dead_b1')) {
+      return mockJsonRes('<html><body>啊哦，你来晚了，分享的文件已经被取消了</body></html>', 200, { 'content-type': 'text/html' });
+    }
+    return mockJsonRes({ ok: true });
+  };
+
+  const srv = createPanWorkbenchServer({
+    dataDir: path.join(tmp, 'data'),
+    httpClient: mockHttp,
+    providerFactory: ({ account }) => {
+      if (account.provider === 'quark') {
+        return {
+          async checkAuthAndQuota() { return { ok: true, total_capacity: 5e12, use_capacity: 1e12, free_capacity: 4e12 }; },
+          async ensureDir({ dirName }) { return { ok: true, fid: `d_${dirName}` }; },
+          async transferShareUrl() { return { ok: true, share_title: '补链资料', saved_fids: ['qf_h1'] }; },
+          async listSavedFiles() { return { ok: true, files: [{ fid: 'qf_h1', file_name: 'heal.pdf', relPath: 'heal.pdf', size: sampleBuf.length }], totalBytes: sampleBuf.length }; },
+          async downloadFileToLocal(fid, localPath) { fs.mkdirSync(path.dirname(localPath), { recursive: true }); fs.writeFileSync(localPath, sampleBuf); return { ok: true, localPath, size: sampleBuf.length }; },
+          async deleteFiles({ fids }) { return { ok: true, deleted_fids: fids }; },
+        };
+      }
+      if (account.provider === 'baidu') {
+        return {
+          async checkAuthAndQuota() { return { ok: true, total: 4e12, used: 1e12, free: 3e12 }; },
+          async uploadLocalFile({ localPath }) { return { ok: true, verified: true, fs_id: 'bd_healed_1', fid: 'bd_healed_1', file_name: path.basename(localPath), size: sampleBuf.length }; },
+          async createShareLink() { return { ok: true, share_url: 'https://pan.baidu.com/s/1healed_bd_new', passcode: 'hl88' }; },
+        };
+      }
+      return null;
+    },
+  });
+
+  const { url } = await srv.listen(0, '127.0.0.1');
+  try {
+    // A. AI Agent SSE topology.pulse 高密度联动断言
+    const agentPulses = [];
+    srv.runtime.eventBus.on('topology.pulse', (ev) => {
+      if (ev.source === 'agent') agentPulses.push(ev);
+    });
+    const chatRes = await (
+      await fetch(`${url}/api/agent/chat`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ message: '帮我巡检所有网盘号池剩余容量' }),
+      })
+    ).json();
+    assert.equal(chatRes.ok, true);
+    assert.ok(agentPulses.some((p) => p.agentActive === true && p.phase === 'thinking' && p.stage === 1), 'Agent 开始思考应发出 stage=1 活跃脉冲');
+    assert.ok(
+      agentPulses.some((p) => p.agentActive === true && p.phase === 'tool_call' && p.toolName === 'pool_overview' && p.stage === 4 && p.providers.includes('quark')),
+      'Agent 调用 pool_overview 应发出 stage=4 及网盘节点列表脉冲'
+    );
+    assert.ok(
+      agentPulses.some((p) => p.agentActive === true && p.phase === 'tool_result' && p.toolName === 'pool_overview'),
+      'Agent 工具完成应发出 tool_result 脉冲'
+    );
+    assert.equal(agentPulses[agentPulses.length - 1].agentActive, false, 'Agent 回答结束必须复位 agentActive=false');
+
+    // B. POST /api/sources/:id/test：pan_relay 必须真实探测 /api/search_stream，拒绝首页 HTML 假通过
+    const fakeHtmlSrc = await (
+      await fetch(`${url}/api/sources`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ name: '普通HTML误配源', type: 'pan_relay', baseUrl: 'http://html-only.mock' }),
+      })
+    ).json();
+    const failTest = await fetch(`${url}/api/sources/${fakeHtmlSrc.source.id}/test`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{}' });
+    assert.equal(failTest.status, 400);
+    const failBody = await failTest.json();
+    assert.equal(failBody.ok, false);
+    assert.equal(failBody.code, 'STREAM_API_UNREACHABLE');
+
+    const realSrc = await (
+      await fetch(`${url}/api/sources`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ name: '真流式源', type: 'pan_relay', baseUrl: 'http://real-relay.mock' }),
+      })
+    ).json();
+    const okTest = await (await fetch(`${url}/api/sources/${realSrc.source.id}/test`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{}' })).json();
+    assert.equal(okTest.ok, true);
+    assert.equal(okTest.protocol, 'pan_relay_sse');
+    assert.equal(okTest.sampleCount, 1);
+
+    // C. POST /api/pool/probe-all 一键全池探活
+    srv.runtime.pool.createAccount({ provider: 'quark', name: '夸克补链号', credential: 'demo_quark_cookie=fake_heal' });
+    srv.runtime.pool.createAccount({ provider: 'baidu', name: '百度补链号', credential: 'BDUSS=demo_fake_bduss_heal' });
+    const probeAllRes = await (await fetch(`${url}/api/pool/probe-all`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{}' })).json();
+    assert.equal(probeAllRes.ok, true);
+    assert.equal(probeAllRes.succeeded, 2);
+
+    // D. POST /api/library/:id/heal：夸克存活 + 百度死链 -> 跨盘桥接自动补链落库替换死链
+    const createdLib = await (
+      await fetch(`${url}/api/library`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          title: '待跨盘补链资料',
+          links: [
+            { provider: 'quark', shareUrl: 'https://pan.quark.cn/s/alive_q1', status: 'alive', alive: true },
+            { provider: 'baidu', shareUrl: 'https://pan.baidu.com/s/1dead_b1', status: 'dead', alive: false, isVoid: true },
+          ],
+        }),
+      })
+    ).json();
+    const healRes = await (
+      await fetch(`${url}/api/library/${createdLib.item.id}/heal`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({}),
+      })
+    ).json();
+    assert.equal(healRes.ok, true);
+    assert.equal(healRes.healedCount, 1);
+    assert.equal(healRes.healed[0].via, 'cross_disk_bridge');
+    assert.equal(healRes.healed[0].shareUrl, 'https://pan.baidu.com/s/1healed_bd_new');
+    assert.equal(healRes.item.deadLinkCount, 0, '补链落库后死链计数应归零');
+    assert.ok(healRes.item.links.some((l) => l.provider === 'baidu' && l.shareUrl === 'https://pan.baidu.com/s/1healed_bd_new'));
+
+    // E. 资料库导出 promo 格式校验
+    const promoExp = await (
+      await fetch(`${url}/api/library/export`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ format: 'promo' }),
+      })
+    ).json();
+    assert.equal(promoExp.ok, true);
+    assert.ok(String(promoExp.content || '').includes('https://pan.baidu.com/s/1healed_bd_new'));
+  } finally {
+    await srv.close();
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test('16. 免 Token Telegram 公开频道聚合搜索（混排清洗导入/代理参数/合规过滤）+ 私有收益库优先置顶', async () => {
+  const tmp = makeTempDir('heyang-pan-tg-');
+  const parsed = parseTelegramChannelList('@TechShare_CN, https://t.me/OpenDocsHub\nhttps://t.me/s/TechShare_CN\nt.me/StudyPack_2026 invalid!!');
+  assert.deepEqual(parsed.channels, ['TechShare_CN', 'OpenDocsHub', 'StudyPack_2026']);
+  assert.equal(parsed.invalid.length, 1);
+
+  const requestedUrls = [];
+  const requestedProxies = [];
+  const mockHttp = async (url, opts) => {
+    const u = String(url);
+    requestedUrls.push(u);
+    if (opts?.proxyUrl) requestedProxies.push(opts.proxyUrl);
+    if (u.includes('t.me/s/TechShare_CN')) {
+      return mockJsonRes(
+        `<html><body>
+          <div class="tgme_widget_message_wrap">
+            <div class="tgme_widget_message_text">
+              Python 办公自动化进阶合集<br/>
+              链接：<a href="https://pan.quark.cn/s/tg_qk_001">https://pan.quark.cn/s/tg_qk_001</a> 提取码：ab12
+            </div>
+            <time datetime="2026-05-01T10:00:00+00:00"></time>
+          </div>
+          <div class="tgme_widget_message_wrap">
+            <div class="tgme_widget_message_text">
+              成人色情禁片全集<br/>
+              <a href="https://pan.quark.cn/s/tg_bad_999">https://pan.quark.cn/s/tg_bad_999</a>
+            </div>
+          </div>
+        </body></html>`,
+        200,
+        { 'content-type': 'text/html' }
+      );
+    }
+    return mockJsonRes('<html><body></body></html>', 200, { 'content-type': 'text/html' });
+  };
+
+  const srv = createPanWorkbenchServer({ dataDir: path.join(tmp, 'data'), httpClient: mockHttp, startAutoPostTimer: false });
+  const { url } = await srv.listen(0, '127.0.0.1');
+  try {
+    // 写入一条本地私有收益库资源，测试优先置顶
+    await fetch(`${url}/api/library`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        title: 'Python 自动化私有收益精品课',
+        category: 'courseware',
+        links: [{ provider: 'quark', shareUrl: 'https://pan.quark.cn/s/my_private_lib_01', passcode: 'my88', status: 'alive', alive: true }],
+      }),
+    });
+
+    // 批量导入 TG 公开频道清单 + 代理配置
+    const imp = await (
+      await fetch(`${url}/api/sources/telegram/import-channels`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          text: '@TechShare_CN\nhttps://t.me/s/OpenDocsHub\nhttps://t.me/TechShare_CN',
+          proxyUrl: 'http://127.0.0.1:7890',
+        }),
+      })
+    ).json();
+    assert.equal(imp.ok, true);
+    assert.equal(imp.totalChannels, 2);
+    assert.equal(imp.source.type, 'telegram_channels');
+    assert.equal(imp.source.proxyUrl, 'http://127.0.0.1:7890');
+
+    // 搜盘：私有收益库应排第 1 位，TG 频道合规结果紧随其后，违规条被拦截
+    const searchRes = await (
+      await fetch(`${url}/api/discover/search`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ query: 'Python', prioritizeLibrary: true }),
+      })
+    ).json();
+    assert.equal(searchRes.ok, true);
+    assert.equal(searchRes.privateLibraryCount, 1);
+    assert.equal(searchRes.items[0].fromPrivateLibrary, true);
+    assert.equal(searchRes.items[0].badge, '私有收益库');
+    assert.equal(searchRes.items[0].shareUrl, 'https://pan.quark.cn/s/my_private_lib_01');
+    assert.ok(searchRes.items.some((i) => i.shareUrl === 'https://pan.quark.cn/s/tg_qk_001' && i.passcode === 'ab12'));
+    assert.ok(!searchRes.items.some((i) => i.shareUrl.includes('tg_bad_999')), 'TG 频道中的违规条目必须被合规守门员拦截');
+    assert.ok(searchRes.filteredOutCount >= 1);
+    assert.ok(requestedProxies.includes('http://127.0.0.1:7890'));
+  } finally {
+    await srv.close();
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test('17. 在线网盘文件管理（目录浏览/建目录/防删根/批量重命名实时预览与冲突检测/勾选批量流式下载）', async () => {
+  const tmp = makeTempDir('heyang-pan-fm-');
+  const dlTargetDir = path.join(tmp, 'downloads');
+
+  // 纯函数预览 & 冲突检测验证
+  const previewCheck = buildBatchRenamePreview(
+    [
+      { fid: 'f1', name: '【加微免费领】第一课 Python基础.mp4', isDir: false },
+      { fid: 'f2', name: '第二课 数据处理.mp4', isDir: false },
+    ],
+    {
+      stripAds: true,
+      prefix: '禾杨_',
+      suffix: '_HD',
+      find: '第(.)课',
+      replace: 'EP$1',
+      useRegex: true,
+      sequence: { enabled: true, start: 1, padWidth: 2, separator: '_', position: 'prefix' },
+    }
+  );
+  assert.equal(previewCheck.ok, true);
+  assert.equal(previewCheck.changedCount, 2);
+  assert.equal(previewCheck.conflictCount, 0);
+  assert.equal(previewCheck.previews[0].after, '01_禾杨_EP一 Python基础_HD.mp4');
+  assert.equal(previewCheck.previews[1].after, '02_禾杨_EP二 数据处理_HD.mp4');
+
+  // 重名冲突检测
+  const conflictCheck = buildBatchRenamePreview(
+    [
+      { fid: 'f1', name: 'a.pdf', isDir: false },
+      { fid: 'f2', name: 'b.pdf', isDir: false },
+    ],
+    { find: '[ab]', replace: 'same', useRegex: true }
+  );
+  assert.equal(conflictCheck.conflictCount, 2);
+
+  const renamedCalls = [];
+  const deletedCalls = [];
+  const srv = createPanWorkbenchServer({
+    dataDir: path.join(tmp, 'data'),
+    startAutoPostTimer: false,
+    providerFactory: () => ({
+      async listDir() {
+        return {
+          ok: true,
+          files: [
+            { fid: 'dir_1', file_name: '01_课件目录', dir: true, size: 0, updated_at: 1710000000 },
+            { fid: 'f_101', file_name: '旧名_01.pdf', dir: false, size: 1024, updated_at: 1710000001 },
+            { fid: 'f_102', file_name: '旧名_02.pdf', dir: false, size: 2048, updated_at: 1710000002 },
+          ],
+          total: 3,
+        };
+      },
+      async createDir({ fileName }) {
+        return { ok: true, fid: 'dir_new_99', file_name: fileName };
+      },
+      async deleteFiles({ fids }) {
+        deletedCalls.push(...fids);
+        return { ok: true, deleted_fids: fids };
+      },
+      async renameFile({ fid, fileName }) {
+        renamedCalls.push({ fid, fileName });
+        return { ok: true, fid, file_name: fileName };
+      },
+      async downloadFileToLocal(fid, localPath, onProgress) {
+        fs.mkdirSync(path.dirname(localPath), { recursive: true });
+        const buf = Buffer.from(`CLOUD-CONTENT-${fid}`, 'utf8');
+        fs.writeFileSync(localPath, buf);
+        if (onProgress) onProgress({ downloadedBytes: buf.length, totalBytes: buf.length, percent: 100, speedBps: 1048576 });
+        return { ok: true, localPath, size: buf.length, speedBps: 1048576 };
+      },
+    }),
+  });
+
+  const { url } = await srv.listen(0, '127.0.0.1');
+  try {
+    const acc = srv.runtime.pool.createAccount({ provider: 'quark', name: '文件管理测试号', credential: 'demo_quark_cookie=fake_fm' });
+
+    const listRes = await (await fetch(`${url}/api/files/list?accountId=${encodeURIComponent(acc.id)}&dirId=0`)).json();
+    assert.equal(listRes.ok, true);
+    assert.equal(listRes.items.length, 3);
+    assert.equal(listRes.items[0].isDir, true, '文件夹应排在最前面');
+
+    const mkdirRes = await (
+      await fetch(`${url}/api/files/mkdir`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ accountId: acc.id, parentDirId: '0', name: '新建整理区' }),
+      })
+    ).json();
+    assert.equal(mkdirRes.ok, true);
+    assert.equal(mkdirRes.fid, 'dir_new_99');
+
+    // 禁止删除根目录硬保护
+    const badDel = await fetch(`${url}/api/files/delete`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ accountId: acc.id, items: [{ fid: '0', path: '/' }] }),
+    });
+    assert.equal(badDel.status, 400);
+
+    const delOk = await (
+      await fetch(`${url}/api/files/delete`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ accountId: acc.id, items: [{ fid: 'f_102' }] }),
+      })
+    ).json();
+    assert.equal(delOk.ok, true);
+    assert.deepEqual(deletedCalls, ['f_102']);
+
+    // 预览 + 应用批量重命名
+    const prevApi = await (
+      await fetch(`${url}/api/files/batch-rename/preview`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          items: [{ fid: 'f_101', name: '旧名_01.pdf', isDir: false }],
+          rules: { find: '旧名', replace: '禾杨精选' },
+        }),
+      })
+    ).json();
+    assert.equal(prevApi.ok, true);
+    assert.equal(prevApi.previews[0].after, '禾杨精选_01.pdf');
+
+    const applyApi = await (
+      await fetch(`${url}/api/files/batch-rename/apply`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ accountId: acc.id, previews: prevApi.previews }),
+      })
+    ).json();
+    assert.equal(applyApi.ok, true);
+    assert.equal(applyApi.succeeded, 1);
+    assert.equal(renamedCalls[0].fileName, '禾杨精选_01.pdf');
+
+    // 批量下载到本地异步任务
+    const dlTaskRes = await fetch(`${url}/api/files/batch-download`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        accountId: acc.id,
+        localDir: dlTargetDir,
+        files: [{ fid: 'f_101', name: '禾杨精选_01.pdf', sizeBytes: 1024 }],
+      }),
+    });
+    assert.equal(dlTaskRes.status, 202);
+    const dlQueued = await dlTaskRes.json();
+
+    let doneTask = null;
+    for (let i = 0; i < 30; i++) {
+      const t = await (await fetch(`${url}/api/tasks/${dlQueued.task.id}`)).json();
+      if (['completed', 'failed'].includes(t.task?.status)) {
+        doneTask = t.task;
+        break;
+      }
+      await new Promise((r) => setTimeout(r, 40));
+    }
+    assert.equal(doneTask?.status, 'completed');
+    assert.equal(fs.readFileSync(path.join(dlTargetDir, '禾杨精选_01.pdf'), 'utf8'), 'CLOUD-CONTENT-f_101');
+  } finally {
+    await srv.close();
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test('18. 局域网/公网手机扫码远程操控（离线原生 ISO QR SVG + 32位令牌鉴权 + 非本机隔离舱仍强拦截 403）', async () => {
+  const tmp = makeTempDir('heyang-pan-remote-');
+  // 校验离线原生 QR SVG 编码器（支持长 URL + 含正确 viewBox 与 Finder Path）
+  const qr = generateQrSvg('https://pan.example.com/?token=0123456789abcdef0123456789abcdef');
+  assert.ok(qr.svg.startsWith('<svg xmlns="http://www.w3.org/2000/svg"'));
+  assert.ok(qr.svg.includes('<path d="M'));
+  assert.ok(qr.version >= 2 && qr.size >= 25);
+
+  const srv = createPanWorkbenchServer({
+    dataDir: path.join(tmp, 'data'),
+    startAutoPostTimer: false,
+    networkInterfacesFn: () => ({
+      WLAN: [{ address: '192.168.31.88', family: 'IPv4', internal: false }],
+      Ethernet: [{ address: '10.0.0.12', family: 'IPv4', internal: false }],
+    }),
+  });
+  const { url } = await srv.listen(0, '127.0.0.1');
+  try {
+    const info1 = await (await fetch(`${url}/api/remote/info`)).json();
+    assert.equal(info1.ok, true);
+    assert.equal(info1.selectedLanIp, '192.168.31.88', '192.168.* 应优先排序');
+    assert.ok(info1.qrSvg.startsWith('<svg '));
+
+    // 开启手机远程访问 + 设置公网域名 + 生成 32 位安全令牌
+    const updated = await (
+      await fetch(`${url}/api/remote/config`, {
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          enabled: true,
+          publicUrl: 'https://pan.heyang-demo.example',
+          rotateToken: true,
+        }),
+      })
+    ).json();
+    assert.equal(updated.ok, true);
+    assert.equal(updated.enabled, true);
+    assert.equal(updated.accessTokenEnabled, true);
+    assert.ok(updated.mobileUrl.startsWith('https://pan.heyang-demo.example/?token='));
+    assert.ok(updated.qrSvg.includes('<svg '));
+
+    const mobileToken = new URL(updated.mobileUrl).searchParams.get('token');
+    assert.equal(mobileToken.length, 32);
+
+    // 模拟非 loopback 手机访问：无 token -> 401；带正确 token -> 200；但访问隔离舱依然强制 403！
+    const unauthRes = await fetch(`${url}/api/pool/overview?skipEnv=1`, {
+      headers: { 'X-Forwarded-For': '192.168.31.105' },
+    });
+    assert.equal(unauthRes.status, 401);
+
+    const authOkRes = await fetch(`${url}/api/pool/overview?skipEnv=1`, {
+      headers: { 'X-Forwarded-For': '192.168.31.105', Authorization: `Bearer ${mobileToken}` },
+    });
+    assert.equal(authOkRes.status, 200);
+
+    const isoBlocked = await fetch(`${url}/api/isolation/status`, {
+      headers: { 'X-Forwarded-For': '192.168.31.105', Authorization: `Bearer ${mobileToken}` },
+    });
+    assert.equal(isoBlocked.status, 403, '即使带合法远程手机令牌，非本机访问私密隔离舱仍必须 403');
+  } finally {
+    await srv.close();
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test('19. 多渠道实时通知推送（6 渠道凭据加密脱敏 / 钉钉飞书 HMAC 加签 / 一键测试推送与 50 条日志持久化）', async () => {
+  const tmp = makeTempDir('heyang-pan-notify-');
+  const dSign = computeDingtalkSign('demo_ding_secret', 1710000000000);
+  assert.ok(dSign.sign.length > 10);
+  const fSign = computeFeishuSign('demo_feishu_secret', 1710000000);
+  assert.ok(fSign.sign.length > 10);
+
+  const sentRequests = [];
+  const mockHttp = async (url, opts) => {
+    sentRequests.push({ url: String(url), headers: opts.headers, body: opts.body });
+    return mockJsonRes({ errcode: 0, code: 200, errmsg: 'ok' });
+  };
+
+  const srv = createPanWorkbenchServer({ dataDir: path.join(tmp, 'data'), httpClient: mockHttp, startAutoPostTimer: false });
+  const { url } = await srv.listen(0, '127.0.0.1');
+  try {
+    const putRes = await (
+      await fetch(`${url}/api/notify/config`, {
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          enabled: true,
+          channels: {
+            wecom: { enabled: true, webhookUrl: 'https://qyapi.weixin.qq.com/cgi-bin/webhook/send?key=demo_wecom_key' },
+            dingtalk: {
+              enabled: true,
+              webhookUrl: 'https://oapi.dingtalk.com/robot/send?access_token=demo_ding_tok',
+              secret: 'demo_ding_secret_001',
+            },
+            feishu: {
+              enabled: true,
+              webhookUrl: 'https://open.feishu.cn/open-apis/bot/v2/hook/demo_feishu_hook',
+              secret: 'demo_feishu_secret_001',
+            },
+            serverchan: { enabled: true, sendKey: 'SCT_demo_sendkey_001' },
+            pushplus: { enabled: true, token: 'demo_pushplus_tok_001' },
+            custom_webhook: { enabled: true, url: 'https://hook.example.com/pan-events' },
+          },
+          events: { task_completed: true, cross_disk_completed: true, dead_link_alert: true },
+        }),
+      })
+    ).json();
+    assert.equal(putRes.ok, true);
+    assert.equal(putRes.channels.dingtalk.configured, true);
+    assert.equal(putRes.channels.dingtalk.hasSecret, true);
+    assert.ok(!JSON.stringify(putRes).includes('demo_ding_secret_001'), '通知配置 API 严禁泄漏明文密钥');
+
+    const testRes = await (
+      await fetch(`${url}/api/notify/test`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ title: '6渠道联调测试' }),
+      })
+    ).json();
+    assert.equal(testRes.ok, true);
+    assert.equal(testRes.succeeded, 6, '全部 6 种通知渠道应全部发送成功');
+    assert.ok(sentRequests.some((r) => r.url.includes('oapi.dingtalk.com') && r.url.includes('&sign=')));
+    assert.ok(sentRequests.some((r) => r.url.includes('open.feishu.cn') && String(r.body).includes('"sign"')));
+
+    const logsRes = await (await fetch(`${url}/api/notify/logs`)).json();
+    assert.equal(logsRes.ok, true);
+    assert.equal(logsRes.logs.length, 6);
+    assert.ok(logsRes.logs.every((l) => l.status === 'sent'));
+  } finally {
+    await srv.close();
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test('20. 一键数据完整备份与换机无损迁移（PBKDF2+AES-256-GCM 凭据端到端加密 / 错口令401 / 跨机无损恢复）', async () => {
+  const tmpA = makeTempDir('heyang-pan-bk-a-');
+  const tmpB = makeTempDir('heyang-pan-bk-b-');
+
+  const srvA = createPanWorkbenchServer({ dataDir: path.join(tmpA, 'data'), startAutoPostTimer: false });
+  const srvB = createPanWorkbenchServer({ dataDir: path.join(tmpB, 'data'), startAutoPostTimer: false });
+  const { url: urlA } = await srvA.listen(0, '127.0.0.1');
+  const { url: urlB } = await srvB.listen(0, '127.0.0.1');
+
+  try {
+    // 机器 A 构造全套数据（账号凭据、搜索源、资料库、自定义模板、通知配置）
+    const acc = srvA.runtime.pool.createAccount({ provider: 'quark', name: '换机主力夸克号', credential: 'demo_quark_cookie=fake_migrate_secret_99' });
+    await fetch(`${urlA}/api/library`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        title: '换机无损迁移测试资料包',
+        links: [{ provider: 'quark', shareUrl: 'https://pan.quark.cn/s/migrate_item_01', passcode: 'mg01' }],
+      }),
+    });
+    await fetch(`${urlA}/api/sources`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ name: '迁移源', type: 'pan_relay', baseUrl: 'https://relay.example.com' }),
+    });
+
+    // 1. 含凭据但口令不足 6 位 -> 必须拒绝 400
+    const shortPassRes = await fetch(`${urlA}/api/backup/export`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ includeCredentials: true, passphrase: '123' }),
+    });
+    assert.equal(shortPassRes.status, 400);
+
+    // 2. 不含凭据导出 -> 严禁包含明文凭据
+    const noCredExp = await (
+      await fetch(`${urlA}/api/backup/export`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ includeCredentials: false }),
+      })
+    ).json();
+    assert.equal(noCredExp.ok, true);
+    assert.ok(!JSON.stringify(noCredExp.backup).includes('fake_migrate_secret_99'));
+
+    // 3. 含加密凭据导出 -> 密文块存在且不含明文
+    const withCredExp = await (
+      await fetch(`${urlA}/api/backup/export`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ includeCredentials: true, passphrase: 'HeyangMigrate#2026' }),
+      })
+    ).json();
+    assert.equal(withCredExp.ok, true);
+    assert.ok(withCredExp.backup.encryptedSecrets?.ciphertext);
+    assert.ok(!JSON.stringify(withCredExp.backup).includes('fake_migrate_secret_99'), '加密备份包绝不能出现明文凭据');
+
+    // 4. 在新机 B 上使用错误口令导入 -> 401 拦截且不写入任何脏数据
+    const wrongPassImp = await fetch(`${urlB}/api/backup/import`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ backup: withCredExp.backup, passphrase: 'WrongPass999', mode: 'replace' }),
+    });
+    assert.equal(wrongPassImp.status, 401);
+    assert.equal(srvB.runtime.pool.listAccounts().length, 0);
+
+    // 5. 使用正确口令在新机 B 无损恢复 -> 账号凭据用新机主密钥重加密落盘且可正确解密！
+    const okImp = await (
+      await fetch(`${urlB}/api/backup/import`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ backup: withCredExp.backup, passphrase: 'HeyangMigrate#2026', mode: 'replace' }),
+      })
+    ).json();
+    assert.equal(okImp.ok, true);
+    assert.equal(okImp.credentialsRestored, true);
+    assert.equal(okImp.restored.accounts, 1);
+    assert.equal(okImp.restored.libraryItems, 1);
+    assert.equal(okImp.restored.sources, 1);
+
+    const restoredRow = srvB.runtime.pool.getAccountRow(acc.id);
+    assert.ok(restoredRow.credential_enc.startsWith('hyv1:'));
+    assert.equal(srvB.runtime.vault.decrypt(restoredRow.credential_enc), 'demo_quark_cookie=fake_migrate_secret_99');
+  } finally {
+    await srvA.close();
+    await srvB.close();
+    fs.rmSync(tmpA, { recursive: true, force: true });
+    fs.rmSync(tmpB, { recursive: true, force: true });
+  }
+});
+
+test('21. 7 大平台排版模板工坊 + 合规群机器人定时推送队列（OneBot重试+日志）+ Agent/MCP 新工具全量注册', async () => {
+  const tmp = makeTempDir('heyang-pan-promo-');
+  let onebotCalls = 0;
+
+  const mockHttp = async (url, opts) => {
+    const u = String(url);
+    if (u.includes('/send_group_msg')) {
+      onebotCalls += 1;
+      // 模拟第 1 次失败，第 2 次重试成功
+      if (onebotCalls === 1) return mockJsonRes({ status: 'failed', wording: 'temporary timeout' }, 502);
+      return mockJsonRes({ status: 'ok', retcode: 0, data: { message_id: 88801 } }, 200);
+    }
+    return mockJsonRes({ errcode: 0 });
+  };
+
+  const srv = createPanWorkbenchServer({ dataDir: path.join(tmp, 'data'), httpClient: mockHttp, startAutoPostTimer: false });
+  const { url } = await srv.listen(0, '127.0.0.1');
+  try {
+    // A. 验证预置 7 大平台模板全部到位
+    const tpls = await (await fetch(`${url}/api/promo/templates`)).json();
+    assert.equal(tpls.ok, true);
+    assert.equal(tpls.templates.length, 7);
+    const platIds = tpls.templates.map((t) => t.platform).sort();
+    assert.deepEqual(platIds, ['bilibili', 'qq_channel', 'qq_group', 'tieba', 'weibo', 'xiaohongshu', 'zhihu']);
+
+    // 新增自定义模板并渲染小红书/微博排版
+    const customTpl = await (
+      await fetch(`${url}/api/promo/templates`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          platform: 'xiaohongshu',
+          name: '小红书极简自定义版',
+          hashtags: ['效率提升', '工具箱'],
+          footerText: '收藏防走丢',
+          blocks: [
+            { id: 'title', enabled: true },
+            { id: 'links', enabled: true },
+            { id: 'hashtags', enabled: true },
+            { id: 'footer', enabled: true },
+          ],
+        }),
+      })
+    ).json();
+    assert.equal(customTpl.ok, true);
+
+    const itemRes = await (
+      await fetch(`${url}/api/library`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          title: '2026 职场述职 PPT 高级模板包',
+          category: 'ppt',
+          summary: '包含 120 套极简商务模板',
+          links: [{ provider: 'quark', shareUrl: 'https://pan.quark.cn/s/ppt_promo_01', passcode: 'pp88', status: 'alive', alive: true }],
+        }),
+      })
+    ).json();
+
+    const rendered = await (
+      await fetch(`${url}/api/promo/render`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ templateId: customTpl.template.id, itemIds: [itemRes.item.id] }),
+      })
+    ).json();
+    assert.equal(rendered.ok, true);
+    assert.ok(rendered.text.includes('2026 职场述职 PPT 高级模板包'));
+    assert.ok(rendered.text.includes('https://pan.quark.cn/s/ppt_promo_01'));
+    assert.ok(rendered.text.includes('#效率提升'));
+
+    // B. 合规群机器人定时推送：拒绝非合规模拟发帖协议
+    const illegalBot = await fetch(`${url}/api/autopost/tasks`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ name: '非法脚本', platform: 'xiaohongshu_bot', endpoint: 'http://x' }),
+    });
+    assert.equal(illegalBot.status, 400);
+
+    // 创建 OneBot / NapCat QQ 群机器人任务并立即运行（验证失败重试最多 3 次后成功落日志）
+    const apTask = await (
+      await fetch(`${url}/api/autopost/tasks`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          name: 'QQ 交流主群定时推送',
+          enabled: true,
+          platform: 'onebot_qq',
+          targetId: '100861234',
+          endpoint: 'http://127.0.0.1:3000',
+          secret: 'demo_onebot_token',
+          templateId: 'tpl_builtin_qq_group',
+          intervalMinutes: 60,
+        }),
+      })
+    ).json();
+    assert.equal(apTask.ok, true);
+    assert.equal(apTask.task.hasEndpoint, true);
+
+    const runNow = await (
+      await fetch(`${url}/api/autopost/tasks/${apTask.task.id}/run-now`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ retryDelayMs: 10 }),
+      })
+    ).json();
+    assert.equal(runNow.ok, true);
+    assert.equal(runNow.attempts, 2, '第 1 次失败后应自动重试并在第 2 次成功');
+
+    const apLogs = await (await fetch(`${url}/api/autopost/logs?taskId=${apTask.task.id}`)).json();
+    assert.equal(apLogs.ok, true);
+    assert.equal(apLogs.logs.length, 1);
+    assert.equal(apLogs.logs[0].status, 'sent');
+
+    // C. 校验 AI Agent (19 工具) 与 MCP (18 工具) 新工具全部注册且隔离舱零暴露
+    const agentTools = await (await fetch(`${url}/api/agent/tools`)).json();
+    const agentToolNames = agentTools.tools.map((t) => t.name);
+    for (const expected of ['batch_rename_cloud_files', 'render_platform_promo', 'send_test_notification', 'export_backup_summary']) {
+      assert.ok(agentToolNames.includes(expected), `AI Agent 应注册新工具 ${expected}`);
+    }
+    assert.ok(!agentToolNames.some((n) => /isolation|personal_vault/i.test(n)), 'AI Agent 严禁暴露隔离舱工具');
+
+    const mcpToolNames = buildMcpTools().map((t) => t.name);
+    for (const expected of ['batch_rename_cloud_files', 'render_platform_promo', 'send_test_notification', 'export_backup_summary']) {
+      assert.ok(mcpToolNames.includes(expected), `MCP Server 应注册新工具 ${expected}`);
+    }
+  } finally {
+    await srv.close();
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+function readZipEntryNames(zipBuffer) {
+  const buf = Buffer.isBuffer(zipBuffer) ? zipBuffer : Buffer.from(zipBuffer);
+  const names = [];
+  let offset = 0;
+  while (offset + 46 <= buf.length) {
+    const idx = buf.indexOf(Buffer.from([0x50, 0x4b, 0x01, 0x02]), offset);
+    if (idx === -1 || idx + 46 > buf.length) break;
+    const nameLen = buf.readUInt16LE(idx + 28);
+    const extraLen = buf.readUInt16LE(idx + 30);
+    const commentLen = buf.readUInt16LE(idx + 32);
+    const nameStart = idx + 46;
+    if (nameStart + nameLen > buf.length) break;
+    names.push(buf.subarray(nameStart, nameStart + nameLen).toString('utf8'));
+    offset = nameStart + nameLen + extraLen + commentLen;
+  }
+  return names;
+}
+
+test('22. 可控品牌配套件（Brand Kit）全量闭环：默认关闭/安全格式/4大时机/防误删母本/隔离舱硬跳过/Agent+MCP 工具', async () => {
+  const tmp = makeTempDir('heyang-pan-brand-kit-');
+  const brandSrcDir = path.join(tmp, 'user_brand_masters');
+  fs.mkdirSync(brandSrcDir, { recursive: true });
+
+  // 准备合法本地图片母本与非法可执行文件
+  const qrPosterPath = path.join(brandSrcDir, 'group_qr.png');
+  fs.writeFileSync(
+    qrPosterPath,
+    Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00, 0x00, 0x0d, 0x49, 0x48, 0x44, 0x52])
+  );
+  const badExePath = path.join(brandSrcDir, 'unsafe_script.exe');
+  fs.writeFileSync(badExePath, 'MZ-FAKE-EXE');
+
+  // 准备本地待上传目录（含原站广告 + 正常课件）
+  const ingestDir = path.join(tmp, 'local_courseware_pack');
+  fs.mkdirSync(ingestDir, { recursive: true });
+  fs.writeFileSync(path.join(ingestDir, '01_AI实战讲义.pdf'), 'REAL-COURSEWARE-CONTENT');
+  fs.writeFileSync(path.join(ingestDir, '更多资源加微信群.txt'), 'SPAM-AD');
+
+  // 准备私密隔离舱本地文件
+  const privateFile = path.join(tmp, 'private_family_note.txt');
+  fs.writeFileSync(privateFile, 'PRIVATE-ONLY-DATA');
+
+  // 记录调用轨迹以严格校验时序与载荷
+  const quarkOps = [];
+  const quarkUploadedZips = [];
+  const baiduUploads = [];
+  const baiduShareArgs = [];
+  const gdriveUploads = [];
+  const quarkDeletedFids = [];
+  let failSecondBrandAssetOnce = false;
+  let quarkUploadSeq = 0;
+  let baiduUploadSeq = 0;
+
+  const mockRcloneExec = async (bin, args) => {
+    const joined = (args || []).join(' ');
+    if (joined.includes('version')) return { stdout: 'rclone v1.69.0', stderr: '' };
+    if (joined.includes('listremotes')) return { stdout: 'gdrive:\n', stderr: '' };
+    return { stdout: '', stderr: '' };
+  };
+  const mockRcloneSpawn = (_bin, args) => {
+    const emitter = new (class extends EventTarget {})();
+    const listeners = {};
+    const fakeChild = {
+      stdout: { on() {} },
+      stderr: { on() {} },
+      on(evt, fn) {
+        listeners[evt] = fn;
+        if (evt === 'close') {
+          setImmediate(() => {
+            gdriveUploads.push({ args: [...args], localPath: args[1] || '' });
+            fn(0);
+          });
+        }
+      },
+    };
+    return fakeChild;
+  };
+
+  const srv = createPanWorkbenchServer({
+    dataDir: path.join(tmp, 'data'),
+    execFileFn: mockRcloneExec,
+    spawnFn: mockRcloneSpawn,
+    providerFactory: ({ account }) => {
+      if (account.provider === 'quark') {
+        return {
+          async checkAuthAndQuota() {
+            return { ok: true, total_capacity: 6e12, use_capacity: 1e12, free_capacity: 5e12 };
+          },
+          async ensureDir({ dirName, pdirFid }) {
+            quarkOps.push({ op: 'ensureDir', dirName, pdirFid });
+            return { ok: true, fid: `qdir_${String(dirName || 'root').replace(/\W+/g, '_')}`, file_name: dirName };
+          },
+          async listDir({ pdirFid }) {
+            quarkOps.push({ op: 'listDir', pdirFid });
+            if (pdirFid === 'hist_dir_1') {
+              return {
+                ok: true,
+                files: [
+                  { fid: 'old_qr_fid_1', file_name: '00_旧群二维码.png', dir: false, size: 100 },
+                  { fid: 'keep_doc_fid', file_name: '核心课件.pdf', dir: false, size: 2048 },
+                ],
+              };
+            }
+            return { ok: true, files: [] };
+          },
+          async deleteFiles({ fids }) {
+            quarkOps.push({ op: 'deleteFiles', fids });
+            quarkDeletedFids.push(...(fids || []));
+            return { ok: true, deleted_fids: fids || [] };
+          },
+          async transferShareUrl({ shareUrl, toPdirFid }) {
+            quarkOps.push({ op: 'transferShareUrl', shareUrl, toPdirFid });
+            return { ok: true, share_title: '同盘转存课件包', saved_fids: ['q_saved_main_01'] };
+          },
+          async listSavedFiles() {
+            return {
+              ok: true,
+              files: [{ fid: 'q_saved_main_01', file_name: '主讲义.pdf', relPath: '主讲义.pdf', size: 64 }],
+              totalBytes: 64,
+            };
+          },
+          async downloadFileToLocal(fid, localPath) {
+            fs.mkdirSync(path.dirname(localPath), { recursive: true });
+            fs.writeFileSync(localPath, 'BRIDGE-MAIN-FILE-CONTENT');
+            return { ok: true, localPath, size: 24 };
+          },
+          async uploadLocalFile({ localPath, toPdirFid, fileName }) {
+            quarkUploadSeq += 1;
+            const finalName = fileName || path.basename(localPath);
+            quarkOps.push({ op: 'uploadLocalFile', toPdirFid, fileName: finalName, localPath });
+            if (failSecondBrandAssetOnce && finalName.endsWith('.md')) {
+              failSecondBrandAssetOnce = false;
+              return { ok: false, code: 'MOCK_SINGLE_ASSET_FAIL', message: '模拟单件品牌说明卡上传失败' };
+            }
+            if (localPath.endsWith('.zip')) {
+              quarkUploadedZips.push({
+                fileName: finalName,
+                entries: readZipEntryNames(fs.readFileSync(localPath)),
+              });
+            }
+            return { ok: true, verified: true, fid: `q_up_${quarkUploadSeq}`, file_name: finalName, size: fs.statSync(localPath).size };
+          },
+          async createShareLink({ fids, title }) {
+            quarkOps.push({ op: 'createShareLink', fids: [...(fids || [])], title });
+            return { ok: true, share_url: `https://pan.quark.cn/s/bk_share_${quarkOps.length}`, passcode: 'bk88', title };
+          },
+        };
+      }
+      if (account.provider === 'baidu') {
+        return {
+          async checkAuthAndQuota() {
+            return { ok: true, total: 5e12, used: 1e12, free: 4e12 };
+          },
+          async uploadLocalFile({ localPath, remoteDir, fileName }) {
+            baiduUploadSeq += 1;
+            const finalName = fileName || path.basename(localPath);
+            baiduUploads.push({ remoteDir, fileName: finalName, localPath });
+            return {
+              ok: true,
+              verified: true,
+              fs_id: `bd_up_${baiduUploadSeq}`,
+              fid: `bd_up_${baiduUploadSeq}`,
+              remote_path: `${remoteDir}/${finalName}`,
+              file_name: finalName,
+              size: fs.statSync(localPath).size,
+            };
+          },
+          async createShareLink({ fsIds, fids, title }) {
+            baiduShareArgs.push({ fsIds: [...(fsIds || [])], fids: [...(fids || [])], title });
+            return { ok: true, share_url: 'https://pan.baidu.com/s/1bk_bridge_bd01', passcode: 'bd99' };
+          },
+        };
+      }
+      if (account.provider === 'google_drive') {
+        return {
+          async checkAuthAndQuota() {
+            return { ok: true, total: 2e12, used: 1e11, free: 1.9e12 };
+          },
+          async uploadLocalFile({ localPath, remoteDir, fileName }) {
+            const finalName = fileName || path.basename(localPath);
+            const entries = localPath.endsWith('.zip') ? readZipEntryNames(fs.readFileSync(localPath)) : null;
+            gdriveUploads.push({ remoteDir, fileName: finalName, localPath, entries });
+            return { ok: true, verified: true, remote: 'gdrive', remote_path: `${remoteDir}/${finalName}` };
+          },
+        };
+      }
+      return null;
+    },
+  });
+
+  const { url } = await srv.listen(0, '127.0.0.1');
+  try {
+    const qAcc = srv.runtime.pool.createAccount({ provider: 'quark', name: '夸克品牌测试号', credential: 'demo_quark_cookie=fake_bk1' });
+    srv.runtime.pool.createAccount({ provider: 'baidu', name: '百度品牌测试号', credential: 'BDUSS=demo_fake_bduss_bk2' });
+    srv.runtime.pool.createAccount({ provider: 'google_drive', name: 'Google冷备测试号', credential: { remote: 'gdrive' } });
+
+    // 1. 默认关闭 + 零硬编码资产 + 双前缀路由验证（含前端兼容 brandKit.assets 聚合结构）
+    const initState = await (await fetch(`${url}/api/brand-kit`)).json();
+    assert.equal(initState.ok, true);
+    assert.equal(initState.config.enabled, false, '品牌配套件默认必须关闭');
+    assert.equal(initState.brandKit.enabled, false);
+    assert.deepEqual(initState.brandKit.assets, []);
+    assert.equal(initState.config.placement, 'root_pinned');
+    assert.equal(initState.config.skipGoogleColdBackup, true);
+    assert.equal(initState.assets.length, 0, '开箱必须零硬编码资产');
+
+    // 拒绝危险后缀 .exe
+    const badRes = await fetch(`${url}/api/pan-workbench/brand-kit/assets`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ kind: 'local_file', localPath: badExePath }),
+    });
+    assert.equal(badRes.status, 400);
+    const badJson = await badRes.json();
+    assert.equal(badJson.code, 'UNSUPPORTED_EXTENSION');
+
+    // 添加 ① 本地二维码图片母本 + ② 在线 Markdown 说明卡
+    const addedImg = await (
+      await fetch(`${url}/api/brand-kit/assets`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ kind: 'local_file', localPath: qrPosterPath, displayName: '官方交流群二维码', pinnedPrefix: '00_' }),
+      })
+    ).json();
+    assert.equal(addedImg.ok, true);
+    assert.equal(addedImg.asset.targetFileNamePreview, '00_group_qr.png');
+
+    const addedCard = await (
+      await fetch(`${url}/api/pan-workbench/brand-kit/assets`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          kind: 'text_card',
+          fileName: '福利说明.md',
+          displayName: '官方福利说明卡',
+          content: '# 欢迎加入禾杨云盘工坊\n右豹与算力指南见群公告。',
+          pinnedPrefix: '00_',
+        }),
+      })
+    ).json();
+    assert.equal(addedCard.ok, true);
+    assert.equal(addedCard.asset.exists, true);
+    assert.equal(addedCard.brandKit.assets.length, 2, '新增资产响应应带完整 brandKit.assets 供前端一步同步');
+    assert.ok(addedCard.asset.localPath.includes('brand-kit'), '在线文本卡应落盘到 data/brand-kit/');
+
+    // 更新文本卡正文与排序
+    const patchedCard = await (
+      await fetch(`${url}/api/brand-kit/assets/${addedCard.asset.id}`, {
+        method: 'PATCH',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ sortOrder: 20, content: '# 禾杨官方福利卡（已更新）' }),
+      })
+    ).json();
+    assert.equal(patchedCard.ok, true);
+    assert.ok(patchedCard.asset.content.includes('已更新'));
+
+    // 2. 总开关关闭时：同盘转存绝不注入品牌件
+    quarkOps.length = 0;
+    const relayOff = await (
+      await fetch(`${url}/api/discover/relay`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ shareUrl: 'https://pan.quark.cn/s/src_off_01', targetProviders: ['quark'] }),
+      })
+    ).json();
+    assert.equal(relayOff.ok, true);
+    assert.equal(relayOff.brandKitAttached.length, 0, '总开关关闭时绝不可注入品牌配套件');
+    assert.equal(quarkOps.filter((o) => o.op === 'uploadLocalFile').length, 0);
+
+    // 3. 开启总开关：PUT /api/brand-kit
+    const enabledRes = await (
+      await fetch(`${url}/api/brand-kit`, {
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          enabled: true,
+          placement: 'root_pinned',
+          applyOnRelay: true,
+          applyOnLocalIngest: true,
+          skipGoogleColdBackup: true,
+        }),
+      })
+    ).json();
+    assert.equal(enabledRes.ok, true);
+    assert.equal(enabledRes.config.enabled, true);
+
+    // 4. 时机 2（Tab 1 同盘转存换链）：转存后 -> createShareLink 前上传配套件 -> 统一建链；且单件失败仅告警不阻断主转存
+    quarkOps.length = 0;
+    failSecondBrandAssetOnce = true;
+    const relayOn = await (
+      await fetch(`${url}/api/discover/relay`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ shareUrl: 'https://pan.quark.cn/s/src_on_02', targetProviders: ['quark'] }),
+      })
+    ).json();
+    assert.equal(relayOn.ok, true, '即使单件品牌件上传失败也不应阻断主转存');
+    assert.equal(relayOn.brandKitAttached.length, 1, '成功的那 1 件品牌件应记录在 brandKitAttached');
+    assert.equal(relayOn.brandKitWarnings.length, 1, '失败的那 1 件品牌件应记录在 brandKitWarnings');
+    const trIdx = quarkOps.findIndex((o) => o.op === 'transferShareUrl');
+    const upIdx = quarkOps.findIndex((o) => o.op === 'uploadLocalFile' && o.fileName === '00_group_qr.png');
+    const shIdx = quarkOps.findIndex((o) => o.op === 'createShareLink');
+    assert.ok(trIdx >= 0 && upIdx > trIdx && shIdx > upIdx, `时序必须为 transfer -> uploadBrandKit -> createShareLink，实际: ${JSON.stringify(quarkOps)}`);
+    assert.ok(
+      quarkOps[shIdx].fids.length === 2 && quarkOps[shIdx].fids[1] === 'q_saved_main_01',
+      `createShareLink 应包含品牌件 fid（置顶）+ 原转存 fid，实际: ${JSON.stringify(quarkOps[shIdx].fids)}`
+    );
+
+    // 5. 时机 3（Tab 1 跨盘桥接：夸克 -> 百度 + Google Drive 冷备）：百度附带品牌件，Google Drive 冷备自动跳过
+    baiduUploads.length = 0;
+    baiduShareArgs.length = 0;
+    gdriveUploads.length = 0;
+    const bridgeRes = await (
+      await fetch(`${url}/api/discover/relay`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          shareUrl: 'https://pan.quark.cn/s/src_bridge_03',
+          targetProviders: ['baidu'],
+          coldBackupGoogle: true,
+        }),
+      })
+    ).json();
+    assert.equal(bridgeRes.ok, true);
+    assert.ok(baiduUploads.some((u) => u.fileName === '00_group_qr.png'), '跨盘到百度应附带 00_group_qr.png');
+    assert.ok(baiduUploads.some((u) => u.fileName === '00_福利说明.md'), '跨盘到百度应附带 00_福利说明.md');
+    assert.equal(baiduShareArgs[0].fsIds.length, 3, '百度统一分享链应包含 2 件品牌件 + 1 件主文件');
+    assert.equal(gdriveUploads.length, 1, 'Google Drive 冷备只应上传 1 个原始主文件，跳过品牌配套件');
+    assert.equal(gdriveUploads[0].fileName, '主讲义.pdf');
+    assert.equal(fs.existsSync(bridgeRes.cleanup.localDir), false, '跨盘中转临时目录必须零残留');
+
+    // 6. 时机 1（Tab 2 本地上传 + ZIP 打包 + 自动删源绝不误删母本 + Google 冷备纯净）
+    quarkUploadedZips.length = 0;
+    gdriveUploads.length = 0;
+    const ingRes = await (
+      await fetch(`${url}/api/ingest/upload`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          path: ingestDir,
+          title: 'AI实战课件包',
+          targetProviders: ['quark', 'google_drive'],
+          cleanAds: true,
+          packZip: true,
+          deleteLocalAfterUpload: true,
+          stableSeconds: 0,
+        }),
+      })
+    ).json();
+    assert.equal(ingRes.ok, true);
+    let ingTask = null;
+    for (let i = 0; i < 40; i++) {
+      const t = await (await fetch(`${url}/api/tasks/${ingRes.task.id}`)).json();
+      if (['completed', 'failed'].includes(t.task?.status)) {
+        ingTask = t.task;
+        break;
+      }
+      await new Promise((r) => setTimeout(r, 40));
+    }
+    assert.equal(ingTask?.status, 'completed', `本地上传任务应成功，实际: ${JSON.stringify(ingTask)}`);
+    assert.equal(ingTask.result.localDeleted, true, '上传全部校验成功后原待传目录应被自动删源');
+    assert.equal(fs.existsSync(ingestDir), false, '原本地待传目录应已清理');
+    assert.equal(fs.existsSync(qrPosterPath), true, '自动删源绝不可误删用户的本地品牌配套件母本！');
+    assert.equal(fs.existsSync(addedCard.asset.localPath), true, '自动删源绝不可误删 data/brand-kit/ 文本卡母本！');
+    assert.equal(ingTask.result.brandKitAttached.length, 2, '回执应列出已附带的 2 件品牌配套件');
+    assert.equal(quarkUploadedZips.length, 1);
+    assert.ok(quarkUploadedZips[0].entries.includes('00_group_qr.png'), '夸克 ZIP 应置顶包含 00_group_qr.png');
+    assert.ok(quarkUploadedZips[0].entries.includes('00_福利说明.md'), '夸克 ZIP 应置顶包含 00_福利说明.md');
+    assert.ok(!quarkUploadedZips[0].entries.some((n) => n.includes('加微信群')), '原站垃圾广告应已被清洗');
+    assert.equal(gdriveUploads.length, 1);
+    assert.ok(!gdriveUploads[0].entries.includes('00_group_qr.png'), 'Google Drive 冷备 ZIP 应跳过品牌配套件保持底库纯净');
+
+    // 7. 时机 4（Tab 5 历史目录批量补加 + replaceSamePrefix 替换旧群码 + SSE task.update 广播）
+    const taskEvents = [];
+    srv.runtime.eventBus.on('task.update', (evt) => taskEvents.push(evt));
+    quarkDeletedFids.length = 0;
+    quarkOps.length = 0;
+
+    const batchRes = await fetch(`${url}/api/pan-workbench/files/batch-attach-brand-kit`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        accountId: qAcc.id,
+        folders: [
+          { fid: 'hist_dir_1', path: '/历史资料1', name: '历史资料1' },
+          { fid: 'hist_dir_2', path: '/历史资料2', name: '历史资料2' },
+        ],
+        placement: 'root_pinned',
+        replaceSamePrefix: true,
+      }),
+    });
+    assert.equal(batchRes.status, 202);
+    const batchJson = await batchRes.json();
+    assert.equal(batchJson.ok, true);
+
+    let batchTask = null;
+    for (let i = 0; i < 40; i++) {
+      const t = await (await fetch(`${url}/api/tasks/${batchJson.task.id}`)).json();
+      if (['completed', 'failed'].includes(t.task?.status)) {
+        batchTask = t.task;
+        break;
+      }
+      await new Promise((r) => setTimeout(r, 40));
+    }
+    assert.equal(batchTask?.status, 'completed', `批量补加任务应成功，实际: ${JSON.stringify(batchTask)}`);
+    assert.equal(batchTask.result.succeededFolders, 2);
+    assert.equal(batchTask.result.totalAttachedCount, 4, '2 个目录 × 2 件配套件 = 4 件');
+    assert.equal(batchTask.result.totalReplacedCount, 1, '目录 1 中旧的 00_旧群二维码.png 应被自动替换删除');
+    assert.ok(quarkDeletedFids.includes('old_qr_fid_1'));
+    assert.ok(taskEvents.some((e) => e.id === batchJson.task.id || e.task?.id === batchJson.task.id), '批量任务应实时广播 task.update');
+
+    // 8. 四重私密隔离舱永久硬跳过红线验证
+    const isoUnlock = await (
+      await fetch(`${url}/api/isolation/unlock`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({}),
+      })
+    ).json();
+    assert.equal(isoUnlock.ok, true);
+
+    const isoStatus = await (await fetch(`${url}/api/isolation/status`)).json();
+    assert.equal(isoStatus.guarantees.brandKitForbidden, true);
+
+    const isoAttachBlocked = await fetch(`${url}/api/isolation/items`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ title: '私密资料', localPath: privateFile, attachBrandKit: true }),
+    });
+    assert.equal(isoAttachBlocked.status, 403, '试图对私密隔离舱开启 attachBrandKit 必须 403 硬拦截');
+
+    const isoAdded = await (
+      await fetch(`${url}/api/isolation/items`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ title: '个人隐私备份', localPath: privateFile }),
+      })
+    ).json();
+    assert.equal(isoAdded.ok, true);
+
+    gdriveUploads.length = 0;
+    const isoBackup = await (
+      await fetch(`${url}/api/isolation/backup-google`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ itemId: isoAdded.item.id }),
+      })
+    ).json();
+    assert.equal(isoBackup.ok, true);
+    assert.deepEqual(isoBackup.brandKitAttached, []);
+    assert.equal(gdriveUploads.length, 1, '私密隔离舱冷备绝不附带任何品牌配套件');
+
+    // 9. 删除 local_file 资产绝不删除本地母本
+    const delImg = await (await fetch(`${url}/api/brand-kit/assets/${addedImg.asset.id}`, { method: 'DELETE' })).json();
+    assert.equal(delImg.ok, true);
+    assert.equal(fs.existsSync(qrPosterPath), true, '解绑 local_file 资产绝不可删除用户本地母本文件');
+
+    // 10. AI Agent & MCP 新工具 configure_brand_kit / batch_attach_brand_kit 注册验证
+    const agentTools = await (await fetch(`${url}/api/agent/tools`)).json();
+    const agentToolNames = agentTools.tools.map((t) => t.name);
+    assert.ok(agentToolNames.includes('configure_brand_kit'));
+    assert.ok(agentToolNames.includes('batch_attach_brand_kit'));
+
+    const mcpToolNames = buildMcpTools().map((t) => t.name);
+    assert.ok(mcpToolNames.includes('configure_brand_kit'));
+    assert.ok(mcpToolNames.includes('batch_attach_brand_kit'));
+  } finally {
+    await srv.close();
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test('23. 生产协议深度加固：百度302自愈 + 迅雷X-Client-Id/风控 + 移动云盘多路捕获 + UC分片XML合并 + 跨盘partial防假成功与超容预检', async () => {
+  // 1. 百度：HTTP 400 用户未登录自动走 302 链换取 pan.baidu.com STOKEN + PANPSC 并持久化后重试 /api/quota 成功
+  let baiduRotated = null;
+  let baiduQuotaAttempt = 0;
+  const baiduProvider = new BaiduPanHttpProvider({
+    cookie: 'BDUSS=demo_baidu_bduss_valid_12345; STOKEN=demo_passport_wrong_stoken',
+    bduss: 'demo_baidu_bduss_valid_12345',
+    stoken: 'demo_passport_wrong_stoken',
+    onCredentialRotated: async (rot) => {
+      baiduRotated = rot;
+    },
+    httpClient: async (url, opts) => {
+      const u = String(url);
+      if (u.includes('/api/quota')) {
+        baiduQuotaAttempt += 1;
+        const ck = String(opts?.headers?.Cookie || '');
+        if (!ck.includes('PANPSC=demo_pan_psc_ok')) {
+          return {
+            ok: false,
+            status: 400,
+            headers: new Headers({ 'content-type': 'application/json' }),
+            text: async () => JSON.stringify({ errno: -6, errmsg: '用户未登录' }),
+          };
+        }
+        return {
+          ok: true,
+          status: 200,
+          headers: new Headers({ 'content-type': 'application/json' }),
+          text: async () => JSON.stringify({ errno: 0, total: 1000 * 1024 ** 3, used: 200 * 1024 ** 3, free: 800 * 1024 ** 3 }),
+        };
+      }
+      if (u === 'https://pan.baidu.com/disk/main') {
+        const ck = String(opts?.headers?.Cookie || '');
+        if (!ck.includes('STOKEN=demo_pan_stoken_real')) {
+          return {
+            ok: false,
+            status: 302,
+            headers: new Headers({ location: 'https://passport.baidu.com/v3/login/api/auth/?return_url=https://pan.baidu.com/disk/main' }),
+            text: async () => '',
+          };
+        }
+        return {
+          ok: true,
+          status: 200,
+          headers: new Headers({ 'set-cookie': 'PANPSC=demo_pan_psc_ok; Path=/; Domain=pan.baidu.com' }),
+          text: async () => '<html>ok</html>',
+        };
+      }
+      if (u.startsWith('https://passport.baidu.com/')) {
+        return {
+          ok: false,
+          status: 302,
+          headers: new Headers({
+            location: 'https://pan.baidu.com/disk/main',
+            'set-cookie': 'STOKEN=demo_pan_stoken_real; Path=/; Domain=pan.baidu.com',
+          }),
+          text: async () => '',
+        };
+      }
+      return { ok: false, status: 404, headers: new Headers(), text: async () => '{}' };
+    },
+  });
+
+  const bdQuota = await baiduProvider.checkAuthAndQuota();
+  assert.equal(bdQuota.ok, true, '百度 302 自愈后 /api/quota 必须直接成功');
+  assert.equal(baiduQuotaAttempt, 2);
+  assert.equal(bdQuota.free, 800 * 1024 ** 3);
+  assert.ok(baiduRotated?.cookie?.includes('STOKEN=demo_pan_stoken_real'));
+  assert.ok(baiduRotated?.cookie?.includes('PANPSC=demo_pan_psc_ok'));
+
+  // 2. 百度扫码防早退：passport.baidu.com 域 STOKEN 绝不可提前触发入库，pan.baidu.com 域才通过
+  const bdEarly = extractProviderCredential({
+    provider: 'baidu',
+    pageUrl: 'https://passport.baidu.com/v2/?login',
+    cookies: [
+      { name: 'BDUSS', value: 'demo_bduss_1234567890', domain: '.baidu.com' },
+      { name: 'STOKEN', value: 'demo_passport_stoken_01', domain: '.passport.baidu.com' },
+    ],
+  });
+  assert.equal(bdEarly.detected, false, '尚在 passport.baidu.com 时必须等待跳转，不可早退');
+
+  const bdReady = extractProviderCredential({
+    provider: 'baidu',
+    pageUrl: 'https://pan.baidu.com/disk/main',
+    cookies: [
+      { name: 'BDUSS', value: 'demo_bduss_1234567890', domain: '.baidu.com' },
+      { name: 'STOKEN', value: 'demo_passport_stoken_01', domain: '.passport.baidu.com' },
+      { name: 'STOKEN', value: 'demo_pan_stoken_exact_02', domain: 'pan.baidu.com' },
+      { name: 'PANPSC', value: 'demo_panpsc_01', domain: 'pan.baidu.com' },
+    ],
+  });
+  assert.equal(bdReady.detected, true);
+  assert.equal(bdReady.credential.stoken, 'demo_pan_stoken_exact_02', 'pan.baidu.com 精确域 STOKEN 必须优先覆盖 passport 域');
+
+  // 3. 迅雷：刷新请求携带正确 X-Client-Id (大写 T) 并支持携带/识别 captcha_token 与 CAPTCHA_REQUIRED
+  let xlRefreshHeaders = null;
+  let xlAboutHeaders = null;
+  const xlProvider = new XunleiPanHttpProvider({
+    credential: {
+      refresh_token: 'demo_xl_rt_001',
+      client_id: 'Xqp0kJBXWhwatpB6', // 兼容旧错大小写自动纠正
+      device_id: 'wdi10.demo_device_id_1234567890',
+      captcha_token: 'demo_xl_captcha_tok_001',
+      captcha_expires_at_ms: Date.now() + 600000,
+    },
+    httpClient: async (url, opts) => {
+      const u = String(url);
+      if (u.includes('/v1/auth/token')) {
+        xlRefreshHeaders = opts.headers;
+        return {
+          ok: true,
+          status: 200,
+          headers: new Headers({ 'content-type': 'application/json' }),
+          text: async () => JSON.stringify({ access_token: 'demo_xl_at_new', refresh_token: 'demo_xl_rt_new', expires_in: 7200, sub: 'u_xl_1' }),
+        };
+      }
+      if (u.includes('/drive/v1/about')) {
+        xlAboutHeaders = opts.headers;
+        return {
+          ok: true,
+          status: 200,
+          headers: new Headers({ 'content-type': 'application/json' }),
+          text: async () => JSON.stringify({ quota: { limit: 10000, usage: 1000 } }),
+        };
+      }
+      return { ok: false, status: 404, headers: new Headers(), text: async () => '{}' };
+    },
+  });
+  const xlQuota = await xlProvider.checkAuthAndQuota();
+  assert.equal(xlQuota.ok, true);
+  assert.equal(xlRefreshHeaders?.['X-Client-Id'], 'Xqp0kJBXWhwaTpB6', '迅雷刷新必须携带大写 T 的 X-Client-Id 头');
+  assert.equal(xlAboutHeaders?.['X-Captcha-Token'], 'demo_xl_captcha_tok_001');
+
+  const xlCapBlocked = new XunleiPanHttpProvider({
+    credential: { access_token: 'demo_xl_at_ok', expires_at_ms: Date.now() + 600000 },
+    httpClient: async (url) => {
+      if (String(url).includes('/shield/captcha/init')) {
+        return { ok: false, status: 400, headers: new Headers({ 'content-type': 'application/json' }), text: async () => JSON.stringify({ error: 'invalid_argument' }) };
+      }
+      return { ok: false, status: 400, headers: new Headers({ 'content-type': 'application/json' }), text: async () => JSON.stringify({ error: 'captcha_required', error_code: 3 }) };
+    },
+  });
+  const xlBlockedRes = await xlCapBlocked.checkAuthAndQuota();
+  assert.equal(xlBlockedRes.ok, false);
+  assert.equal(xlBlockedRes.code, 'CAPTCHA_REQUIRED');
+
+  // 4. 移动云盘多路提取（Network.enable 请求头 / Vue Store / ORCHES-C-TOKEN+ACCOUNT）
+  const cyFromNet = extractProviderCredential({
+    provider: 'caiyun',
+    cookies: [{ name: 'ORCHES-C-TOKEN', value: 'demo_orches_tok_1234', domain: '.139.com' }],
+    capturedHeaders: {
+      authorization: 'Basic ZGVtb19jYWl5dW5fYXV0aF90b2tlbg==',
+      'mcloud-skey': 'demo_skey_01',
+      'mcloud-client': '10701',
+    },
+  });
+  assert.equal(cyFromNet.detected, true);
+  assert.equal(cyFromNet.credential.auth_token, 'Basic ZGVtb19jYWl5dW5fYXV0aF90b2tlbg==');
+  assert.equal(cyFromNet.credential.mcloud_skey, 'demo_skey_01');
+
+  const cyFromVue = extractProviderCredential({
+    provider: 'caiyun',
+    cookies: [],
+    storage: { vueAuth: { accountPhone: '13800138000', token: 'demo_vue_tok_8888' } },
+  });
+  assert.equal(cyFromVue.detected, true);
+  assert.ok(cyFromVue.credential.auth_token.startsWith('Basic '));
+
+  const cyFromCookie = extractProviderCredential({
+    provider: 'caiyun',
+    cookies: [
+      { name: 'ORCHES-C-TOKEN', value: 'demo_tok_99999999', domain: '.yun.139.com' },
+      { name: 'ORCHES-C-ACCOUNT', value: '13800138000', domain: '.yun.139.com' },
+    ],
+  });
+  assert.equal(cyFromCookie.detected, true);
+  assert.ok(cyFromCookie.credential.auth_token.startsWith('Basic '));
+
+  // 5. UC：CompleteMultipartUpload XML 提交 + 未实名友好报错 UC_REAL_NAME_REQUIRED
+  const tmpUc = makeTempDir('heyang-uc-xml-');
+  const ucTestFile = path.join(tmpUc, 'demo.bin');
+  fs.writeFileSync(ucTestFile, Buffer.from('uc-multipart-verify-payload'));
+  let ucCompleteXmlPosted = false;
+  try {
+    const ucProvider = new UcPanHttpProvider({
+      cookie: 'demo_uc_cookie=fake_uc_1',
+      httpClient: async (url, opts) => {
+        const u = String(url);
+        if (u.includes('/file/upload/pre')) {
+          return {
+            ok: true,
+            status: 200,
+            headers: new Headers({ 'content-type': 'application/json' }),
+            text: async () =>
+              JSON.stringify({
+                code: 0,
+                data: {
+                  finish: false,
+                  task_id: 'uc_t1',
+                  upload_id: 'uc_up_1',
+                  obj_key: 'demo/obj1',
+                  bucket: 'uc-bucket',
+                  upload_url: 'http://127.0.0.1:9/oss',
+                  auth_info: 'demo_ai',
+                  callback: { callbackUrl: 'https://cb.example.com' },
+                },
+              }),
+          };
+        }
+        if (u.includes('/file/update/hash')) {
+          return { ok: true, status: 200, headers: new Headers({ 'content-type': 'application/json' }), text: async () => JSON.stringify({ code: 0, data: { finish: false } }) };
+        }
+        if (u.includes('/file/upload/auth')) {
+          return { ok: true, status: 200, headers: new Headers({ 'content-type': 'application/json' }), text: async () => JSON.stringify({ code: 0, data: { auth_key: 'OSS demo:sig', upload_url: 'http://127.0.0.1:9/oss' } }) };
+        }
+        if (u.startsWith('http://127.0.0.1:9/oss') && opts.method === 'PUT') {
+          return { ok: true, status: 200, headers: new Headers({ etag: '"etag_part_1"' }), text: async () => '' };
+        }
+        if (u.startsWith('http://127.0.0.1:9/oss') && opts.method === 'POST') {
+          ucCompleteXmlPosted = String(opts.body || '').includes('<CompleteMultipartUpload>');
+          return { ok: true, status: 200, headers: new Headers(), text: async () => '<CompleteMultipartUploadResult/>' };
+        }
+        if (u.includes('/file/upload/finish')) {
+          return { ok: true, status: 200, headers: new Headers({ 'content-type': 'application/json' }), text: async () => JSON.stringify({ code: 0, data: { fid: 'uc_uploaded_fid_1' } }) };
+        }
+        if (u.includes('/share')) {
+          return { ok: false, status: 400, headers: new Headers({ 'content-type': 'application/json' }), text: async () => JSON.stringify({ code: 41022, message: 'user NOT real name [{0}]' }) };
+        }
+        return { ok: true, status: 200, headers: new Headers({ 'content-type': 'application/json' }), text: async () => JSON.stringify({ code: 0, data: {} }) };
+      },
+    });
+    const upRes = await ucProvider.uploadLocalFile({ localPath: ucTestFile, toPdirFid: '0' });
+    assert.equal(upRes.ok, true);
+    assert.equal(ucCompleteXmlPosted, true, 'UC 非秒传分片上传必须发送 CompleteMultipartUpload XML 合并提交');
+    const shareRes = await ucProvider.createShareLink({ fids: ['uc_uploaded_fid_1'] });
+    assert.equal(shareRes.ok, false);
+    assert.equal(shareRes.code, 'UC_REAL_NAME_REQUIRED');
+  } finally {
+    fs.rmSync(tmpUc, { recursive: true, force: true });
+  }
+
+  // 6. 跨盘部分失败 -> status 必须为 'partial'（杜绝假绿灯）+ UC 超容预检拦截 + 源盘清空子目录与空父目录 HeyangPan_Bridge_Tmp
+  const tmpBridge = makeTempDir('heyang-partial-bridge-');
+  const deletedQuarkIds = [];
+  let quarkDownloadCalled = false;
+  const srv = createPanWorkbenchServer({
+    dataDir: path.join(tmpBridge, 'data'),
+    startAutoPostTimer: false,
+    providerFactory: ({ account }) => {
+      if (account.provider === 'quark') {
+        return {
+          async ensureDir({ dirName, pdirFid }) {
+            if (dirName === 'HeyangPan_Bridge_Tmp') return { ok: true, fid: 'q_parent_bridge_root' };
+            if (pdirFid === 'q_parent_bridge_root') return { ok: true, fid: 'q_child_job_dir' };
+            return { ok: true, fid: 'q_temp_dir' };
+          },
+          async transferShareUrl() {
+            return { ok: true, saved_fids: ['q_saved_big_1'], share_title: '20GB大合集' };
+          },
+          async createShareLink() {
+            return { ok: true, share_url: 'https://pan.quark.cn/s/demo_same_ok_01', passcode: 'qk88' };
+          },
+          async listSavedFiles() {
+            return {
+              ok: true,
+              files: [{ fid: 'q_saved_big_1', file_name: 'big.mp4', relPath: 'big.mp4', size: 15 * 1024 ** 3 }],
+              totalBytes: 15 * 1024 ** 3,
+            };
+          },
+          async downloadFileToLocal() {
+            quarkDownloadCalled = true;
+            return { ok: true, size: 15 * 1024 ** 3 };
+          },
+          async listDir({ pdirFid }) {
+            if (pdirFid === 'q_parent_bridge_root') return { ok: true, files: [] }; // 删完子目录后父目录为空
+            return { ok: true, files: [] };
+          },
+          async deleteFiles({ fids = [] }) {
+            deletedQuarkIds.push(...fids);
+            return { ok: true, deleted_fids: fids };
+          },
+        };
+      }
+      return {
+        async uploadLocalFile() {
+          throw new Error('UC 容量不足已熔断，绝不应触发盲传');
+        },
+      };
+    },
+  });
+  const { url } = await srv.listen(0, '127.0.0.1');
+  try {
+    srv.runtime.pool.createAccount({ provider: 'quark', name: '夸克大空间', credential: 'demo_q=1', quotaTotalBytes: 20e12, quotaFreeBytes: 16e12 });
+    srv.runtime.pool.createAccount({ provider: 'uc', name: 'UC小空间9.8GB', credential: 'demo_uc=1', quotaTotalBytes: 20e9, quotaFreeBytes: 9.8 * 1024 ** 3 });
+
+    const queued = await (
+      await fetch(`${url}/api/discover/relay`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          async: true,
+          targetProviders: ['quark', 'uc'],
+          items: [{ title: '20GB大合集', shareUrl: 'https://pan.quark.cn/s/demo_src_big01', provider: 'quark' }],
+        }),
+      })
+    ).json();
+    assert.equal(queued.ok, true);
+
+    let doneTask = null;
+    for (let i = 0; i < 40; i++) {
+      await new Promise((r) => setTimeout(r, 30));
+      const t = (await (await fetch(`${url}/api/tasks/${queued.task.id}`)).json()).task;
+      if (['completed', 'partial', 'failed', 'cancelled'].includes(t.status)) {
+        doneTask = t;
+        break;
+      }
+    }
+    assert.equal(doneTask?.status, 'partial', '夸克成功而UC失败时任务状态必须是 partial，绝不能假绿灯标 completed');
+    assert.equal(doneTask.result?.perProvider?.quark?.ok, true);
+    assert.equal(doneTask.result?.perProvider?.uc?.ok, false);
+    assert.equal(doneTask.result?.perProvider?.uc?.code, 'TARGET_DISK_QUOTA_EXCEEDED');
+    assert.equal(quarkDownloadCalled, false, 'UC 超容前置拦截后必须跳过盲下载');
+    assert.ok(deletedQuarkIds.includes('q_child_job_dir'), '必须删除源盘临时子目录');
+    assert.ok(deletedQuarkIds.includes('q_parent_bridge_root'), '父目录 HeyangPan_Bridge_Tmp 变空后必须一并删除零残留');
+  } finally {
+    await srv.close();
+    fs.rmSync(tmpBridge, { recursive: true, force: true });
+  }
+});
+
+test('24. 批量重命名首字汉语拼音首字母前缀 (#240) 与多账号精确调度 targetAccountIds (#243)', async () => {
+  // 1. 纯函数校验：常规汉字、多音字、装饰符号、去重防重复、数字兜底、分隔符
+  assert.equal(getPinyinInitial('阿呆的铁锅炖'), 'A');
+  assert.equal(getPinyinInitial('本草仁心'), 'B');
+  assert.equal(getPinyinInitial('晨光十里'), 'C');
+  assert.equal(getPinyinInitial('长相思'), 'C');
+  assert.equal(getPinyinInitial('《厦门往事》'), 'X');
+  assert.equal(getPinyinInitial('【长相思】全集'), 'C');
+  assert.equal(getPinyinInitial('(本草仁心)'), 'B');
+  assert.equal(getPinyinInitial('哈利波特'), 'H');
+  assert.equal(getPinyinInitial('挖矿大师'), 'W');
+  assert.equal(getPinyinInitial('100集精品合集', { nonLetterFallback: '#' }), '#');
+  assert.equal(getPinyinInitial('Avatar 4K.mp4'), 'A');
+
+  const previewSpace = buildBatchRenamePreview(
+    [
+      { fid: '1', name: '阿呆的铁锅炖', isDir: true },
+      { fid: '2', name: 'B 本草仁心', isDir: true },
+      { fid: '3', name: '[C] 晨光十里', isDir: true },
+      { fid: '4', name: 'Avatar_HD.mp4', isDir: false },
+      { fid: '5', name: '100集漫剧合集', isDir: true },
+    ],
+    {
+      pinyinInitial: { enabled: true, separator: ' ', uppercase: true, dedupeExisting: true, nonLetterFallback: '#' },
+    }
+  );
+  assert.equal(previewSpace.ok, true);
+  assert.equal(previewSpace.conflictCount, 0);
+  assert.equal(previewSpace.previews[0].after, 'A 阿呆的铁锅炖');
+  assert.equal(previewSpace.previews[1].after, 'B 本草仁心', '已有 B 前缀应去重而非变成 B B 本草仁心');
+  assert.equal(previewSpace.previews[2].after, 'C 晨光十里', '已有 [C] 前缀应智能替换而非重复');
+  assert.equal(previewSpace.previews[3].after, 'A Avatar_HD.mp4', '普通英文单词 Avatar 不应被误剥离');
+  assert.equal(previewSpace.previews[4].after, '# 100集漫剧合集');
+
+  const previewBracket = buildBatchRenamePreview([{ fid: '1', name: '阿呆的铁锅炖', isDir: true }], {
+    pinyinInitial: { enabled: true, separator: 'bracket', uppercase: true, dedupeExisting: true },
+  });
+  assert.equal(previewBracket.previews[0].after, '[A] 阿呆的铁锅炖');
+
+  // 2. HTTP 联调：/api/files/batch-rename/preview & apply + targetAccountIds 指定单号调度
+  const tmp = makeTempDir('heyang-py-acc-');
+  const uploadFile = path.join(tmp, 'sample.txt');
+  fs.writeFileSync(uploadFile, 'hello multi account');
+  const renamedCalls = [];
+  const usedAccounts = [];
+
+  const srv = createPanWorkbenchServer({
+    dataDir: path.join(tmp, 'data'),
+    startAutoPostTimer: false,
+    providerFactory: ({ account }) => ({
+      async ensureDir() {
+        return { ok: true, fid: 'dir_1' };
+      },
+      async renameFile({ fid, fileName }) {
+        renamedCalls.push({ accountId: account.id, fid, fileName });
+        return { ok: true, fid, file_name: fileName };
+      },
+      async transferShareUrl() {
+        usedAccounts.push({ op: 'relay', accountId: account.id });
+        return { ok: true, saved_fids: ['f_ok'], share_title: '指定号测试' };
+      },
+      async createShareLink() {
+        return { ok: true, share_url: `https://pan.quark.cn/s/acc_${account.id}`, passcode: 'a123' };
+      },
+      async uploadLocalFile() {
+        usedAccounts.push({ op: 'upload', accountId: account.id });
+        return { ok: true, fid: `up_${account.id}`, verified: true };
+      },
+    }),
+  });
+  const { url } = await srv.listen(0, '127.0.0.1');
+  try {
+    const q1 = srv.runtime.pool.createAccount({ provider: 'quark', name: '夸克1号(高权重)', credential: 'demo_q1=1', weight: 100 });
+    const q2 = srv.runtime.pool.createAccount({ provider: 'quark', name: '夸克2号(指定号)', credential: 'demo_q2=2', weight: 1 });
+
+    // batch-rename/preview + apply
+    const prevRes = await (
+      await fetch(`${url}/api/files/batch-rename/preview`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          items: [{ fid: 'f1', name: '本草仁心', isDir: true }],
+          rules: { pinyinInitial: { enabled: true, separator: '. ', dedupeExisting: true } },
+        }),
+      })
+    ).json();
+    assert.equal(prevRes.ok, true);
+    assert.equal(prevRes.previews[0].after, 'B. 本草仁心');
+
+    const applyRes = await (
+      await fetch(`${url}/api/files/batch-rename/apply`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          accountId: q1.id,
+          items: [{ fid: 'f1', name: '本草仁心', isDir: true }],
+          rules: { pinyinInitial: { enabled: true, separator: '. ', dedupeExisting: true } },
+        }),
+      })
+    ).json();
+    assert.equal(applyRes.ok, true);
+    assert.equal(renamedCalls[0]?.fileName, 'B. 本草仁心');
+
+    // targetAccountIds 指定低权重的 q2，必须精准选中 q2 而非高权重 q1
+    const relRes = await (
+      await fetch(`${url}/api/discover/relay`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          shareUrl: 'https://pan.quark.cn/s/demo_src_target',
+          targetProviders: ['quark'],
+          targetAccountIds: { quark: q2.id },
+        }),
+      })
+    ).json();
+    assert.equal(relRes.ok, true);
+    assert.equal(relRes.accountId, q2.id, 'discover/relay 必须精确命中 targetAccountIds 指定的账号');
+
+    const upTaskRes = await (
+      await fetch(`${url}/api/ingest/upload`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          path: uploadFile,
+          targetProviders: ['quark'],
+          targetAccountIds: { quark: q2.id },
+          stableSeconds: 0,
+        }),
+      })
+    ).json();
+    assert.equal(upTaskRes.ok, true);
+    let upDone = null;
+    for (let i = 0; i < 40; i++) {
+      await new Promise((r) => setTimeout(r, 25));
+      const t = (await (await fetch(`${url}/api/tasks/${upTaskRes.task.id}`)).json()).task;
+      if (['completed', 'failed'].includes(t.status)) {
+        upDone = t;
+        break;
+      }
+    }
+    assert.equal(upDone?.status, 'completed');
+    assert.ok(usedAccounts.some((u) => u.op === 'upload' && u.accountId === q2.id), 'ingest/upload 必须精确命中 targetAccountIds 指定的账号');
+  } finally {
+    await srv.close();
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test('25. 本机目录可视化浏览 (/api/system/fs/browse) 与 外部站点/Webhook多目标推送中心 (/api/push-targets & /api/library/push)', async () => {
+  const tmp = makeTempDir('heyang-fs-push-');
+  const browseRoot = path.join(tmp, 'sample_dir');
+  fs.mkdirSync(path.join(browseRoot, 'sub_folder'), { recursive: true });
+  fs.writeFileSync(path.join(browseRoot, 'poster.png'), 'png');
+  fs.writeFileSync(path.join(browseRoot, 'readme.txt'), 'txt');
+
+  const pushedPayloads = [];
+  const srv = createPanWorkbenchServer({
+    dataDir: path.join(tmp, 'data'),
+    startAutoPostTimer: false,
+    httpClient: async (u, opts) => {
+      pushedPayloads.push({
+        url: String(u),
+        method: opts.method,
+        headers: opts.headers,
+        body: String(opts.body || ''),
+      });
+      return {
+        ok: true,
+        status: 200,
+        headers: new Headers({ 'content-type': 'application/json' }),
+        text: async () => JSON.stringify({ ok: true, received: true }),
+      };
+    },
+  });
+  const { url } = await srv.listen(0, '127.0.0.1');
+
+  try {
+    // 1. /api/system/fs/browse 空 path 返回盘符与快捷目录
+    const rootBrowse = await (await fetch(`${url}/api/system/fs/browse`)).json();
+    assert.equal(rootBrowse.ok, true);
+    assert.ok(Array.isArray(rootBrowse.roots) && rootBrowse.roots.length > 0);
+    assert.ok(Array.isArray(rootBrowse.shortcuts));
+
+    // 指定目录 + ext 过滤 + mode=dirs 过滤（并校验双前缀 /api/pan-workbench/system/fs/browse）
+    const extBrowse = await (
+      await fetch(`${url}/api/pan-workbench/system/fs/browse?path=${encodeURIComponent(browseRoot)}&ext=.png`)
+    ).json();
+    assert.equal(extBrowse.ok, true);
+    assert.equal(extBrowse.entries[0].name, 'sub_folder', '文件夹必须排在最前');
+    assert.equal(extBrowse.entries[0].isDir, true);
+    assert.ok(extBrowse.entries.some((e) => e.name === 'poster.png'));
+    assert.ok(!extBrowse.entries.some((e) => e.name === 'readme.txt'), 'ext=.png 必须过滤掉 .txt');
+
+    const dirsOnly = await (
+      await fetch(`${url}/api/system/fs/browse?path=${encodeURIComponent(browseRoot)}&mode=dirs`)
+    ).json();
+    assert.equal(dirsOnly.entries.length, 1);
+    assert.equal(dirsOnly.entries[0].name, 'sub_folder');
+
+    // 2. 向下兼容旧 preferences.opc 自动映射为默认推送目标
+    await fetch(`${url}/api/preferences`, {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ opc: { enabled: true, endpoint: 'https://legacy-opc.example.com/handoff', token: 'demo_legacy_opc_tok' } }),
+    });
+    const legacyList = await (await fetch(`${url}/api/push-targets`)).json();
+    assert.equal(legacyList.ok, true);
+    assert.equal(legacyList.targets.length, 1);
+    assert.equal(legacyList.targets[0].id, 'legacy_opc_default');
+    assert.equal(legacyList.targets[0].preset, 'heyang_opc');
+    assert.ok(!JSON.stringify(legacyList).includes('demo_legacy_opc_tok'), '严禁泄露明文 Token');
+
+    // 3. SSRF 协议硬拦截（拒绝 file://）
+    const ssrfRes = await fetch(`${url}/api/push-targets`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ name: '非法协议', preset: 'custom_webhook', endpoint: 'file:///etc/passwd' }),
+    });
+    assert.equal(ssrfRes.status, 400);
+
+    // 4. 新增多目标：自定义模板 Webhook + 飞书多维表
+    const createdWebhook = await (
+      await fetch(`${url}/api/push-targets`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          name: '自建导航站 Webhook',
+          preset: 'custom_webhook',
+          endpoint: 'https://my-site.example.com/api/import',
+          authType: 'header',
+          authHeaderName: 'X-Site-Key',
+          token: 'demo_site_secret_999',
+          bodyTemplate: '{"customTitle":"{{title}}","url":"{{first_url}}","pwd":"{{passcode}}"}',
+          isDefault: true,
+        }),
+      })
+    ).json();
+    assert.equal(createdWebhook.ok, true);
+    assert.equal(createdWebhook.target.hasToken, true);
+    assert.ok(!JSON.stringify(createdWebhook).includes('demo_site_secret_999'));
+
+    const createdFeishu = await (
+      await fetch(`${url}/api/push-targets`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          name: '飞书多维表同步',
+          preset: 'feishu_bitable',
+          endpoint: 'https://open.feishu.example.com/bitable/hook',
+          authType: 'bearer',
+          token: 'demo_feishu_tok_888',
+        }),
+      })
+    ).json();
+    assert.equal(createdFeishu.ok, true);
+
+    // 5. 测试连通 + 单条多目标推送 + 批量推送 + 更新删除
+    const testPing = await (await fetch(`${url}/api/push-targets/${createdWebhook.target.id}/test`, { method: 'POST' })).json();
+    assert.equal(testPing.ok, true);
+    assert.equal(testPing.httpStatus, 200);
+    assert.equal(pushedPayloads[0].headers['X-Site-Key'], 'demo_site_secret_999');
+
+    const libItem = (
+      await (
+        await fetch(`${url}/api/library`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            title: '开源推送中心测试资料',
+            category: 'AI工具',
+            links: [{ provider: 'quark', shareUrl: 'https://pan.quark.cn/s/demo_push_01', passcode: 'p123' }],
+          }),
+        })
+      ).json()
+    ).item;
+
+    pushedPayloads.length = 0;
+    const pushRes = await (
+      await fetch(`${url}/api/library/${libItem.id}/push`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ targetIds: [createdWebhook.target.id, createdFeishu.target.id] }),
+      })
+    ).json();
+    assert.equal(pushRes.ok, true);
+    assert.equal(pushRes.succeededCount, 2);
+    assert.equal(JSON.parse(pushedPayloads[0].body).customTitle, '开源推送中心测试资料');
+    assert.equal(JSON.parse(pushedPayloads[0].body).pwd, 'p123');
+    assert.equal(JSON.parse(pushedPayloads[1].body).fields['标题'], '开源推送中心测试资料');
+
+    const batchPush = await (
+      await fetch(`${url}/api/library/batch-push`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ itemIds: [libItem.id] }),
+      })
+    ).json();
+    assert.equal(batchPush.ok, true);
+    assert.equal(batchPush.succeeded, 1);
+
+    const upd = await (
+      await fetch(`${url}/api/push-targets/${createdFeishu.target.id}`, {
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ name: '飞书多维表同步(已改名)', isDefault: true }),
+      })
+    ).json();
+    assert.equal(upd.ok, true);
+    assert.equal(upd.target.name, '飞书多维表同步(已改名)');
+    assert.equal(upd.target.isDefault, true);
+
+    const del = await (await fetch(`${url}/api/push-targets/${createdFeishu.target.id}`, { method: 'DELETE' })).json();
+    assert.equal(del.ok, true);
+  } finally {
+    await srv.close();
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test('26. 生产协议修复全集：百度SVIP配额(#251) + 6盘根目录规范化(#249-1) + 移动云盘UTC+8签名/防误抓(#249-2) + 系统保护目录自动排除(#252)', async () => {
+  // 1) 百度 SVIP 容量公式：d.free 为 2TB 免费基础配额，真实剩余必须按 total - used 计算
+  const TB = 1024 ** 4;
+  const baiduSvip = new BaiduPanHttpProvider({
+    cookie: 'BDUSS=demo_svip_bduss_01; STOKEN=demo_svip_stoken_01',
+    httpClient: async (url) => {
+      if (String(url).includes('/api/quota')) {
+        return mockJsonRes({ errno: 0, total: 12 * TB, used: 6.2 * TB, free: 2 * TB });
+      }
+      return mockJsonRes({ errno: 0 });
+    },
+  });
+  const svipQ = await baiduSvip.checkAuthAndQuota();
+  assert.equal(svipQ.ok, true);
+  assert.equal(svipQ.total, 12 * TB);
+  assert.equal(svipQ.used, 6.2 * TB);
+  assert.equal(svipQ.free, 12 * TB - 6.2 * TB, 'SVIP 真实剩余空间必须等于 total - used');
+  assert.equal(svipQ.free_tier_capacity, 2 * TB, '免费基础配额应另存为 free_tier_capacity 不覆盖 free');
+
+  // 2) 阿里 & 迅雷根目录别名规范化（前端默认传 dirId='0' 时自动转 'root' / ''）
+  let aliSentParent = null;
+  const ali = new AliyunPanHttpProvider({
+    accessToken: 'demo_ali_tok_26',
+    driveId: 'drv_26',
+    httpClient: async (url, opts) => {
+      if (String(url).includes('/adrive/v3/file/list')) {
+        aliSentParent = JSON.parse(opts.body).parent_file_id;
+        return mockJsonRes({ items: [] });
+      }
+      return mockJsonRes({});
+    },
+  });
+  const aliList = await ali.listDir({ parentFileId: '0' });
+  assert.equal(aliList.ok, true);
+  assert.equal(aliSentParent, 'root', '阿里云盘传入 0 必须规范化为 root');
+
+  let xlSentParent = null;
+  const xl = new XunleiPanHttpProvider({
+    credential: { access_token: 'demo_xl_tok_26', expires_at_ms: Date.now() + 600000, captcha_token: 'demo_cap_26', captcha_expires_at_ms: Date.now() + 600000 },
+    httpClient: async (url) => {
+      const u = new URL(url);
+      if (u.pathname === '/drive/v1/files') {
+        xlSentParent = u.searchParams.get('parent_id');
+        return mockJsonRes({
+          files: [
+            { id: 'xl_safe', name: '超级保险箱', kind: 'drive#folder', folder_type: 'SAFE', writable: false },
+            { id: 'xl_norm', name: '我的普通资料', kind: 'drive#folder', folder_type: 'NORMAL', writable: true },
+          ],
+        });
+      }
+      return mockJsonRes({});
+    },
+  });
+  const xlList = await xl.listDir({ parentId: '0' });
+  assert.equal(xlList.ok, true);
+  assert.equal(xlList.parent_id, '', '迅雷云盘返回 parent_id 必须规范化为空串 ""');
+  assert.notEqual(xlSentParent, '0', '迅雷云盘绝不可再向服务端发送无效 parent_id=0');
+  assert.equal(xlList.files[0].folder_type, 'SAFE');
+
+  // 3) 中国移动云盘：UTC+8 北京时间签名 + orchestration getDiskInfo MB 换算 + 严禁仅凭普通非鉴权 Cookie(sajs) 判登录成功
+  const nowUtcMs = Date.now();
+  const signBj = computeCaiyunMcloudSign({ parentFileId: '/' });
+  const expectedBjPrefix = new Date(nowUtcMs + 8 * 3600 * 1000).toISOString().replace('T', ' ').slice(0, 16);
+  assert.equal(signBj.timestamp.slice(0, 16), expectedBjPrefix, `移动云盘签名时间戳必须为 UTC+8 北京时间，实际: ${signBj.timestamp}`);
+  assert.ok(signBj.headerValue.startsWith(`${signBj.timestamp},`), `mcloud-sign 必须包含北京时间前缀，实际: ${signBj.headerValue}`);
+
+  let caiyunSawApiVersionHeader = '';
+  let caiyunSawSkeyOnHcy = false;
+  const cy = new CaiyunPanHttpProvider({
+    authToken: `Basic ${Buffer.from('pc:13800138000:demo_cy_tok_26').toString('base64')}`,
+    mcloudSkey: 'demo_should_not_send_on_hcy',
+    httpClient: async (url, opts) => {
+      const u = String(url);
+      if (u.includes('/orchestration/personalCloud/user/v1.0/getDiskInfo')) {
+        return mockJsonRes({
+          success: true,
+          code: '0000',
+          data: { diskInfo: { diskSize: 10240, freeDiskSize: 9850 } }, // 单位 MB
+        });
+      }
+      if (u.includes('/hcy/file/list')) {
+        caiyunSawApiVersionHeader = opts?.headers?.['x-yun-api-version'] || '';
+        caiyunSawSkeyOnHcy = Boolean(opts?.headers?.['mcloud-skey']);
+        return mockJsonRes({
+          success: true,
+          code: '0000',
+          data: {
+            items: [
+              { fileId: 'cy_sys', name: '我的应用收藏', type: 'folder', systemDir: true },
+              { fileId: 'cy_doc', name: '个人课件', type: 'folder', systemDir: false },
+            ],
+          },
+        });
+      }
+      return mockJsonRes({ success: true, code: '0000', data: {} });
+    },
+  });
+  const cyQuota = await cy.checkAuthAndQuota();
+  assert.equal(cyQuota.ok, true);
+  assert.equal(cyQuota.total, 10240 * 1024 * 1024);
+  assert.equal(cyQuota.free, 9850 * 1024 * 1024);
+  const cyListed = await cy.listDir({ parentFileId: '0' });
+  assert.equal(cyListed.ok, true);
+  assert.equal(caiyunSawApiVersionHeader, 'v1', '移动云盘 /hcy/* 必须携带 x-yun-api-version: v1');
+  assert.equal(caiyunSawSkeyOnHcy, false, '移动云盘 /hcy/* 不得附加 mcloud-skey');
+  assert.equal(cyListed.files[0].systemDir, true);
+
+  const cyRejectOrdinaryCookie = extractProviderCredential({
+    provider: 'caiyun',
+    cookies: [
+      { name: 'sajs', value: 'demo_analytics_cookie_12345', domain: '.yun.139.com' },
+      { name: 'sensorsdata2015jssdkcross', value: 'demo_track_only', domain: '.139.com' },
+    ],
+  });
+  assert.equal(cyRejectOrdinaryCookie.detected, false, '绝不可仅凭普通非鉴权 Cookie 误判移动云盘登录成功');
+
+  // 4) 系统受保护目录硬保护（#252）：夸克 15 普通目录 + 1 「我的备份」，预览/批量重命名/删除均自动安全排除且 0 失败
+  assert.equal(detectSystemProtectedEntry({ isDir: true, name: '超级保险箱', folder_type: 'SAFE' }, { provider: 'xunlei' }).systemProtected, true);
+  assert.equal(detectSystemProtectedEntry({ isDir: true, name: '我的应用收藏', systemDir: true }, { provider: 'caiyun' }).systemProtected, true);
+  assert.equal(detectSystemProtectedEntry({ isDir: true, name: 'apps', path: '/apps' }, { provider: 'baidu', isRoot: true }).systemProtected, true);
+
+  const tmp = makeTempDir('heyang-pan-sysdir-');
+  const renamedFids = [];
+  const deletedFids = [];
+  const quarkMockFiles = [
+    { fid: 'q_backup_sys', file_name: '我的备份', dir: true, size: 0, backup_source: true, category: 20, dir_init_lock: false },
+    ...Array.from({ length: 15 }, (_, idx) => ({
+      fid: `q_dir_${idx + 1}`,
+      file_name: `资料合集_${String(idx + 1).padStart(2, '0')}`,
+      dir: true,
+      size: 0,
+      backup_source: false,
+      category: 0,
+    })),
+  ];
+
+  const srv = createPanWorkbenchServer({
+    dataDir: path.join(tmp, 'data'),
+    providerFactory: ({ account }) => {
+      if (account.provider === 'quark') {
+        return {
+          async checkAuthAndQuota() {
+            return { ok: true, total_capacity: 6e12, use_capacity: 1e12, free_capacity: 5e12 };
+          },
+          async listDir() {
+            return { ok: true, pdir_fid: '0', files: quarkMockFiles };
+          },
+          async renameFile({ fid, fileName }) {
+            if (fid === 'q_backup_sys') {
+              return { ok: false, code: 'UPSTREAM_ERROR', message: 'cannot rename system dir' };
+            }
+            renamedFids.push({ fid, fileName });
+            return { ok: true, fid, file_name: fileName };
+          },
+          async deleteFiles({ fids }) {
+            deletedFids.push(...(fids || []));
+            return { ok: true, deleted_fids: fids || [] };
+          },
+        };
+      }
+      return null;
+    },
+  });
+
+  const { url } = await srv.listen(0, '127.0.0.1');
+  try {
+    const qAcc = srv.runtime.pool.createAccount({ provider: 'quark', name: '夸克目录保护号', credential: 'demo_q_sys=1' });
+
+    const listed = await (await fetch(`${url}/api/files/list?accountId=${qAcc.id}&dirId=0`)).json();
+    assert.equal(listed.ok, true);
+    assert.equal(listed.items.length, 16);
+    const backupEntry = listed.items.find((it) => it.fid === 'q_backup_sys');
+    assert.equal(backupEntry.systemProtected, true);
+    assert.equal(backupEntry.renameDisabled, true);
+    assert.equal(backupEntry.deleteDisabled, true);
+    assert.ok(backupEntry.protectedReason.length > 0);
+    assert.equal(listed.items.filter((it) => !it.systemProtected).length, 15);
+
+    // 批量重命名预览：把全部 16 项传入，系统自动锁定排除「我的备份」
+    const prev = await (
+      await fetch(`${url}/api/files/batch-rename/preview`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          provider: 'quark',
+          items: listed.items,
+          rules: { pinyinInitial: { enabled: true, separator: ' ' } },
+        }),
+      })
+    ).json();
+    assert.equal(prev.ok, true);
+    assert.equal(prev.changedCount, 15);
+    assert.equal(prev.skippedProtectedCount, 1);
+    assert.deepEqual(prev.skippedProtectedNames, ['我的备份']);
+    assert.equal(prev.previews.find((p) => p.fid === 'q_backup_sys').locked, true);
+
+    // 批量重命名执行：必须 15 成功 / 0 失败 / 1 自动跳过，绝不对我的备份发起 API 调用
+    const applied = await (
+      await fetch(`${url}/api/files/batch-rename/apply`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          accountId: qAcc.id,
+          items: listed.items,
+          rules: { pinyinInitial: { enabled: true, separator: ' ' } },
+        }),
+      })
+    ).json();
+    assert.equal(applied.ok, true);
+    assert.equal(applied.succeeded, 15);
+    assert.equal(applied.failed, 0, '系统保护目录应自动跳过而非计入失败');
+    assert.equal(applied.skipped, 1);
+    assert.equal(applied.skippedProtectedCount, 1);
+    assert.deepEqual(applied.skippedProtectedNames, ['我的备份']);
+    assert.equal(renamedFids.length, 15);
+    assert.ok(!renamedFids.some((r) => r.fid === 'q_backup_sys'));
+
+    // 试图删除系统保护目录：硬拦截返回 400 PROTECTED_SYSTEM_DIR
+    const delProtected = await fetch(`${url}/api/files/delete`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ accountId: qAcc.id, items: [backupEntry] }),
+    });
+    assert.equal(delProtected.status, 400);
+    assert.equal(deletedFids.length, 0, '受保护系统目录绝不可调用 deleteFiles');
+  } finally {
+    await srv.close();
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test('27. 测活体积汇总 + POST /api/discover/inspect-share 目录树钻取与关键词高亮 + selectedFids 精准选文件转存 (#249-3)', async () => {
+  const tmp = makeTempDir('heyang-pan-inspect-');
+  const seenDetailPaths = [];
+  const mockShareHttp = async (url, opts) => {
+    const u = String(url);
+    if (u.includes('/share/sharepage/token')) {
+      return mockJsonRes({ code: 0, data: { stoken: 'demo_stoken_27', title: '2026全栈大合集' } });
+    }
+    if (u.includes('/share/sharepage/v2/detail') || u.includes('/share/sharepage/detail')) {
+      const parsedUrl = new URL(u);
+      seenDetailPaths.push({ host: parsedUrl.hostname, pathname: parsedUrl.pathname });
+      // 严守现网协议：夸克只接受 /share/sharepage/detail，UC 使用 /share/sharepage/v2/detail
+      if (parsedUrl.hostname.includes('quark') && parsedUrl.pathname.includes('/v2/detail')) {
+        return mockJsonRes({ code: 400, message: "Request method 'GET' not supported" }, 400);
+      }
+      const pdir = parsedUrl.searchParams.get('pdir_fid') || '0';
+      if (pdir === '0') {
+        return mockJsonRes({
+          code: 0,
+          data: {
+            share: { title: '2026全栈大合集' },
+            list: [
+              { fid: 'f_dir_py', share_fid_token: 'tok_dir_py', file_name: 'Python全套精品课', dir: true, size: 0 },
+              { fid: 'f_huge_vid', share_fid_token: 'tok_huge', file_name: '其他大合集.iso', dir: false, size: 25 * 1024 ** 3 },
+            ],
+          },
+          metadata: { _total: 2 },
+        });
+      }
+      if (pdir === 'f_dir_py') {
+        return mockJsonRes({
+          code: 0,
+          data: {
+            share: { title: '2026全栈大合集' },
+            list: [
+              { fid: 'f_py_01', share_fid_token: 'tok_py_01', file_name: 'Python自动化办公精讲.pdf', dir: false, size: 128 * 1024 * 1024 },
+              { fid: 'f_java_02', share_fid_token: 'tok_java_02', file_name: 'Java基础笔记.pdf', dir: false, size: 64 * 1024 * 1024 },
+            ],
+          },
+          metadata: { _total: 2 },
+        });
+      }
+    }
+    if (u.includes('/share_link/get_share_by_anonymous')) {
+      return mockJsonRes({
+        share_name: '阿里公开示例包',
+        file_count: 2,
+        file_infos: [
+          { file_id: 'af_1', name: 'a.pdf', type: 'file', size: 2 * 1024 ** 3 },
+          { file_id: 'af_2', name: 'b.pdf', type: 'file', size: 3 * 1024 ** 3 },
+        ],
+      });
+    }
+    return mockJsonRes({ code: 0, data: {} });
+  };
+
+  // 1) 夸克 & UC & 阿里免登录测活同步回传 sizeBytes / sizeText / fileCount，并校验夸克走 /detail、UC 走 /v2/detail
+  const qProbe = await probeShareLinkMultiDisk('https://pan.quark.cn/s/demo27share', { httpClient: mockShareHttp });
+  assert.equal(qProbe.alive, true);
+  assert.equal(qProbe.sizeBytes, 25 * 1024 ** 3);
+  assert.equal(qProbe.sizeText, '25.00 GB');
+  assert.equal(qProbe.fileCount, 2);
+  assert.ok(seenDetailPaths.some((p) => p.host.includes('quark') && p.pathname.endsWith('/share/sharepage/detail')));
+
+  const ucProbe = await probeShareLinkMultiDisk('https://drive.uc.cn/s/demo27uc', { httpClient: mockShareHttp });
+  assert.equal(ucProbe.alive, true);
+  assert.equal(ucProbe.sizeBytes, 25 * 1024 ** 3);
+  assert.ok(seenDetailPaths.some((p) => p.host.includes('uc') && p.pathname.endsWith('/share/sharepage/v2/detail')));
+
+  const aliProbe = await probeShareLinkMultiDisk('https://www.alipan.com/s/demo27ali', { httpClient: mockShareHttp });
+  assert.equal(aliProbe.alive, true);
+  assert.equal(aliProbe.sizeBytes, 5 * 1024 ** 3);
+  assert.equal(aliProbe.sizeText, '5.00 GB');
+
+  // 2) 双前缀 /api/discover/inspect-share & /api/pan-workbench/discover/inspect-share + selectedFids 透传
+  let capturedTransferSelectedFids = null;
+  const srv = createPanWorkbenchServer({
+    dataDir: path.join(tmp, 'data'),
+    httpClient: mockShareHttp,
+    providerFactory: ({ account }) => {
+      if (account.provider === 'quark') {
+        return {
+          async checkAuthAndQuota() {
+            return { ok: true, total_capacity: 6e12, use_capacity: 1e12, free_capacity: 5e12 };
+          },
+          async ensureDir({ dirName }) {
+            return { ok: true, fid: `dir_${dirName}` };
+          },
+          async transferShareUrl({ selectedFids }) {
+            capturedTransferSelectedFids = selectedFids;
+            return { ok: true, share_title: 'Python自动化办公精讲.pdf', saved_fids: ['saved_py_01'], source_fids: ['f_py_01'] };
+          },
+          async createShareLink({ fids }) {
+            return { ok: true, share_url: 'https://pan.quark.cn/s/onlyselected01', passcode: 'py27', fids };
+          },
+        };
+      }
+      return null;
+    },
+  });
+
+  const { url } = await srv.listen(0, '127.0.0.1');
+  try {
+    srv.runtime.pool.createAccount({ provider: 'quark', name: '夸克精准选文件号', credential: 'demo_q_sel=1' });
+
+    // 查根目录
+    const rootRes = await (
+      await fetch(`${url}/api/discover/inspect-share`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ shareUrl: 'https://pan.quark.cn/s/demo27share', keyword: 'Python' }),
+      })
+    ).json();
+    assert.equal(rootRes.ok, true);
+    assert.equal(rootRes.provider, 'quark');
+    assert.equal(rootRes.items.length, 2);
+    assert.equal(rootRes.items[0].name, 'Python全套精品课');
+    assert.equal(rootRes.items[0].isDir, true);
+    assert.equal(rootRes.items[0].matched, true);
+    assert.equal(rootRes.items[1].matched, false);
+
+    // 钻取子目录（走 /api/pan-workbench 前缀验证双前缀等价）
+    const subRes = await (
+      await fetch(`${url}/api/pan-workbench/discover/inspect-share`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ shareUrl: 'https://pan.quark.cn/s/demo27share', dirId: 'f_dir_py', keyword: 'Python' }),
+      })
+    ).json();
+    assert.equal(subRes.ok, true);
+    assert.equal(subRes.items.length, 2);
+    const pyItem = subRes.items.find((it) => it.fid === 'f_py_01');
+    const javaItem = subRes.items.find((it) => it.fid === 'f_java_02');
+    assert.ok(pyItem && javaItem);
+    assert.equal(pyItem.fidToken, 'tok_py_01');
+    assert.equal(pyItem.matched, true);
+    assert.equal(javaItem.matched, false);
+    assert.equal(subRes.totalSizeBytes, (128 + 64) * 1024 * 1024);
+
+    // 仅精准转存勾选的 Python PDF，不搬运 25GB ISO
+    const relayRes = await (
+      await fetch(`${url}/api/discover/relay`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          shareUrl: 'https://pan.quark.cn/s/demo27share',
+          targetProviders: ['quark'],
+          selectedFids: [{ fid: 'f_py_01', fidToken: 'tok_py_01' }],
+        }),
+      })
+    ).json();
+    assert.equal(relayRes.ok, true);
+    assert.deepEqual(capturedTransferSelectedFids, [{ fid: 'f_py_01', fidToken: 'tok_py_01' }]);
+  } finally {
+    await srv.close();
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test('28. Zero-Disk 零落盘纯内存分片跨盘引擎 + 保原目录结构多文件接力 + Range 降级顺序流式切片 (#249-4)', async () => {
+  const tmp = makeTempDir('heyang-pan-zerodisk-');
+
+  // A. 测试 createRemoteChunkReader：当源 CDN 忽略 Range 返回 HTTP 200 整文件流时，无缝原地切换为单连接顺序流式切片器（总请求仅 1 次，零落盘）
+  const seqSourceBuf = crypto.randomBytes(3 * 64 * 1024 + 777);
+  let seqHttpCalls = 0;
+  const seqReader = createRemoteChunkReader({
+    initialUrl: 'https://cdn-no-range.example/file.bin',
+    totalSize: seqSourceBuf.length,
+    httpClient: async () => {
+      seqHttpCalls += 1;
+      const stream = new ReadableStream({
+        start(controller) {
+          // 模拟无视 Range 返回整文件 200 分小块流出
+          for (let off = 0; off < seqSourceBuf.length; off += 16384) {
+            controller.enqueue(seqSourceBuf.subarray(off, Math.min(seqSourceBuf.length, off + 16384)));
+          }
+          controller.close();
+        },
+      });
+      return new Response(stream, { status: 200, headers: { 'content-length': String(seqSourceBuf.length) } });
+    },
+  });
+  const c0 = await seqReader.readChunk(0, 64 * 1024);
+  const c1 = await seqReader.readChunk(64 * 1024, 64 * 1024);
+  const c2 = await seqReader.readChunk(128 * 1024, 64 * 1024);
+  const c3 = await seqReader.readChunk(192 * 1024, 64 * 1024);
+  await seqReader.close();
+  assert.equal(seqReader.getMode(), 'sequential', '遇到 200 整文件响应应自动切换顺序流式切片器');
+  assert.equal(seqHttpCalls, 1, '顺序流式切片器仅发起 1 次 HTTP 连接，零重复下载');
+  assert.equal(Buffer.concat([c0, c1, c2, c3]).equals(seqSourceBuf), true, '切出字节必须 100% 逐字节无损还原');
+
+  // B. 构造两份真实二进制文件（文件 1：120 KB；文件 2：4.2 MB 跨越 2 个百度 4MB 分片），放入夸克多级子目录树
+  const file1Buf = crypto.randomBytes(120 * 1024);
+  const file2Buf = crypto.randomBytes(4 * 1024 * 1024 + 200 * 1024); // 4.2 MB -> 2 个 4MB 分片！
+  const file1Sha256 = crypto.createHash('sha256').update(file1Buf).digest('hex');
+  const file2Sha256 = crypto.createHash('sha256').update(file2Buf).digest('hex');
+
+  let baiduRapidMode = false;
+  let baiduSuperfileCalls = 0;
+  const baiduCreatedDirs = [];
+  const baiduUploadedFiles = new Map(); // remotePath -> { parts: Map<partseq, Buffer>, fsId }
+  let baiduSharedFsIds = null;
+
+  const mockQuarkHttp = async (url, opts) => {
+    const u = String(url);
+    if (u.includes('/file/download')) {
+      const fid = JSON.parse(opts.body).fids[0];
+      return mockJsonRes({
+        code: 0,
+        data: [
+          {
+            fid,
+            file_name: fid === 'qf_1' ? '第1课.pdf' : '第2课实战.bin',
+            size: fid === 'qf_1' ? file1Buf.length : file2Buf.length,
+            download_url: `https://dl.quark.example/${fid}`,
+          },
+        ],
+      });
+    }
+    if (u.startsWith('https://dl.quark.example/')) {
+      const buf = u.endsWith('/qf_1') ? file1Buf : file2Buf;
+      const rangeHdr = String(opts?.headers?.Range || '');
+      const m = /^bytes=(\d+)-(\d+)$/i.exec(rangeHdr);
+      if (m) {
+        const start = Number(m[1]);
+        const end = Math.min(buf.length - 1, Number(m[2]));
+        const slice = buf.subarray(start, end + 1);
+        return new Response(slice, {
+          status: 206,
+          headers: { 'content-length': String(slice.length), 'accept-ranges': 'bytes' },
+        });
+      }
+      return new Response(buf, {
+        status: 200,
+        headers: { 'content-length': String(buf.length), 'accept-ranges': 'bytes' },
+      });
+    }
+    if (u.includes('/file/sort')) {
+      const pdir = new URL(u).searchParams.get('pdir_fid') || '0';
+      if (pdir === '0') return mockJsonRes({ code: 0, data: { list: [] } });
+      if (pdir === 'q_tmp_job') {
+        return mockJsonRes({
+          code: 0,
+          data: {
+            list: [
+              { fid: 'q_sub_1', file_name: '第1章', dir: true, size: 0 },
+              { fid: 'q_sub_2', file_name: '第2章', dir: true, size: 0 },
+            ],
+          },
+        });
+      }
+      if (pdir === 'q_sub_1') {
+        return mockJsonRes({ code: 0, data: { list: [{ fid: 'qf_1', file_name: '第1课.pdf', dir: false, size: file1Buf.length }] } });
+      }
+      if (pdir === 'q_sub_2') {
+        return mockJsonRes({ code: 0, data: { list: [{ fid: 'qf_2', file_name: '第2课实战.bin', dir: false, size: file2Buf.length }] } });
+      }
+      return mockJsonRes({ code: 0, data: { list: [] } });
+    }
+    if (u.includes('/file/delete')) return mockJsonRes({ code: 0, data: { task_id: '' } });
+    if (u.includes('/file') && opts.method === 'POST') {
+      const body = JSON.parse(opts.body);
+      return mockJsonRes({ code: 0, data: { fid: body.file_name === 'HeyangPan_Bridge_Tmp' ? 'q_tmp_root' : 'q_tmp_job' } });
+    }
+    if (u.includes('/share/sharepage/token')) return mockJsonRes({ code: 0, data: { stoken: 'st_28', title: '零落盘课程目录' } });
+    if (u.includes('/share/sharepage/detail')) {
+      return mockJsonRes({
+        code: 0,
+        data: { share: { title: '零落盘课程目录' }, list: [{ fid: 'src_dir', share_fid_token: 'tok_src', file_name: '零落盘课程目录', dir: true }] },
+      });
+    }
+    if (u.includes('/share/sharepage/save')) {
+      return mockJsonRes({ code: 0, data: { finish: true, save_as: { save_as_top_fids: ['q_sub_1', 'q_sub_2'] } } });
+    }
+    return mockJsonRes({ code: 0, data: {} });
+  };
+
+  let fsIdSeq = 8000;
+  const mockBaiduHttp = async (url, opts) => {
+    const u = new URL(url);
+    if (u.pathname === '/api/create' && u.searchParams.get('a') === 'commit') {
+      const form = new URLSearchParams(opts.body);
+      const dirPath = form.get('path');
+      fsIdSeq += 1;
+      baiduCreatedDirs.push(dirPath);
+      return mockJsonRes({ errno: 0, path: dirPath, fs_id: fsIdSeq });
+    }
+    if (u.pathname === '/api/precreate') {
+      const form = new URLSearchParams(opts.body);
+      const remotePath = form.get('path');
+      fsIdSeq += 1;
+      if (baiduRapidMode) {
+        return mockJsonRes({ errno: 0, return_type: 2, info: { fs_id: fsIdSeq, path: remotePath } });
+      }
+      baiduUploadedFiles.set(remotePath, { parts: new Map(), fsId: fsIdSeq });
+      return mockJsonRes({ errno: 0, return_type: 1, uploadid: `up_${fsIdSeq}` });
+    }
+    if (u.pathname === '/rest/2.0/pcs/superfile2') {
+      baiduSuperfileCalls += 1;
+      const remotePath = u.searchParams.get('path');
+      const partseq = Number(u.searchParams.get('partseq'));
+      const buf = Buffer.isBuffer(opts.body) ? Buffer.from(opts.body) : Buffer.from(opts.body || '');
+      const rec = baiduUploadedFiles.get(remotePath);
+      rec.parts.set(partseq, buf);
+      return mockJsonRes({ md5: crypto.createHash('md5').update(buf).digest('hex') });
+    }
+    if (u.pathname === '/api/create') {
+      const form = new URLSearchParams(opts.body);
+      const remotePath = form.get('path');
+      const rec = baiduUploadedFiles.get(remotePath);
+      return mockJsonRes({ errno: 0, fs_id: rec.fsId, path: remotePath, size: Number(form.get('size')) });
+    }
+    if (u.pathname === '/share/set') {
+      const form = new URLSearchParams(opts.body);
+      baiduSharedFsIds = JSON.parse(form.get('fid_list'));
+      return mockJsonRes({ errno: 0, link: 'https://pan.baidu.com/s/1zerodisk28ok', pwd: 'zd28', shareid: 28001 });
+    }
+    if (u.pathname === '/api/quota') {
+      return mockJsonRes({ errno: 0, total: 10e12, used: 1e12, free: 2e12 });
+    }
+    return mockJsonRes({ errno: 0 });
+  };
+
+  // 故意把本机剩余盘空间模拟成极小值（仅 2 MB），验证零落盘跨盘 4.3 MB 多文件绝不触发本地硬盘熔断！
+  const srv = createPanWorkbenchServer({
+    dataDir: path.join(tmp, 'data'),
+    getDiskSpaceFn: () => ({ ok: true, totalBytes: 10 * 1024 ** 2, freeBytes: 2 * 1024 ** 2, usedBytes: 8 * 1024 ** 2 }),
+    providerFactory: ({ account }) => {
+      if (account.provider === 'quark') {
+        return new QuarkPanHttpProvider({ cookie: 'demo_q_zd=1', httpClient: mockQuarkHttp });
+      }
+      if (account.provider === 'baidu') {
+        return new BaiduPanHttpProvider({ cookie: 'BDUSS=demo_b_zd; STOKEN=demo_st_zd', httpClient: mockBaiduHttp });
+      }
+      return null;
+    },
+  });
+
+  const { url } = await srv.listen(0, '127.0.0.1');
+  try {
+    srv.runtime.pool.createAccount({ provider: 'quark', name: '夸克零落盘源', credential: 'demo_q_zd=1', quotaTotalBytes: 6e12, quotaFreeBytes: 5e12 });
+    srv.runtime.pool.createAccount({ provider: 'baidu', name: '百度零落盘目标', credential: 'BDUSS=demo_b_zd; STOKEN=demo_st_zd', quotaTotalBytes: 10e12, quotaFreeBytes: 9e12 });
+
+    // 场景 B1：zero_disk_stream（4.2MB 多分片 + 2 个子目录保原目录结构 + 仅 2MB 模拟 C 盘空间不熔断 + 逐字节 SHA256 无损！）
+    baiduRapidMode = false;
+    baiduSuperfileCalls = 0;
+    const streamRes = await (
+      await fetch(`${url}/api/discover/relay`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          shareUrl: 'https://pan.quark.cn/s/demo28zdstream',
+          targetProviders: ['baidu'],
+          title: '零落盘课程目录',
+        }),
+      })
+    ).json();
+    assert.equal(streamRes.ok, true, `零落盘流式跨盘应成功，实际: ${JSON.stringify(streamRes)}`);
+    assert.equal(streamRes.transferMode, 'zero_disk_stream');
+    assert.equal(streamRes.localDiskPeakBytes, 0, '零落盘通道本机硬盘写入峰值必须严格为 0 B');
+    assert.equal(streamRes.preserveStructure, true);
+    assert.equal(streamRes.perProvider.baidu.transferMode, 'zero_disk_stream');
+    assert.equal(streamRes.perProvider.baidu.localDiskPeakBytes, 0);
+    assert.equal(fs.existsSync(streamRes.cleanup.localDir), false, '零落盘通道绝不应创建本地临时文件残留');
+
+    // 验证保原目录结构与 4MB 分片逐字节无损
+    assert.ok(baiduCreatedDirs.includes('/HeyangPan_Bridge/零落盘课程目录/第1章'), '必须精准还原原始子目录 /第1章');
+    assert.ok(baiduCreatedDirs.includes('/HeyangPan_Bridge/零落盘课程目录/第2章'), '必须精准还原原始子目录 /第2章');
+    assert.equal(baiduSuperfileCalls, 3, '120KB(1片) + 4.2MB(2片) 应共计 3 次 4MB 纯内存分片直传');
+    const f1Rec = baiduUploadedFiles.get('/HeyangPan_Bridge/零落盘课程目录/第1章/第1课.pdf');
+    const f2Rec = baiduUploadedFiles.get('/HeyangPan_Bridge/零落盘课程目录/第2章/第2课实战.bin');
+    assert.ok(f1Rec && f2Rec, '两文件必须各自落在对应子目录下，绝不强行打 ZIP');
+    const f1Rebuilt = Buffer.concat([f1Rec.parts.get(0)]);
+    const f2Rebuilt = Buffer.concat([f2Rec.parts.get(0), f2Rec.parts.get(1)]);
+    assert.equal(crypto.createHash('sha256').update(f1Rebuilt).digest('hex'), file1Sha256, '文件 1 零落盘传输字节必须 100% 无损');
+    assert.equal(crypto.createHash('sha256').update(f2Rebuilt).digest('hex'), file2Sha256, '文件 2 跨 4MB 分片零落盘传输字节必须 100% 无损');
+    assert.equal(baiduSharedFsIds.length, 1, '多文件保原目录结构应直接分享顶层专属目录（1 个目录 fs_id）');
+
+    // 场景 B2：zero_disk_instant（命中百度跨盘秒传，0 次 superfile2 分片，localDiskPeakBytes === 0）
+    baiduRapidMode = true;
+    baiduSuperfileCalls = 0;
+    const instantRes = await (
+      await fetch(`${url}/api/discover/relay`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          shareUrl: 'https://pan.quark.cn/s/demo28zdinstant',
+          targetProviders: ['baidu'],
+          title: '零落盘秒传目录',
+        }),
+      })
+    ).json();
+    assert.equal(instantRes.ok, true);
+    assert.equal(instantRes.transferMode, 'zero_disk_instant');
+    assert.equal(instantRes.localDiskPeakBytes, 0);
+    assert.equal(baiduSuperfileCalls, 0, '命中跨盘秒传时应 0 次分片上传');
+  } finally {
+    await srv.close();
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test('29. Google Drive 官方 OAuth 2.0 PKCE 授权闭环 + Service Account JWT + 原生 Drive API v3 断点续传/零落盘/移动 (#265-1)', async () => {
+  const tmp = makeTempDir('heyang-pan-goauth-');
+
+  // 1) 原生 Service Account RS256 JWT 签发与验签
+  const { publicKey, privateKey } = crypto.generateKeyPairSync('rsa', { modulusLength: 2048 });
+  const pemPriv = privateKey.export({ type: 'pkcs8', format: 'pem' });
+  const jwt = buildGoogleServiceAccountJwt({
+    clientEmail: 'demo-sa@example.iam.gserviceaccount.com',
+    privateKey: pemPriv,
+  });
+  const jwtParts = jwt.split('.');
+  assert.equal(jwtParts.length, 3);
+  const verifier = crypto.createVerify('RSA-SHA256');
+  verifier.update(`${jwtParts[0]}.${jwtParts[1]}`);
+  assert.equal(verifier.verify(publicKey, Buffer.from(jwtParts[2], 'base64url')), true, 'Service Account JWT 签名必须可通过 RS256 验签');
+
+  // 2) Mock Google OAuth2 + Drive API v3 服务端
+  const uploadChunks = [];
+  let movedArgs = null;
+  let renamedBody = null;
+  const mockGoogleHttp = async (url, opts = {}) => {
+    const u = String(url);
+    if (u.startsWith('https://oauth2.googleapis.com/token')) {
+      return mockJsonRes({
+        access_token: 'demo_google_access_token_29',
+        refresh_token: 'demo_google_refresh_token_29',
+        expires_in: 3600,
+        token_type: 'Bearer',
+      });
+    }
+    if (u.includes('/drive/v3/about')) {
+      return mockJsonRes({
+        user: { emailAddress: 'demo@example.com', displayName: 'Heyang Demo' },
+        storageQuota: { limit: String(2 * 1024 ** 4), usage: String(500 * 1024 ** 3), usageInDriveTrash: '0' },
+      });
+    }
+    if (u.includes('/upload/drive/v3/files') && opts.method === 'POST') {
+      return {
+        ok: true,
+        status: 200,
+        headers: { location: 'https://upload.google.example/session_29' },
+        async text() { return ''; },
+        async json() { return {}; },
+      };
+    }
+    if (u === 'https://upload.google.example/session_29' && opts.method === 'PUT') {
+      const buf = Buffer.isBuffer(opts.body) ? Buffer.from(opts.body) : Buffer.from(opts.body || '');
+      uploadChunks.push({ range: opts.headers?.['Content-Range'], len: buf.length, buf });
+      return mockJsonRes({ id: 'gd_file_29', name: 'zero_disk.bin', size: String(buf.length), md5Checksum: 'demo_md5' });
+    }
+    if (u.includes('/drive/v3/files/gd_file_29') && opts.method === 'GET') {
+      return mockJsonRes({ id: 'gd_file_29', parents: ['gd_dir_old'] });
+    }
+    if (u.includes('/drive/v3/files/gd_file_29') && opts.method === 'PATCH') {
+      const parsedU = new URL(u);
+      if (parsedU.searchParams.get('addParents')) {
+        movedArgs = { addParents: parsedU.searchParams.get('addParents'), removeParents: parsedU.searchParams.get('removeParents') };
+      } else {
+        renamedBody = JSON.parse(opts.body || '{}');
+      }
+      return mockJsonRes({ id: 'gd_file_29', name: renamedBody?.name || 'zero_disk.bin', parents: ['gd_dir_new'] });
+    }
+    if (u.includes('/drive/v3/files') && opts.method === 'GET') {
+      return mockJsonRes({ files: [{ id: 'gd_folder_cold', name: 'HeyangPan_ColdBackup', mimeType: 'application/vnd.google-apps.folder', parents: ['root'] }] });
+    }
+    if (u.includes('/drive/v3/files') && opts.method === 'POST') {
+      return mockJsonRes({ id: 'gd_folder_created', name: JSON.parse(opts.body || '{}').name });
+    }
+    return mockJsonRes({});
+  };
+
+  const srv = createPanWorkbenchServer({
+    dataDir: path.join(tmp, 'data'),
+    httpClient: mockGoogleHttp,
+  });
+  const { url } = await srv.listen(0, '127.0.0.1');
+  try {
+    // 非 loopback 调用 /pool/google-oauth/start 必须返回 403
+    const blocked = await fetch(`${url}/api/pool/google-oauth/start`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'X-Forwarded-For': '203.0.113.99' },
+      body: JSON.stringify({ clientId: 'demo_cid.apps.googleusercontent.com' }),
+    });
+    assert.equal(blocked.status, 403);
+
+    // 1. 发起 Google 官方 OAuth 2.0 PKCE 授权
+    const started = await (
+      await fetch(`${url}/api/pool/google-oauth/start`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          clientId: 'demo_cid.apps.googleusercontent.com',
+          clientSecret: 'demo_csec_29',
+          accountName: 'Google 官方直连冷备',
+          baseDir: 'HeyangPan_ColdBackup',
+        }),
+      })
+    ).json();
+    assert.equal(started.ok, true);
+    assert.ok(started.authUrl.startsWith('https://accounts.google.com/o/oauth2/v2/auth'));
+    assert.ok(started.authUrl.includes('code_challenge_method=S256'));
+    assert.ok(started.authUrl.includes('access_type=offline'));
+
+    // 2. 模拟 Google 回调并验证 HTML 页 + 自动加密入库与探活
+    const cbRaw = await fetch(`${url}/api/pool/google-oauth/callback?code=demo_auth_code_29&state=${encodeURIComponent(started.state)}`);
+    assert.equal(cbRaw.status, 200);
+    const cbHtml = await cbRaw.text();
+    assert.ok(cbHtml.includes('Google Drive 官方授权成功'));
+
+    // 3. 轮询状态：脱敏无明文密钥，号池中账号已就绪且真实配额为 2 TB
+    const st = await (await fetch(`${url}/api/pool/google-oauth/status?sessionId=${encodeURIComponent(started.sessionId)}`)).json();
+    assert.equal(st.ok, true);
+    assert.equal(st.session.status, 'succeeded');
+    assert.equal(st.session.email, 'demo@example.com');
+    assert.ok(!JSON.stringify(st).includes('demo_csec_29'));
+    assert.ok(!JSON.stringify(st).includes('demo_google_refresh_token_29'));
+
+    const gAcc = srv.runtime.pool.getAccount(st.session.accountId);
+    assert.equal(gAcc.status, 'active');
+    assert.equal(gAcc.quotaTotalBytes, 2 * 1024 ** 4);
+
+    // 4. 验证原生 Drive API v3 零落盘上传 + 移动 + 改名（无需 rclone）
+    const gd = new GoogleDriveColdBackupProvider({
+      credential: {
+        authMode: 'oauth2',
+        client_id: 'demo_cid.apps.googleusercontent.com',
+        client_secret: 'demo_csec_29',
+        refresh_token: 'demo_google_refresh_token_29',
+      },
+      httpClient: mockGoogleHttp,
+    });
+    assert.equal(gd.supportsZeroDiskStream(), true);
+    const payload = crypto.randomBytes(65536);
+    const up = await gd.uploadFromStreamSource({
+      fileName: 'zero_disk.bin',
+      size: payload.length,
+      remoteDir: 'HeyangPan_ColdBackup',
+      readChunk: async (off, len) => payload.subarray(off, off + len),
+    });
+    assert.equal(up.ok, true);
+    assert.equal(up.localDiskPeakBytes, 0);
+    assert.equal(uploadChunks.length, 1);
+    assert.equal(uploadChunks[0].buf.equals(payload), true);
+
+    const mv = await gd.moveFiles({ fids: ['gd_file_29'], targetDirId: 'gd_dir_new' });
+    assert.equal(mv.ok, true);
+    assert.equal(movedArgs.addParents, 'gd_dir_new');
+    assert.equal(movedArgs.removeParents, 'gd_dir_old');
+
+    const rn = await gd.renameFile({ fid: 'gd_file_29', fileName: 'renamed.bin' });
+    assert.equal(rn.ok, true);
+    assert.equal(renamedBody.name, 'renamed.bin');
+  } finally {
+    await srv.close();
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test('30. 僵尸任务启动自愈 + 本地目录保结构直传与多盘进度 + 热文件夹归类 + 云端智能整理与 Agent 工具 (#265-2/3)', async () => {
+  const tmp = makeTempDir('heyang-pan-org-');
+  const dataDir = path.join(tmp, 'data');
+
+  // 1) 启动自愈：往库里预置 1 条卡在 71% 的 running 僵尸任务，构造 TaskQueueManager 后自动转 failed / interrupted
+  const preDb = new PanDatabase({ dataDir });
+  const ts = new Date().toISOString();
+  preDb.db
+    .prepare(
+      `INSERT INTO tasks (id, type, title, status, progress, speed_bps, stage, payload_json, result_json, error, attempts, max_attempts, created_at, updated_at)
+       VALUES ('tsk_zombie_71', 'local_ingest', '僵尸测试任务', 'running', 71, 0, 'uploading_quark', '{}', '{}', '', 1, 3, ?, ?)`
+    )
+    .run(ts, ts);
+  preDb.close();
+
+  // 2) 热文件夹归类纯函数验证
+  const hotRoot = path.join(tmp, 'hot-inbox');
+  const epInSubdir = path.join(hotRoot, '凡人修仙传', 'ep01.mp4');
+  fs.mkdirSync(path.dirname(epInSubdir), { recursive: true });
+  fs.writeFileSync(epInSubdir, 'demo');
+  assert.equal(inferArchiveFolderName(epInSubdir, hotRoot), '凡人修仙传', '子目录内文件应直接复用顶级子目录名');
+  assert.equal(inferArchiveFolderName(path.join(hotRoot, '万妖图录传_第03集_1080P.mp4'), hotRoot), '万妖图录传', '根目录分集视频应自动剥离集数归入系列文件夹');
+  assert.equal(extractSeriesBaseName('Python自动化_EP05.mp4'), 'Python自动化');
+  assert.equal(inferArchiveFolderName(path.join(hotRoot, '独立说明文档.pdf'), hotRoot), '文档资料');
+
+  // 3) 构造本地多级目录（不传 packZip -> 默认保原目录结构直传，不强打 ZIP！）+ 云盘智能整理测试
+  const srcSeriesDir = path.join(tmp, '万妖图录传第一季');
+  fs.mkdirSync(path.join(srcSeriesDir, '高清正片'), { recursive: true });
+  fs.writeFileSync(path.join(srcSeriesDir, '高清正片', '第01集.mp4'), Buffer.alloc(1024, 0x31));
+  fs.writeFileSync(path.join(srcSeriesDir, '高清正片', '第02集.mp4'), Buffer.alloc(1024, 0x32));
+  fs.writeFileSync(path.join(srcSeriesDir, '配套讲义.pdf'), Buffer.alloc(512, 0x33));
+
+  const quarkCreatedDirs = [];
+  const quarkUploadedFiles = [];
+  const quarkMovedCalls = [];
+
+  const srv = createPanWorkbenchServer({
+    dataDir,
+    providerFactory: ({ account }) => {
+      if (account.provider === 'quark') {
+        return {
+          async checkAuthAndQuota() {
+            return { ok: true, total_capacity: 6e12, use_capacity: 1e12, free_capacity: 5e12 };
+          },
+          async ensureDir({ pdirFid = '0', dirName }) {
+            const fid = `qdir_${pdirFid}_${dirName}`;
+            quarkCreatedDirs.push({ pdirFid, dirName, fid });
+            return { ok: true, fid, file_name: dirName };
+          },
+          async createDir({ pdirFid = '0', fileName }) {
+            const fid = `qdir_new_${fileName}`;
+            quarkCreatedDirs.push({ pdirFid, dirName: fileName, fid });
+            return { ok: true, fid, file_name: fileName };
+          },
+          async listDir() {
+            return {
+              ok: true,
+              pdir_fid: '0',
+              files: [
+                { fid: 'q_sys_backup', file_name: '我的备份', dir: true, size: 0, backup_source: true, category: 20 },
+                { fid: 'q_ep1', file_name: '凡人修仙传_第01集.mp4', dir: false, size: 1000 },
+                { fid: 'q_ep2', file_name: '凡人修仙传_第02集.mp4', dir: false, size: 1000 },
+                { fid: 'q_doc1', file_name: '架构笔记.pdf', dir: false, size: 500 },
+                { fid: 'q_img1', file_name: 'K-夸克网盘功能介绍.jpg', dir: false, size: 320 },
+                { fid: 'q_aud1', file_name: '片尾主题曲.mp3', dir: false, size: 640 },
+              ],
+            };
+          },
+          async moveFiles({ fids, toPdirFid }) {
+            quarkMovedCalls.push({ fids, toPdirFid });
+            return { ok: true, moved_fids: fids, to_pdir_fid: toPdirFid };
+          },
+          async uploadLocalFile({ localPath, toPdirFid, fileName, onProgress }) {
+            quarkUploadedFiles.push({ toPdirFid, fileName: fileName || path.basename(localPath), isZip: String(localPath).endsWith('.zip') });
+            if (onProgress) onProgress({ uploadedBytes: 1024, totalBytes: 1024, percent: 100 });
+            return { ok: true, verified: true, fid: `qf_${quarkUploadedFiles.length}`, file_name: fileName || path.basename(localPath), size: 1024 };
+          },
+          async createShareLink({ fids }) {
+            return { ok: true, share_url: 'https://pan.quark.cn/s/dirpreserved30', passcode: 'd30', fids };
+          },
+        };
+      }
+      if (account.provider === 'baidu') {
+        return {
+          async checkAuthAndQuota() {
+            return { ok: true, total: 5e12, used: 1e12, free: 4e12 };
+          },
+          async ensureDir() {
+            return { ok: false, code: 'MOCK_BAIDU_FAIL', message: '模拟百度目标临时失败' };
+          },
+          async uploadLocalFile() {
+            return { ok: false, code: 'MOCK_BAIDU_FAIL', message: '模拟百度目标临时失败' };
+          },
+        };
+      }
+      return null;
+    },
+  });
+
+  const { url } = await srv.listen(0, '127.0.0.1');
+  try {
+    // 验证僵尸任务重启即自愈
+    const zombie = (await (await fetch(`${url}/api/tasks/tsk_zombie_71`)).json()).task;
+    assert.equal(zombie.status, 'failed');
+    assert.equal(zombie.stage, 'interrupted');
+    assert.ok(zombie.error.includes('服务重启'));
+
+    const qAcc = srv.runtime.pool.createAccount({ provider: 'quark', name: '夸克结构上传号', credential: 'demo_q_30=1' });
+    srv.runtime.pool.createAccount({ provider: 'baidu', name: '百度模拟失败号', credential: 'BDUSS=demo_b_30' });
+
+    // 本地目录上传（未传 packZip）：必须保原目录结构逐文件上传（不强打 ZIP），且百度失败不阻断夸克完成
+    const upStart = await (
+      await fetch(`${url}/api/ingest/upload`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          path: srcSeriesDir,
+          targetProviders: ['baidu', 'quark'],
+          stableSeconds: 0,
+        }),
+      })
+    ).json();
+    assert.equal(upStart.ok, true);
+
+    let doneTask = null;
+    for (let i = 0; i < 40; i++) {
+      const t = (await (await fetch(`${url}/api/tasks/${upStart.task.id}`)).json()).task;
+      if (['completed', 'failed', 'partial'].includes(t.status)) {
+        doneTask = t;
+        break;
+      }
+      await new Promise((r) => setTimeout(r, 40));
+    }
+    assert.ok(doneTask);
+    assert.equal(doneTask.result.preserveStructure, true, '文件夹默认上传应保原目录结构不强打 ZIP');
+    assert.equal(quarkUploadedFiles.length, 3, '3 个文件应逐文件直传至对应子目录');
+    assert.ok(quarkUploadedFiles.every((f) => !f.isZip), '默认绝不应打包成 ZIP 上传');
+    assert.ok(quarkCreatedDirs.some((d) => d.dirName === '万妖图录传第一季'), '应按源文件夹名自动创建同名云端目录');
+    assert.ok(quarkCreatedDirs.some((d) => d.dirName === '高清正片'), '应递归还原原始子目录 高清正片');
+    assert.equal(doneTask.perProvider.baidu.status, 'failed', '百度失败应精确体现在 perProvider');
+    assert.equal(doneTask.perProvider.quark.status, 'succeeded', '百度失败绝不可阻断夸克完成上传');
+    assert.deepEqual(doneTask.targetProviders, ['baidu', 'quark']);
+
+    // 云端智能整理归类 preview + apply（自动跳过「我的备份」系统保护目录！）
+    const orgPrev = await (
+      await fetch(`${url}/api/files/organize/preview`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ accountId: qAcc.id, dirId: '0', strategy: 'by_series' }),
+      })
+    ).json();
+    assert.equal(orgPrev.ok, true);
+    assert.equal(orgPrev.dryRun, true);
+    assert.equal(orgPrev.skippedProtectedCount, 1);
+    assert.deepEqual(orgPrev.skippedProtectedNames, ['我的备份']);
+    assert.equal(orgPrev.groups.length, 1);
+    assert.equal(orgPrev.groups[0].folderName, '凡人修仙传');
+    assert.equal(orgPrev.groups[0].count, 2);
+
+    // 按类型整理（by_type）：图片归入「图片素材」、音频归入「音频资料」、视频归入「视频合集」、PDF归入「文档课件」
+    const orgByType = await (
+      await fetch(`${url}/api/files/organize/preview`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ accountId: qAcc.id, dirId: '0', strategy: 'by_type' }),
+      })
+    ).json();
+    assert.equal(orgByType.ok, true);
+    assert.equal(orgByType.skippedProtectedCount, 1);
+    const byFolder = new Map(orgByType.groups.map((g) => [g.folderName, g.items.map((x) => x.name)]));
+    assert.deepEqual(byFolder.get('图片素材'), ['K-夸克网盘功能介绍.jpg']);
+    assert.deepEqual(byFolder.get('音频资料'), ['片尾主题曲.mp3']);
+    assert.deepEqual(byFolder.get('文档课件'), ['架构笔记.pdf']);
+    assert.equal(byFolder.get('视频合集')?.length, 2);
+    assert.equal(byFolder.has('其他文件'), false);
+
+    const orgApply = await (
+      await fetch(`${url}/api/pan-workbench/files/organize/apply`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ accountId: qAcc.id, dirId: '0', strategy: 'by_series' }),
+      })
+    ).json();
+    assert.equal(orgApply.ok, true);
+    assert.equal(orgApply.movedCount, 2);
+    assert.ok(orgApply.createdFolders.length === 1 && orgApply.createdFolders[0].fid, '新建分类目录必须回传有效 fid');
+    assert.equal(quarkMovedCalls.length, 1);
+    assert.equal(quarkMovedCalls[0].toPdirFid, orgApply.createdFolders[0].fid, '必须将文件移动到新建的分类目录 fid 而不是根目录');
+    assert.deepEqual(quarkMovedCalls[0].fids.sort(), ['q_ep1', 'q_ep2']);
+
+    // Agent 已注册 organize_cloud_folder & move_cloud_files
+    const toolsRes = await (await fetch(`${url}/api/agent/tools`)).json();
+    const names = toolsRes.tools.map((t) => t.name);
+    assert.ok(names.includes('organize_cloud_folder'));
+    assert.ok(names.includes('move_cloud_files'));
+  } finally {
+    await srv.close();
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test('31. 迅雷配额降级保活 + 局域网重启自恢复与虚拟网卡降权 + AI三槽独立记忆 + 爆款推广文案 + 夸克源删真测活与一键清理 (#265-4/5/6/7/8)', async () => {
+  const tmp = makeTempDir('heyang-pan-prod8-');
+  const dataDir = path.join(tmp, 'data');
+
+  // 1) 虚拟网卡降权排序校验（物理 WLAN 排第 1，vEthernet/Clash 排后且标 isVirtual=true）
+  const detectedIps = detectLanIpv4Addresses(() => ({
+    'vEthernet (WSL)': [{ address: '172.24.16.1', family: 'IPv4', internal: false }],
+    Clash: [{ address: '198.18.0.1', family: 'IPv4', internal: false }],
+    WLAN: [{ address: '192.168.5.11', family: 'IPv4', internal: false }],
+  }));
+  assert.equal(detectedIps[0].interfaceName, 'WLAN');
+  assert.equal(detectedIps[0].isVirtual, false);
+  assert.equal(detectedIps[1].isVirtual, true);
+  assert.equal(detectedIps[2].isVirtual, true);
+
+  // 2) 迅雷 /drive/v1/about 返回 CAPTCHA_REQUIRED 但 /drive/v1/files 正常返回 200 -> 保持 active 并保留原有 10GB 配额！
+  const xlProvider = new XunleiPanHttpProvider({
+    credential: { access_token: 'demo_xl_alive_tok', expires_at_ms: Date.now() + 600000 },
+    httpClient: async (url) => {
+      const u = String(url);
+      if (u.includes('/shield/captcha/init')) {
+        return mockJsonRes({ error: 'captcha_invalid' }, 400);
+      }
+      if (u.includes('/drive/v1/about')) {
+        return mockJsonRes({ error: 'captcha_required', error_code: 3 }, 400);
+      }
+      if (u.includes('/drive/v1/files')) {
+        return mockJsonRes({ files: [{ id: 'f1', name: '我的资源', kind: 'drive#folder' }] });
+      }
+      return mockJsonRes({});
+    },
+  });
+  const xlQuotaFallback = await xlProvider.checkAuthAndQuota();
+  assert.equal(xlQuotaFallback.ok, true);
+  assert.equal(xlQuotaFallback.quotaFallback, true);
+  assert.equal(xlQuotaFallback.preserveExistingQuota, true);
+
+  // 3) 夸克原文件已删真测活（/token 200 但 /detail list=[] _total=0 share.status=3 -> dead / source_file_deleted_or_empty）
+  const mockShareHttp = async (url) => {
+    const u = String(url);
+    if (u.includes('/share/sharepage/token')) {
+      return mockJsonRes({ code: 0, data: { stoken: 'demo_st_31', title: '已删原文件资料' } });
+    }
+    if (u.includes('/share/sharepage/detail') && u.includes('deleted31')) {
+      return mockJsonRes({
+        code: 0,
+        data: { share: { title: '已删原文件资料', status: 3, size: 0 }, list: [] },
+        metadata: { _total: 0 },
+      });
+    }
+    if (u.includes('/share/sharepage/detail')) {
+      return mockJsonRes({
+        code: 0,
+        data: { share: { title: '正常存活资料', status: 1, size: 2048 }, list: [{ fid: 'ok1', file_name: 'a.pdf', size: 2048 }] },
+        metadata: { _total: 1 },
+      });
+    }
+    return mockJsonRes({ code: 0, data: {} });
+  };
+
+  const deletedProbe = await probeShareLinkMultiDisk('https://pan.quark.cn/s/deleted31', { httpClient: mockShareHttp });
+  assert.equal(deletedProbe.alive, false);
+  assert.equal(deletedProbe.status, 'dead');
+  assert.equal(deletedProbe.sourceDeleted, true);
+  assert.equal(deletedProbe.reason, 'source_file_deleted_or_empty');
+
+  // 4) 端到端 HTTP 验证：迅雷探活保配额 + AI 三槽独立加密记忆 + 爆款推广文案 + cleanup-dead + 局域网重启自恢复
+  const srv1 = createPanWorkbenchServer({
+    dataDir,
+    httpClient: mockShareHttp,
+    networkInterfacesFn: () => ({
+      WLAN: [{ address: '127.0.0.1', family: 'IPv4', internal: false }],
+    }),
+    providerFactory: ({ account }) => {
+      if (account.provider === 'xunlei') return xlProvider;
+      return null;
+    },
+  });
+  const { url: url1 } = await srv1.listen(0, '127.0.0.1');
+  try {
+    // A. 迅雷探活保留已有 10GB 配额并恢复 active
+    const xlAcc = srv1.runtime.pool.createAccount({
+      provider: 'xunlei',
+      name: '迅雷保活测试号',
+      credential: { access_token: 'demo_xl_alive_tok' },
+      quotaTotalBytes: 10 * 1024 ** 3,
+      quotaUsedBytes: 1 * 1024 ** 3,
+      quotaFreeBytes: 9 * 1024 ** 3,
+    });
+    const probeXl = await (await fetch(`${url1}/api/pool/accounts/${xlAcc.id}/probe`, { method: 'POST' })).json();
+    assert.equal(probeXl.ok, true);
+    assert.equal(probeXl.account.status, 'active');
+    assert.equal(probeXl.account.quotaTotalBytes, 10 * 1024 ** 3, '降级保活必须保留原 10GB 配额不归零');
+    assert.equal(probeXl.account.quotaFreeBytes, 9 * 1024 ** 3);
+
+    // B. AI 模型三预设分槽独立记忆（BYOK -> Magpie -> HeyangAI -> 切回 BYOK 绝不丢任何配置！）
+    await fetch(`${url1}/api/agent/config`, {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        providerPreset: 'byok',
+        baseUrl: 'https://my-byok.example.com/v1',
+        model: 'deepseek-chat',
+        apiKey: 'sk-demo-byok-secret-12345678',
+      }),
+    });
+    await fetch(`${url1}/api/agent/config`, {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ providerPreset: 'magpie' }),
+    });
+    await fetch(`${url1}/api/agent/config`, {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        providerPreset: 'heyangai',
+        model: 'gpt-4o-mini',
+        apiKey: 'sk-demo-heyang-secret-87654321',
+      }),
+    });
+    const backByok = await (
+      await fetch(`${url1}/api/agent/config`, {
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ providerPreset: 'byok' }),
+      })
+    ).json();
+    assert.equal(backByok.ok, true);
+    assert.equal(backByok.config.providerPreset, 'byok');
+    assert.equal(backByok.config.baseUrl, 'https://my-byok.example.com/v1', '切回 BYOK 必须完整保留原 baseUrl');
+    assert.equal(backByok.config.model, 'deepseek-chat', '切回 BYOK 必须完整保留原 model');
+    assert.equal(backByok.config.hasApiKey, true, '切回 BYOK 必须完整保留原加密 API Key');
+    assert.equal(backByok.config.profiles.heyangai.hasApiKey, true, 'HeyangAI 槽加密 Key 必须同步独立留存');
+    assert.ok(!JSON.stringify(backByok).includes('sk-demo-byok-secret-12345678'), '响应绝不可回传明文 Key');
+
+    // C. 爆款推广文案（7 平台差异化 + copyBlocks）
+    const aliveLib = (
+      await (
+        await fetch(`${url1}/api/library`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            title: 'Python自动化实战全套课件 4K完结',
+            category: 'courseware',
+            sizeBytes: 3.2 * 1024 ** 3,
+            fileCount: 48,
+            links: [
+              { provider: 'quark', shareUrl: 'https://pan.quark.cn/s/alive31ok', passcode: 'qk31' },
+              { provider: 'baidu', shareUrl: 'https://pan.baidu.com/s/1alive31ok', passcode: 'bd31' },
+            ],
+          }),
+        })
+      ).json()
+    ).item;
+    const deadLib = (
+      await (
+        await fetch(`${url1}/api/library`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            title: '已删原文件失效资料',
+            links: [{ provider: 'quark', shareUrl: 'https://pan.quark.cn/s/deleted31' }],
+          }),
+        })
+      ).json()
+    ).item;
+
+    const xhsCopy = await (
+      await fetch(`${url1}/api/library/promo-copy`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ itemIds: [aliveLib.id], platform: 'xiaohongshu' }),
+      })
+    ).json();
+    assert.equal(xhsCopy.ok, true);
+    assert.equal(xhsCopy.platform, 'xiaohongshu');
+    assert.equal(xhsCopy.copyBlocks.length, 1);
+    assert.ok(xhsCopy.text.includes('为什么强烈推荐'), '小红书爆款文案应包含结构化核心卖点');
+    assert.ok(xhsCopy.text.includes('提取码：qk31') && xhsCopy.text.includes('#'), '爆款文案应含提取码与话题标签');
+
+    // D. 全库测活检出 sourceDeletedCount + 一键清理失效资料
+    const checked = await (await fetch(`${url1}/api/library/check-all`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{}' })).json();
+    assert.equal(checked.ok, true);
+    assert.equal(checked.sourceDeletedCount, 1);
+    assert.deepEqual(checked.deadItemIds, [deadLib.id]);
+
+    const cleaned = await (
+      await fetch(`${url1}/api/pan-workbench/library/cleanup-dead`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ mode: 'delete_dead_items' }),
+      })
+    ).json();
+    assert.equal(cleaned.ok, true);
+    assert.equal(cleaned.removedItemsCount, 1);
+    assert.deepEqual(cleaned.removedItemIds, [deadLib.id]);
+    const remainLib = (await (await fetch(`${url1}/api/library`)).json()).items;
+    assert.equal(remainLib.length, 1);
+    assert.equal(remainLib[0].id, aliveLib.id);
+
+    // E. 开启远程操控并验证 /api/system/remote-access 返回 firewallCommand
+    const rCfg = await (
+      await fetch(`${url1}/api/system/remote-access`, {
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ enabled: true }),
+      })
+    ).json();
+    assert.equal(rCfg.ok, true);
+    assert.equal(rCfg.enabled, true);
+    assert.ok(rCfg.firewallCommand.includes('netsh advfirewall'));
+  } finally {
+    await srv1.close();
+  }
+
+  // F. 模拟服务重启：使用相同 dataDir 与真实局域网回环 IP 重启，验证 listen() 自动恢复局域网监听！
+  const realLan = detectLanIpv4Addresses().find((a) => !a.isVirtual) || detectLanIpv4Addresses()[0];
+  if (realLan?.ip) {
+    const srv2 = createPanWorkbenchServer({ dataDir });
+    const listened2 = await srv2.listen(0, '127.0.0.1');
+    try {
+      const rInfo2 = await (await fetch(`${listened2.url}/api/system/remote-access`)).json();
+      assert.equal(rInfo2.ok, true);
+      assert.equal(rInfo2.enabled, true);
+      assert.equal(rInfo2.lanListenerActive, true, '服务重启后必须自动恢复局域网辅助监听');
+      assert.equal(rInfo2.selfReachable, true, '重启后本机局域网自检探针必须可达');
+    } finally {
+      await srv2.close();
+    }
+  }
+  fs.rmSync(tmp, { recursive: true, force: true });
+});
+
+test('32. 阿里新主域 + 移动真SHA256与UTF-8截断 + 迅雷会话提示 + AI三槽模型隔离 + 无提取码文案 + 上传partial/100%与UC已存盘待实名 (#276)', async () => {
+  const tmp = makeTempDir('heyang-pan-prod276-');
+  const dataDir = path.join(tmp, 'data');
+
+  try {
+    // 1) 阿里云盘主域迁至 alipan.com（auth.alipan.com / api.alipan.com），免登录测活绝不再命中已断连的 aliyundrive.com
+    assert.equal(ALIYUN_DEFAULT_AUTH_BASE_URL, 'https://auth.alipan.com');
+    assert.equal(ALIYUN_DEFAULT_API_BASE_URL, 'https://api.alipan.com');
+    const seenAliUrls = [];
+    const aliProbe = await probeShareLinkMultiDisk('https://www.alipan.com/s/demo276ali', {
+      httpClient: async (u) => {
+        seenAliUrls.push(String(u));
+        return mockJsonRes({ share_name: '阿里新域测试包', file_count: 1, file_infos: [{ file_id: 'f1', name: 'a.pdf', size: 1024 }] });
+      },
+    });
+    assert.equal(aliProbe.alive, true);
+    assert.ok(seenAliUrls.length === 1 && seenAliUrls[0].startsWith('https://api.alipan.com/'));
+
+    // 2) 中国移动云盘：computeFileHashes/streamComputeSourceHashes 计算真实 64 位 SHA256；uploadLocalFile & uploadFromStreamSource 传 SHA256；超长中文名截断 <= 180 字节且保扩展名
+    const longChineseName = `${'全网精选高清剧集资料归档合集'.repeat(10)}.mp4`;
+    assert.ok(Buffer.byteLength(longChineseName, 'utf8') > 255);
+    const truncated = truncateNameByUtf8Bytes(longChineseName, 180);
+    assert.ok(Buffer.byteLength(truncated, 'utf8') <= 180, '截断后 UTF-8 字节数必须严格 <= 180');
+    assert.ok(truncated.endsWith('.mp4'), '截断后必须完整保留扩展名');
+
+    const samplePath = path.join(tmp, 'caiyun_sha256_sample.bin');
+    const sampleBuf = Buffer.from('HeyangPan-Caiyun-SHA256-Test-Payload-2026');
+    fs.writeFileSync(samplePath, sampleBuf);
+    const expectedSha256 = crypto.createHash('sha256').update(sampleBuf).digest('hex');
+    const localHashes = await computeFileHashes(samplePath);
+    assert.equal(localHashes.sha256, expectedSha256);
+    assert.equal(localHashes.sha256.length, 64);
+
+    const streamHashes = await streamComputeSourceHashes({
+      url: 'https://mock.src.local/file.bin',
+      httpClient: async () => ({ ok: true, status: 200, headers: { 'content-length': String(sampleBuf.length) }, body: sampleBuf }),
+    });
+    assert.equal(streamHashes.ok, true);
+    assert.equal(streamHashes.sha256, expectedSha256);
+
+    const capturedCaiyunCreates = [];
+    const caiyunClient = new CaiyunPanHttpProvider({
+      credential: { auth_token: 'Basic ZGVtbzpkZW1v', account: '13800000000' },
+      httpClient: async (url, init = {}) => {
+        const u = String(url);
+        if (u.includes('/hcy/file/list')) return mockJsonRes({ code: '0000', success: true, data: { items: [] } });
+        if (u.includes('/hcy/file/create')) {
+          const body = JSON.parse(String(init.body || '{}'));
+          capturedCaiyunCreates.push(body);
+          if (body.type === 'folder') return mockJsonRes({ code: '0000', success: true, data: { fileId: 'cy_dir_1' } });
+          return mockJsonRes({ code: '0000', success: true, data: { fileId: 'cy_file_1', rapidUpload: true } });
+        }
+        return mockJsonRes({ code: '0000', success: true, data: {} });
+      },
+    });
+    const cyDir = await caiyunClient.ensureDir({ parentFileId: '/', dirName: '长目录名称测试'.repeat(20) });
+    assert.equal(cyDir.ok, true);
+    const cyUp = await caiyunClient.uploadLocalFile({ localPath: samplePath, toParentFileId: cyDir.file_id, fileName: longChineseName });
+    assert.equal(cyUp.ok, true);
+    const cyStreamUp = await caiyunClient.uploadFromStreamSource({
+      fileName: longChineseName,
+      size: sampleBuf.length,
+      sha256: expectedSha256,
+      toParentFileId: cyDir.file_id,
+    });
+    assert.equal(cyStreamUp.ok, true);
+    assert.equal(cyStreamUp.transferMode, 'zero_disk_instant');
+
+    const folderCreate = capturedCaiyunCreates.find((b) => b.type === 'folder');
+    assert.ok(Buffer.byteLength(folderCreate.name, 'utf8') <= 180);
+    const fileCreates = capturedCaiyunCreates.filter((b) => b.type === 'file');
+    assert.equal(fileCreates.length, 2);
+    for (const fc of fileCreates) {
+      assert.equal(fc.contentHashAlgorithm, 'SHA256');
+      assert.equal(fc.contentHash, expectedSha256.toUpperCase(), '移动上传必须传真实 64 位大写 SHA256');
+      assert.ok(Buffer.byteLength(fc.name, 'utf8') <= 180);
+    }
+
+    // 3) 迅雷：合规复用浏览器捕获元数据，若服务端返回人机交互 url 绝不绕过并返回明确重扫提示，探活降级保活且暴露 writeWarning
+    const xlInitBodies = [];
+    const xlClient = new XunleiPanHttpProvider({
+      credential: {
+        access_token: 'demo_xl_276_tok',
+        expires_at_ms: Date.now() + 600000,
+        captcha_sign: '1.captured_browser_sign_demo',
+        captcha_timestamp: '1760000000000',
+        client_version: '1.50.0',
+        package_name: 'pan.xunlei.com',
+      },
+      httpClient: async (u, init = {}) => {
+        const s = String(u);
+        if (s.includes('/v1/shield/captcha/init')) {
+          xlInitBodies.push(JSON.parse(String(init.body || '{}')));
+          return mockJsonRes({ url: 'https://verify.xunlei.com/interactive-challenge' });
+        }
+        if (s.includes('/drive/v1/about')) {
+          return mockJsonRes({ error: 'captcha_invalid', error_code: 9 }, 400);
+        }
+        if (s.includes('/drive/v1/files')) {
+          return mockJsonRes({ files: [{ id: 'xl_f1', name: 'ok.txt', kind: 'drive#file', size: 12 }] });
+        }
+        return mockJsonRes({});
+      },
+    });
+    const xlProbe = await xlClient.checkAuthAndQuota();
+    assert.equal(xlProbe.ok, true);
+    assert.equal(xlProbe.quotaFallback, true);
+    assert.ok(xlProbe.writeWarning.includes('目录正常'));
+    assert.ok(xlInitBodies.length >= 1 && xlInitBodies[0].meta?.captcha_sign === '1.captured_browser_sign_demo');
+
+    // 4) HTTP 全链路测试：AI 三槽 availableModels 独立隔离 + POST /api/agent/test + 无提取码纯净文案 + 本地多盘上传 partial(progress=100) + localDeleteProtection + UC saved_no_share
+    const localUpFile = path.join(tmp, 'multi_disk_demo.pdf');
+    fs.writeFileSync(localUpFile, Buffer.alloc(2048, 0x42));
+
+    const srv = createPanWorkbenchServer({
+      dataDir,
+      httpClient: async (u) => {
+        const s = String(u);
+        if (s.startsWith('https://byok.demo.local/v1/models')) {
+          return mockJsonRes({ data: [{ id: 'byok-m1' }, { id: 'byok-m2' }, { id: 'byok-m3' }, { id: 'byok-m4' }] });
+        }
+        if (s.startsWith('http://127.0.0.1:3425/v1/models')) {
+          return mockJsonRes({ data: [{ id: 'gptfree-pool/gpt-6-luna' }] });
+        }
+        if (s.includes('/share/sharepage/token')) {
+          return mockJsonRes({ code: 0, data: { stoken: 'st_ok', title: '存活资料' } });
+        }
+        if (s.includes('/share/sharepage/detail')) {
+          return mockJsonRes({ code: 0, data: { share: { status: 1, title: '存活资料' }, list: [{ fid: 'f1', file_name: 'a.pdf', size: 100 }] }, metadata: { _total: 1 } });
+        }
+        return mockJsonRes({});
+      },
+      providerFactory: ({ account }) => {
+        if (account.provider === 'quark') {
+          return {
+            async checkAuthAndQuota() { return { ok: true, total_capacity: 5e12, use_capacity: 1e12, free_capacity: 4e12 }; },
+            async ensureDir() { return { ok: true, fid: 'q_dir_276' }; },
+            async uploadLocalFile() { return { ok: true, verified: true, fid: 'q_f_276', file_name: 'multi_disk_demo.pdf', size: 2048 }; },
+            async createShareLink() { return { ok: true, share_url: 'https://pan.quark.cn/s/clean276nopwd', passcode: '' }; },
+          };
+        }
+        if (account.provider === 'uc') {
+          return {
+            async checkAuthAndQuota() { return { ok: true, total_capacity: 2e12, use_capacity: 1e11, free_capacity: 1.9e12 }; },
+            async ensureDir() { return { ok: true, fid: 'uc_dir_276' }; },
+            async uploadLocalFile() { return { ok: true, verified: true, fid: 'uc_f_276', file_name: 'multi_disk_demo.pdf', remote_path: '/HeyangPan_Archive/multi_disk_demo.pdf', size: 2048 }; },
+            async createShareLink() { return { ok: false, code: 'UC_REAL_NAME_REQUIRED', message: '该 UC 网盘账号尚未完成实名认证，UC 官方禁止创建公开分享链' }; },
+          };
+        }
+        if (account.provider === 'baidu') {
+          return {
+            async checkAuthAndQuota() { return { ok: true, total: 5e12, used: 1e12, free: 4e12 }; },
+            async uploadLocalFile() { return { ok: false, code: 'MOCK_BAIDU_276_FAIL', message: '模拟百度目标临时失败' }; },
+          };
+        }
+        return null;
+      },
+    });
+    const { url } = await srv.listen(0, '127.0.0.1');
+    try {
+      // A. AI 三槽测试连通严格隔离（当前激活槽保持 magpie，单测 byok 不污染 magpie/heyangai）
+      const byokTest = await (
+        await fetch(`${url}/api/agent/test`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ providerPreset: 'byok', baseUrl: 'https://byok.demo.local/v1', apiKey: 'sk-demo-276-key' }),
+        })
+      ).json();
+      assert.equal(byokTest.ok, true);
+      assert.equal(byokTest.preset, 'byok');
+      assert.deepEqual(byokTest.models, ['byok-m1', 'byok-m2', 'byok-m3', 'byok-m4']);
+
+      const cfgAfterTest = (await (await fetch(`${url}/api/agent/config`)).json()).config;
+      assert.equal(cfgAfterTest.providerPreset, 'magpie', '按槽测 BYOK 绝不可篡改全局激活槽 magpie');
+      assert.deepEqual(cfgAfterTest.profiles.byok.availableModels, ['byok-m1', 'byok-m2', 'byok-m3', 'byok-m4']);
+      assert.equal(cfgAfterTest.profiles.byok.connected, true);
+      assert.deepEqual(cfgAfterTest.profiles.magpie.availableModels, [], 'BYOK 测出的模型绝不可串台到 magpie 槽');
+      assert.deepEqual(cfgAfterTest.availableModels, [], '顶层 availableModels 必须仅映射当前激活槽 magpie');
+      assert.deepEqual(cfgAfterTest.profiles.heyangai.availableModels, []);
+
+      // B. 多盘上传：夸克成功 + UC 已存盘待实名 + 百度失败 + 开启删源保护
+      srv.runtime.pool.createAccount({ provider: 'quark', name: '夸克276', credential: '__pus=q276' });
+      srv.runtime.pool.createAccount({ provider: 'uc', name: 'UC276未实名', credential: '__pus=uc276' });
+      srv.runtime.pool.createAccount({ provider: 'baidu', name: '百度276失败', credential: 'BDUSS=b276' });
+
+      const upRes = await (
+        await fetch(`${url}/api/ingest/upload`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            path: localUpFile,
+            title: '多盘实测样片',
+            targetProviders: ['quark', 'uc', 'baidu'],
+            deleteLocalAfterUpload: true,
+            stableSeconds: 0,
+          }),
+        })
+      ).json();
+      assert.equal(upRes.ok, true);
+
+      let doneTask = null;
+      for (let i = 0; i < 60; i++) {
+        const t = (await (await fetch(`${url}/api/tasks/${upRes.task.id}`)).json()).task;
+        if (['completed', 'partial', 'failed'].includes(t.status)) {
+          doneTask = t;
+          break;
+        }
+        await new Promise((r) => setTimeout(r, 30));
+      }
+      assert.equal(doneTask.status, 'partial', '夸克/UC成功且百度失败时应为 partial 部分成功');
+      assert.equal(doneTask.progress, 100, '终态任务进度必须推进至 100%');
+      assert.equal(doneTask.localDeleted, false);
+      assert.equal(doneTask.localDeleteProtection?.enabled, true);
+      assert.equal(doneTask.localDeleteProtection?.blocked, true);
+      assert.equal(doneTask.localDeleteProtection?.deleted, false);
+      assert.equal(fs.existsSync(localUpFile), true, '部分失败时本地源文件必须 100% 完好未删');
+      assert.equal(doneTask.perProvider.uc.savedNoShare, true);
+      assert.equal(doneTask.perProvider.uc.status, 'saved_no_share');
+
+      // C. 资料库验证：收录夸克存活链 + UC saved_no_share（带 remotePath），不计死链、不被误清理、文案零提取码字样
+      const libItems = (await (await fetch(`${url}/api/library`)).json()).items;
+      assert.equal(libItems.length, 1);
+      const item = libItems[0];
+      assert.equal(item.deadLinkCount, 0, 'UC saved_no_share 绝不可计入死链预警');
+      assert.equal(item.savedNoShareCount, 1);
+      const ucLink = item.links.find((l) => l.provider === 'uc');
+      assert.ok(ucLink);
+      assert.equal(ucLink.status, 'saved_no_share');
+      assert.equal(ucLink.savedNoShare, true);
+      assert.equal(ucLink.shareUrl, '');
+      assert.equal(ucLink.remotePath, '/HeyangPan_Archive/multi_disk_demo.pdf');
+
+      // 批量测活跳过 saved_no_share 不误判，一键清理不误删
+      const chk = await (await fetch(`${url}/api/library/check-all`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{}' })).json();
+      assert.equal(chk.ok, true);
+      assert.equal(chk.checkedCount, 1, '仅测有公开链接的夸克链，自动跳过 UC saved_no_share');
+      assert.equal(chk.skippedSavedNoShareCount, 1);
+      assert.equal(chk.deadCount, 0);
+
+      const cln = await (await fetch(`${url}/api/library/cleanup-dead`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ mode: 'delete_dead_items' }) })).json();
+      assert.equal(cln.removedItemsCount, 0, 'saved_no_share 绝不可被一键清理误删');
+
+      // 推广文案：无提取码链接绝不出现「提取码」「资料库未提供」，且跳过空链 UC
+      const promo = await (
+        await fetch(`${url}/api/library/promo-copy`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ itemIds: [item.id], platform: 'xiaohongshu' }),
+        })
+      ).json();
+      assert.equal(promo.ok, true);
+      assert.ok(promo.text.includes('https://pan.quark.cn/s/clean276nopwd'));
+      assert.equal(promo.text.includes('提取码'), false, '无提取码的夸克链接文案绝不允许出现「提取码」字样');
+      assert.equal(promo.text.includes('资料库未提供'), false);
+      assert.equal(promo.text.includes('UC'), false, 'saved_no_share 无公开链接项不应产生空链接行');
+
+      // list_library 工具省略空 passcode 并标 noPasscodeRequired: true
+      const listTool = srv.runtime.agent._tools.find((t) => t.name === 'list_library');
+      const toolOut = await listTool.execute({});
+      const toolQLink = toolOut.items[0].links.find((l) => l.provider === 'quark');
+      assert.equal('passcode' in toolQLink, false, '空提取码不应输出 passcode 字段诱导模型胡编');
+      assert.equal(toolQLink.noPasscodeRequired, true);
+    } finally {
+      await srv.close();
+    }
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test('33. 阿里proof_code与空Content-Type + 迅雷OSS V1直传/分片 + 移动现网getOutLink与错误码区分 + 夸克客户端UA + retry-failed增量补跑合并资料库 + Google私有rclone授权 (#282)', async () => {
+  const tmp = makeTempDir('heyang-pan-prod282-');
+  const dataDir = path.join(tmp, 'data');
+
+  try {
+    // 1) 阿里云盘：proof_code 计算、空 Content-Type 分片 PUT、Rapid proof needed 自动降级纯分片、自动绑定 resource_drive_id 建链
+    const aliSamplePath = path.join(tmp, 'ali_proof_demo.mp4');
+    const aliPayload = Buffer.from('0123456789ABCDEF_HeyangAliyunProofTest_2026');
+    fs.writeFileSync(aliSamplePath, aliPayload);
+
+    const expectedRange = computeAliyunProofRange('tok_ali_282', aliPayload.length);
+    const expectedProof = encodeAliyunProofCode(aliPayload.subarray(expectedRange.offset, expectedRange.offset + expectedRange.length));
+    assert.ok(expectedProof.length > 0);
+
+    const aliCreateBodies = [];
+    const aliPutHeaders = [];
+    let aliCreateCalls = 0;
+    const aliClient = new AliyunPanHttpProvider({
+      credential: { access_token: 'tok_ali_282', drive_id: 'backup_drive_old', expires_at_ms: Date.now() + 600000 },
+      httpClient: async (u, init = {}) => {
+        const s = String(u);
+        if (s.includes('user.alipan.com/v2/user/get')) {
+          return mockJsonRes({ default_drive_id: 'backup_drive_old', backup_drive_id: 'backup_drive_old', resource_drive_id: 'res_drive_888' });
+        }
+        if (s.includes('/adrive/v2/file/createWithFolders')) {
+          aliCreateCalls += 1;
+          const b = JSON.parse(String(init.body || '{}'));
+          aliCreateBodies.push(b);
+          if (aliCreateCalls === 1) {
+            return mockJsonRes({ code: 'InvalidRapidProof', message: 'Rapid proof needed' }, 400);
+          }
+          return mockJsonRes({ file_id: 'af_282', upload_id: 'au_282', part_info_list: [{ part_number: 1, upload_url: 'https://oss.ali.mock/part1' }] });
+        }
+        if (s === 'https://oss.ali.mock/part1') {
+          aliPutHeaders.push(init.headers || {});
+          return { ok: true, status: 200, headers: { etag: '"e1"' }, text: async () => '' };
+        }
+        if (s.includes('/v2/file/complete')) {
+          return mockJsonRes({ file_id: 'af_282', name: 'ali_proof_demo.mp4' });
+        }
+        if (s.includes('/adrive/v2/share_link/create')) {
+          const b = JSON.parse(String(init.body || '{}'));
+          assert.equal(b.drive_id, 'res_drive_888', '建链必须自动使用资源库 resource_drive_id');
+          return mockJsonRes({ share_id: 'aliSh282', share_url: 'https://www.alipan.com/s/aliSh282', share_pwd: '' });
+        }
+        return mockJsonRes({});
+      },
+    });
+    const aliUp = await aliClient.uploadLocalFile({ localPath: aliSamplePath, toParentFileId: 'root' });
+    assert.equal(aliUp.ok, true);
+    assert.equal(aliCreateBodies.length, 2, '首次 Rapid proof needed 应自动降级纯分片重试');
+    assert.equal(aliCreateBodies[0].proof_code, expectedProof);
+    assert.equal(aliCreateBodies[0].proof_version, 'v1');
+    assert.equal(aliCreateBodies[0].drive_id, 'res_drive_888');
+    assert.equal('content_hash' in aliCreateBodies[1], false, '降级纯分片请求不得再带 content_hash');
+    assert.equal('Content-Type' in aliPutHeaders[0], false, '阿里云盘 OSS 预签名 PUT 绝不能传 Content-Type 防止 403');
+    const aliSh = await aliClient.createShareLink({ fileIds: [aliUp.file_id], title: '阿里282' });
+    assert.equal(aliSh.ok, true);
+    assert.equal(aliSh.share_url, 'https://www.alipan.com/s/aliSh282');
+
+    // 2) 迅雷云盘：Aliyun OSS V1 HMAC-SHA1 签名直传（单 PUT + >10MB Multipart 三步分片）
+    const signedDemo = signAliyunOssV1Request({
+      method: 'PUT',
+      bucket: 'xdrive-bucket',
+      key: 'files/demo 282.mp4',
+      endpoint: 'up.xdrive.xunlei.com',
+      accessKeyId: 'STS.demoAk',
+      accessKeySecret: 'demoSecret',
+      securityToken: 'demoStsTok',
+      contentType: 'video/mp4',
+      date: 'Thu, 04 Dec 2026 12:00:00 GMT',
+    });
+    assert.equal(signedDemo.url, 'https://xdrive-bucket.up.xdrive.xunlei.com/files/demo%20282.mp4');
+    assert.ok(signedDemo.headers.Authorization.startsWith('OSS STS.demoAk:'));
+    assert.equal(signedDemo.headers['x-oss-security-token'], 'demoStsTok');
+
+    const xlOssCalls = [];
+    const xlClient = new XunleiPanHttpProvider({
+      credential: { access_token: 'xl_tok_282', expires_at_ms: Date.now() + 600000, captcha_token: 'cap_ok_282', captcha_expires_at_ms: Date.now() + 600000 },
+      httpClient: async (u, init = {}) => {
+        const s = String(u);
+        if (s.includes('/drive/v1/files')) {
+          return mockJsonRes({
+            file: { id: 'xl_f_282', phase: 'PHASE_TYPE_RUNNING' },
+            resumable: {
+              params: {
+                access_key_id: 'STS.xlKey',
+                access_key_secret: 'xlSec',
+                security_token: 'xlSts',
+                bucket: 'xl-bkt',
+                key: 'user/file282.bin',
+                endpoint: 'up.xdrive.xunlei.com',
+              },
+            },
+          });
+        }
+        if (s.startsWith('https://xl-bkt.up.xdrive.xunlei.com/user/file282.bin')) {
+          xlOssCalls.push({ method: init.method, url: s, auth: init.headers?.Authorization || '', sts: init.headers?.['x-oss-security-token'] || '' });
+          if (s.includes('?uploads')) return { ok: true, status: 200, headers: {}, text: async () => '<InitiateMultipartUploadResult><UploadId>up_mp_282</UploadId></InitiateMultipartUploadResult>' };
+          if (s.includes('partNumber=')) return { ok: true, status: 200, headers: { etag: '"etag_part"' }, text: async () => '' };
+          return { ok: true, status: 200, headers: { etag: '"etag_single"' }, text: async () => '' };
+        }
+        return mockJsonRes({});
+      },
+    });
+    const xlSmallUp = await xlClient.uploadLocalFile({ localPath: aliSamplePath, toParentId: '' });
+    assert.equal(xlSmallUp.ok, true);
+    assert.equal(xlOssCalls.length, 1);
+    assert.equal(xlOssCalls[0].method, 'PUT');
+    assert.ok(xlOssCalls[0].auth.startsWith('OSS STS.xlKey:'));
+
+    // >10MB 零落盘 Multipart 分片直传（11MB -> Initiate + 2 UploadPart + Complete = 4 次签名请求）
+    xlOssCalls.length = 0;
+    const xlBigUp = await xlClient.uploadFromStreamSource({
+      fileName: 'big_282.mp4',
+      size: 11 * 1024 * 1024,
+      sha1: 'a'.repeat(40),
+      toParentId: '',
+      readChunk: async (_offset, len) => Buffer.alloc(Math.min(len, 16)),
+    });
+    assert.equal(xlBigUp.ok, true);
+    assert.equal(xlBigUp.parts_count, 2);
+    assert.equal(xlOssCalls.length, 4);
+    assert.ok(xlOssCalls[0].url.endsWith('?uploads') && xlOssCalls[0].method === 'POST');
+    assert.ok(xlOssCalls[1].url.includes('partNumber=1&uploadId=up_mp_282'));
+    assert.ok(xlOssCalls[2].url.includes('partNumber=2&uploadId=up_mp_282'));
+    assert.ok(xlOssCalls[3].url.endsWith('?uploadId=up_mp_282') && xlOssCalls[3].method === 'POST');
+
+    // 3) 中国移动云盘：现网 getOutLink 建外链（自动识别 caIDLst/coIDLst）+ 实名/非实名错误码精准区分
+    const cyOutlinkPayloads = [];
+    let cyMode = 'ok';
+    const cyClient = new CaiyunPanHttpProvider({
+      credential: { auth_token: 'Basic ZGVtbzpkZW1v', account: '13800138000' },
+      httpClient: async (u, init = {}) => {
+        const s = String(u);
+        if (s.includes('/hcy/file/list')) return mockJsonRes({ code: '0000', success: true, data: { items: [{ fileId: 'cy_dir_282', name: '合集目录', type: 'folder', size: 0 }] } });
+        if (s.includes('/orchestration/personalCloud-rebuild/outlink/v1.0/getOutLink')) {
+          cyOutlinkPayloads.push(JSON.parse(String(init.body || '{}')));
+          if (cyMode === 'realname') {
+            return mockJsonRes({ result: { resultCode: '9999', resultDesc: '请先完成实名认证后再分享' } });
+          }
+          if (cyMode === 'other_err') {
+            return mockJsonRes({ result: { resultCode: '8001', resultDesc: '当前文件类型暂不支持生成外链' } });
+          }
+          return mockJsonRes({
+            result: { resultCode: '0', resultDesc: '' },
+            getOutLinkRes: {
+              getOutLinkResSet: [{ objID: 'cy_dir_282', passwd: 'ab12', linkID: 'lnk282caiyun0', linkUrl: 'https://yun.139.com/shareweb/#/w/i/lnk282caiyun0' }],
+            },
+          });
+        }
+        return mockJsonRes({ code: '0000', success: true, data: {} });
+      },
+    });
+    await cyClient.listDir({ parentFileId: '/' }); // 登记 cy_dir_282 为文件夹
+    const cyShareOk = await cyClient.createShareLink({ fileIds: ['cy_dir_282'], title: '合集目录' });
+    assert.equal(cyShareOk.ok, true);
+    assert.equal(cyShareOk.share_url, 'https://yun.139.com/shareweb/#/w/i/lnk282caiyun0');
+    assert.equal(cyShareOk.passcode, 'ab12');
+    assert.deepEqual(cyOutlinkPayloads[0].getOutLinkReq.caIDLst, ['cy_dir_282']);
+    assert.deepEqual(cyOutlinkPayloads[0].getOutLinkReq.coIDLst, []);
+
+    cyMode = 'realname';
+    const cyRealErr = await cyClient.createShareLink({ fileIds: ['cy_file_x'], isDir: false });
+    assert.equal(cyRealErr.ok, false);
+    assert.equal(cyRealErr.code, 'CAIYUN_REAL_NAME_REQUIRED');
+
+    cyMode = 'other_err';
+    const cyOtherErr = await cyClient.createShareLink({ fileIds: ['cy_file_x'], isDir: false });
+    assert.equal(cyOtherErr.ok, false);
+    assert.equal(cyOtherErr.code, 'CAIYUN_SHARE_FAILED');
+    assert.ok(cyOtherErr.message.includes('暂不支持'));
+
+    // 4) 夸克下载：验证使用官方桌面客户端 UA 及 download file size limit 友好中文提示
+    let quarkDlUa = '';
+    const qClientOk = new QuarkPanHttpProvider({
+      cookie: '__pus=demo_q_282',
+      httpClient: async (_u, init = {}) => {
+        quarkDlUa = init.headers?.['User-Agent'] || '';
+        return mockJsonRes({ code: 0, data: [{ fid: 'qf1', download_url: 'https://dl.quark.mock/f1', size: 100 }] });
+      },
+    });
+    const qDl = await qClientOk.getDownloadUrl('qf1');
+    assert.equal(qDl.ok, true);
+    assert.equal(quarkDlUa, QUARK_CLIENT_DOWNLOAD_UA);
+    assert.equal(qDl.headers['User-Agent'], QUARK_CLIENT_DOWNLOAD_UA);
+
+    const qClientLimit = new QuarkPanHttpProvider({
+      cookie: '__pus=demo_q_282',
+      httpClient: async () => mockJsonRes({ code: 41008, message: 'download file size limit[1073741824]' }),
+    });
+    const qLimitRes = await qClientLimit.getDownloadUrl('qf_huge');
+    assert.equal(qLimitRes.ok, false);
+    assert.equal(qLimitRes.code, 'QUARK_DOWNLOAD_SIZE_LIMIT');
+    assert.ok(qLimitRes.message.includes('超大单文件直链导出有体积限制'));
+
+    // 5) POST /api/tasks/:id/retry-failed（仅补失败盘 + 合并回原资料库条目绝不重复建卡）+ Google 私有 rclone 探测与授权闭环
+    const parsedOut = parseRcloneAuthorizeOutput(
+      'Notice: If your browser does not open automatically go to the following link: http://127.0.0.1:53682/auth?state=abc\nPaste the following into your remote machine --->\n{"access_token":"at_demo","refresh_token":"rt_demo","expiry":"2026-12-05T00:00:00Z"}\n<---End paste'
+    );
+    assert.equal(parsedOut.authUrl, 'http://127.0.0.1:53682/auth?state=abc');
+    assert.ok(parsedOut.tokenJson.includes('"refresh_token":"rt_demo"'));
+
+    // 准备工坊私有目录 data/bin/rclone(.exe) 模拟占位文件验证优先私有探测
+    const privBin = path.join(dataDir, 'bin', process.platform === 'win32' ? 'rclone.exe' : 'rclone');
+    fs.mkdirSync(path.dirname(privBin), { recursive: true });
+    fs.writeFileSync(privBin, 'mock-bin');
+
+    const uploadCallCounts = { quark: 0, aliyun: 0, caiyun: 0 };
+    let failAliyunOnce = true;
+
+    const srv = createPanWorkbenchServer({
+      dataDir,
+      execFileFn: async (bin, args = []) => {
+        if (args[0] === 'version' && String(bin) === privBin) {
+          return { stdout: 'rclone v1.69.1\n- os/version: windows\n', stderr: '' };
+        }
+        if (args.includes('listremotes')) {
+          return { stdout: 'heyang_gdrive:\n', stderr: '' };
+        }
+        if (args.includes('about')) {
+          return { stdout: JSON.stringify({ total: 15 * 1024 ** 3, used: 1 * 1024 ** 3, free: 14 * 1024 ** 3 }), stderr: '' };
+        }
+        throw new Error(`mock execFile not found: ${bin}`);
+      },
+      spawnFn: (_bin, args = []) => {
+        const child = new EventEmitter();
+        child.stdout = new EventEmitter();
+        child.stderr = new EventEmitter();
+        child.killed = false;
+        child.kill = () => { child.killed = true; };
+        if (args[0] === 'authorize' && args[1] === 'drive') {
+          setTimeout(() => {
+            child.stderr.emit('data', 'Go to: http://127.0.0.1:53682/auth?state=demo282\n');
+            setTimeout(() => {
+              child.stdout.emit('data', '--->\n{"access_token":"demo_gd_at","refresh_token":"demo_gd_rt"}\n<---End paste\n');
+              child.emit('close', 0);
+            }, 30);
+          }, 15);
+        }
+        return child;
+      },
+      providerFactory: ({ account }) => {
+        if (account.provider === 'quark') {
+          return {
+            async checkAuthAndQuota() { return { ok: true, total_capacity: 5e12, use_capacity: 1e12, free_capacity: 4e12 }; },
+            async ensureDir() { return { ok: true, fid: 'qd_282' }; },
+            async uploadLocalFile() {
+              uploadCallCounts.quark += 1;
+              return { ok: true, verified: true, fid: 'qf_282', file_name: 'ali_proof_demo.mp4', size: aliPayload.length };
+            },
+            async createShareLink() { return { ok: true, share_url: 'https://pan.quark.cn/s/q282ok', passcode: '' }; },
+          };
+        }
+        if (account.provider === 'aliyun') {
+          return {
+            async checkAuthAndQuota() { return { ok: true, total_capacity: 105e9, use_capacity: 0, free_capacity: 105e9 }; },
+            async ensureDir() { return { ok: true, file_id: 'ad_282' }; },
+            async uploadLocalFile() {
+              uploadCallCounts.aliyun += 1;
+              if (failAliyunOnce) {
+                return { ok: false, code: 'UPLOAD_PART_FAILED', message: '模拟阿里首轮失败' };
+              }
+              return { ok: true, verified: true, file_id: 'af_282_retry', fid: 'af_282_retry', file_name: 'ali_proof_demo.mp4', size: aliPayload.length };
+            },
+            async createShareLink() { return { ok: true, share_url: 'https://www.alipan.com/s/ali282retry', passcode: '' }; },
+          };
+        }
+        if (account.provider === 'caiyun') {
+          return {
+            async checkAuthAndQuota() { return { ok: true, total_capacity: 10e9, use_capacity: 1e9, free_capacity: 9e9 }; },
+            async ensureDir() { return { ok: true, file_id: 'cd_282' }; },
+            async uploadLocalFile() {
+              uploadCallCounts.caiyun += 1;
+              return { ok: true, verified: true, file_id: 'cf_282', fid: 'cf_282', remote_path: '/HeyangPan_Archive/ali_proof_demo.mp4', file_name: 'ali_proof_demo.mp4', size: aliPayload.length };
+            },
+            async createShareLink() { return { ok: false, code: 'CAIYUN_SHARE_FAILED', message: '文件格式暂不支持分享' }; },
+          };
+        }
+        return null;
+      },
+    });
+    const { url } = await srv.listen(0, '127.0.0.1');
+    try {
+      // A. Google 私有 rclone 探测 + 非 loopback 403 + 一键授权闭环落盘 data/rclone-heyang.conf 与加密入池
+      const envSt = await (await fetch(`${url}/api/pool/google-rclone/status`)).json();
+      assert.equal(envSt.ok, true);
+      assert.equal(envSt.installed, true);
+      assert.equal(envSt.source, 'private');
+      assert.equal(envSt.version, 'v1.69.1');
+
+      const deniedNonLocal = await fetch(`${url}/api/pool/google-rclone/authorize`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'X-Forwarded-For': '203.0.113.99' },
+        body: '{}',
+      });
+      assert.equal(deniedNonLocal.status, 403);
+
+      const authStart = await (
+        await fetch(`${url}/api/pool/google-rclone/authorize`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ accountName: '我的谷歌冷备', baseDir: 'HeyangPan_ColdBackup' }),
+        })
+      ).json();
+      assert.equal(authStart.ok, true);
+      assert.ok(authStart.sessionId);
+
+      let authFinal = authStart;
+      for (let i = 0; i < 30 && authFinal.status !== 'succeeded'; i++) {
+        await new Promise((r) => setTimeout(r, 30));
+        authFinal = await (await fetch(`${url}/api/pool/google-rclone/status?sessionId=${encodeURIComponent(authStart.sessionId)}`)).json();
+      }
+      assert.equal(authFinal.status, 'succeeded');
+      assert.equal(authFinal.completed, true);
+      assert.ok(authFinal.account?.id);
+      const confPath = path.join(dataDir, 'rclone-heyang.conf');
+      assert.equal(fs.existsSync(confPath), true, '授权完成后必须写入隔离配置 data/rclone-heyang.conf');
+      const confContent = fs.readFileSync(confPath, 'utf8');
+      assert.ok(confContent.includes('[heyang_gdrive]') && confContent.includes('type = drive') && confContent.includes('demo_gd_rt'));
+
+      // B. 本地多盘上传（夸克成功、移动非实名建链失败、阿里首轮失败）-> 验证非实名诚实提示 + POST /api/tasks/:id/retry-failed 仅补跑阿里并合并回原资料库条目！
+      srv.runtime.pool.createAccount({ provider: 'quark', name: '夸克282', credential: '__pus=q282' });
+      srv.runtime.pool.createAccount({ provider: 'aliyun', name: '阿里282', credential: { refresh_token: 'rt_a282' } });
+      srv.runtime.pool.createAccount({ provider: 'caiyun', name: '移动282', credential: { auth_token: 'Basic Y3kyODI=' } });
+
+      const firstUp = await (
+        await fetch(`${url}/api/ingest/upload`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ path: aliSamplePath, title: '三盘增量补跑样片', targetProviders: ['quark', 'aliyun', 'caiyun'], stableSeconds: 0 }),
+        })
+      ).json();
+      let t1 = null;
+      for (let i = 0; i < 60; i++) {
+        const cur = (await (await fetch(`${url}/api/tasks/${firstUp.task.id}`)).json()).task;
+        if (['completed', 'partial', 'failed'].includes(cur.status)) { t1 = cur; break; }
+        await new Promise((r) => setTimeout(r, 25));
+      }
+      assert.equal(t1.status, 'partial');
+      assert.equal(t1.perProvider.quark.ok, true);
+      assert.equal(t1.perProvider.aliyun.ok, false);
+      assert.equal(t1.perProvider.caiyun.ok, true);
+      assert.equal(t1.perProvider.caiyun.savedNoShare, true);
+      assert.equal(t1.perProvider.caiyun.needRealName, false);
+      assert.ok(t1.perProvider.caiyun.message.includes('建链失败：文件格式暂不支持分享'), '移动非实名建链失败绝不可误报为待实名');
+      assert.equal(uploadCallCounts.quark, 1);
+      assert.equal(uploadCallCounts.aliyun, 1);
+      assert.equal(uploadCallCounts.caiyun, 1);
+
+      const libBefore = (await (await fetch(`${url}/api/library`)).json()).items;
+      assert.equal(libBefore.length, 1);
+      const origLibId = libBefore[0].id;
+
+      // 发起仅补失败盘 POST /api/tasks/:id/retry-failed（此时修复阿里失败开关）
+      failAliyunOnce = false;
+      const rfRes = await (
+        await fetch(`${url}/api/pan-workbench/tasks/${encodeURIComponent(t1.id)}/retry-failed`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: '{}',
+        })
+      ).json();
+      assert.equal(rfRes.ok, true);
+      assert.deepEqual(rfRes.failedProviders, ['aliyun']);
+      assert.equal(rfRes.mergeIntoLibraryItemId, origLibId);
+
+      let t2 = null;
+      for (let i = 0; i < 60; i++) {
+        const cur = (await (await fetch(`${url}/api/tasks/${rfRes.task.id}`)).json()).task;
+        if (['completed', 'partial', 'failed'].includes(cur.status)) { t2 = cur; break; }
+        await new Promise((r) => setTimeout(r, 25));
+      }
+      assert.equal(t2.status, 'completed', '仅补跑阿里成功后合并终态应升级为 completed');
+      assert.equal(t2.perProvider.quark.ok, true, '先前成功的夸克回执必须保留');
+      assert.equal(t2.perProvider.aliyun.ok, true, '补跑的阿里现已成功');
+      assert.equal(t2.perProvider.caiyun.ok, true, '先前成功的移动回执必须保留');
+      assert.equal(uploadCallCounts.quark, 1, '绝不可重复上传已经成功的夸克！');
+      assert.equal(uploadCallCounts.caiyun, 1, '绝不可重复上传已经成功的移动！');
+      assert.equal(uploadCallCounts.aliyun, 2, '仅补跑失败的阿里 1 次');
+
+      // 资料库校验：依然只有 1 张资料卡，且夸克 + 阿里链接已完美聚合在同一条目中！
+      const libAfter = (await (await fetch(`${url}/api/library`)).json()).items;
+      assert.equal(libAfter.length, 1, '补跑后绝不可创建重复的资料库条目');
+      assert.equal(libAfter[0].id, origLibId);
+      assert.ok(libAfter[0].links.some((l) => l.provider === 'quark' && l.shareUrl === 'https://pan.quark.cn/s/q282ok'));
+      assert.ok(libAfter[0].links.some((l) => l.provider === 'aliyun' && l.shareUrl === 'https://www.alipan.com/s/ali282retry'));
+
+      // 对已经全部成功的 t2 再次调 retry-failed 应返回 400 NO_FAILED_PROVIDERS
+      const noFailResp = await fetch(`${url}/api/tasks/${encodeURIComponent(t2.id)}/retry-failed`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{}' });
+      assert.equal(noFailResp.status, 400);
+      const noFailJson = await noFailResp.json();
+      assert.equal(noFailJson.code, 'NO_FAILED_PROVIDERS');
+    } finally {
+      await srv.close();
+    }
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test('34. 小白2步个人资源站 custom_html：GBK自动识别与编码查询 + 无规则两层详情页提链 + 本机CDP一键加密Cookie与防SSRF/非回环403 (#286)', async () => {
+  const tmp = makeTempDir('heyang-pan-html286-');
+  const dataDir = path.join(tmp, 'data');
+
+  // 辅助函数：将任意中文 HTML 精确编码为真实 GBK 字节 Buffer（利用本模块原生零依赖编码器，绝不依赖第三方包）
+  const toGbkBuffer = (str) => {
+    const pct = encodeKeywordForCharset(str, 'gbk');
+    const bytes = [];
+    for (let i = 0; i < pct.length; i += 1) {
+      if (pct[i] === '%' && i + 2 < pct.length) {
+        bytes.push(Number.parseInt(pct.slice(i + 1, i + 3), 16));
+        i += 2;
+      } else {
+        bytes.push(pct.charCodeAt(i));
+      }
+    }
+    return Buffer.from(bytes);
+  };
+
+  // 1) 纯函数验证：GBK 编解码、URL 模板推导、SSRF 防护、站点 Cookie 域过滤
+  const gbkKwEnc = encodeKeywordForCharset('课件', 'gbk');
+  assert.equal(gbkKwEnc.toUpperCase(), '%BF%CE%BC%FE', '中文「课件」的 GBK URL 编码必须精确为 %BF%CE%BC%FE');
+  const gbkRoundTrip = decodeHtmlBuffer(toGbkBuffer('<meta charset="gbk"><title>测试中文</title>'), 'text/html');
+  assert.equal(gbkRoundTrip.charset, 'gbk');
+  assert.ok(gbkRoundTrip.text.includes('测试中文'), 'GBK 字节必须无乱码还原');
+
+  const infGbk = inferSearchUrlTemplate(`https://site.example.test/search.asp?type=1&keyword=${gbkKwEnc}&sort=new`, '课件');
+  assert.equal(infGbk.ok, true);
+  assert.equal(infGbk.template, 'https://site.example.test/search.asp?type=1&keyword={keyword}&sort=new');
+  assert.equal(infGbk.detectedCharset, 'gbk');
+
+  const infUtf8 = inferSearchUrlTemplate(`https://site.example.test/s?q=${encodeURIComponent('课件')}`, '课件');
+  assert.equal(infUtf8.ok, true);
+  assert.equal(infUtf8.template, 'https://site.example.test/s?q={keyword}');
+  assert.equal(infUtf8.detectedCharset, 'utf-8');
+
+  const infAutoParam = inferSearchUrlTemplate(`https://site.example.test/search.asp?keyword=${gbkKwEnc}`);
+  assert.equal(infAutoParam.ok, true);
+  assert.equal(infAutoParam.template, 'https://site.example.test/search.asp?keyword={keyword}');
+  assert.equal(infAutoParam.detectedCharset, 'gbk');
+
+  const infHome = inferSearchUrlTemplate('https://site.example.test/');
+  assert.equal(infHome.ok, false);
+  assert.equal(infHome.isHomepageLike, true);
+
+  // SSRF 防护验证：公网源绝不可钻取 127.0.0.1 / 192.168.x 私网地址，也必须过滤登录/分页/静态资源
+  const ssrfHtml = `
+    <a href="http://127.0.0.1:43120/api/health">内网探测课件</a>
+    <a href="http://192.168.1.1/admin">路由器课件</a>
+    <a href="https://other.example.org/detail/1.html">外站课件</a>
+    <a href="/login.asp">登录</a>
+    <a href="/search.asp?page=2">下一页</a>
+    <a href="/assets/style.css">课件样式</a>
+    <a href="/detail.asp?id=88">Python 自动化全套课件合集</a>
+  `;
+  const safeDetails = extractCandidateDetailUrls(ssrfHtml, 'https://site.example.test/search.asp?keyword=Python', 'Python', 8);
+  assert.equal(safeDetails.length, 1);
+  assert.equal(safeDetails[0].url, 'https://site.example.test/detail.asp?id=88');
+
+  const filteredSiteCookies = extractCustomSiteCookies({
+    cookies: [
+      { name: 'vip_sess', value: 'secret_member_cookie_286', domain: '.site.example.test', httpOnly: true },
+      { name: 'other_dom', value: 'should_ignore', domain: '.unrelated.example.org', httpOnly: false },
+    ],
+    targetHosts: ['www.site.example.test'],
+  });
+  assert.equal(filteredSiteCookies.cookieCount, 1);
+  assert.equal(filteredSiteCookies.cookieHeader, 'vip_sess=secret_member_cookie_286');
+
+  // 2) 启动真实本地 Mock GBK 传统资源站 HTTP Server（首页搜索框 + GBK 列表页 + 需会员 Cookie 的详情页）
+  const SECRET_COOKIE_VALUE = 'secret_member_cookie_286_xyz';
+  const receivedSearchUrls = [];
+  const receivedDetailCookies = [];
+  const mockSiteServer = http.createServer((req, res) => {
+    const rawUrl = String(req.url || '/');
+    const cookieHdr = String(req.headers.cookie || '');
+
+    if (rawUrl === '/' || rawUrl === '/index.asp') {
+      const html = `<!doctype html><html><head><meta http-equiv="Content-Type" content="text/html; charset=gb2312"><title>经典学习资料小站 - 首页</title></head><body>
+        <h1>经典学习资料小站</h1>
+        <form action="/search.asp" method="get" accept-charset="gbk">
+          <input type="text" name="keyword" placeholder="输入关键词搜索资源" />
+          <input type="hidden" name="cat" value="all" />
+          <input type="submit" value="搜索" />
+        </form>
+      </body></html>`;
+      res.writeHead(200, { 'Content-Type': 'text/html; charset=gbk' });
+      res.end(toGbkBuffer(html));
+      return;
+    }
+
+    if (rawUrl.startsWith('/search.asp')) {
+      receivedSearchUrls.push(rawUrl);
+      const isGbkQuery = rawUrl.toUpperCase().includes('%BF%CE%BC%FE') || rawUrl.toLowerCase().includes('python');
+      const listHtml = isGbkQuery
+        ? `<!doctype html><html><head><meta charset="gbk"><title>搜索结果 - 经典学习资料小站</title></head><body>
+            <nav><a href="/">首页</a><a href="/login.asp">登录</a><a href="/logout.asp">退出</a></nav>
+            <div class="results">
+              <ul>
+                <li><a href="/detail.asp?id=101">Python 自动化全套课件高清版</a></li>
+                <li><a href="/detail.asp?id=102">数据分析进阶实战课件大礼包</a></li>
+                <li><a href="/search.asp?keyword=%BF%CE%BC%FE&page=2">下一页</a></li>
+                <li><a href="/static/app.js">脚本</a></li>
+              </ul>
+            </div>
+          </body></html>`
+        : `<!doctype html><html><head><meta charset="gbk"><title>搜索结果 - 经典学习资料小站</title></head><body><p>未找到匹配结果</p></body></html>`;
+      res.writeHead(200, { 'Content-Type': 'text/html; charset=gbk' });
+      res.end(toGbkBuffer(listHtml));
+      return;
+    }
+
+    if (rawUrl.startsWith('/detail.asp?id=101')) {
+      receivedDetailCookies.push(cookieHdr);
+      const authed = cookieHdr.includes(`vip_sess=${SECRET_COOKIE_VALUE}`);
+      const detailHtml = authed
+        ? `<!doctype html><html><head><meta charset="gbk"><title>Python 自动化全套课件高清版 - 经典学习资料小站</title></head><body>
+            <h1>Python 自动化全套课件高清版</h1>
+            <div class="content">
+              <p>夸克网盘：<a href="https://pan.quark.cn/s/gbk286quark">点击下载</a> 提取码：qk86</p>
+              <p>百度网盘：https://pan.baidu.com/s/1gbk286baidu 密码：bd86</p>
+            </div>
+          </body></html>`
+        : `<!doctype html><html><head><meta charset="gbk"><title>Python 自动化全套课件高清版</title></head><body>
+            <h1>Python 自动化全套课件高清版</h1>
+            <p>本资源网盘地址仅限会员可见，请先登录查看！</p>
+          </body></html>`;
+      res.writeHead(200, { 'Content-Type': 'text/html; charset=gbk' });
+      res.end(toGbkBuffer(detailHtml));
+      return;
+    }
+
+    if (rawUrl.startsWith('/detail.asp?id=102')) {
+      receivedDetailCookies.push(cookieHdr);
+      const authed = cookieHdr.includes(`vip_sess=${SECRET_COOKIE_VALUE}`);
+      const detailHtml = authed
+        ? `<!doctype html><html><head><meta charset="gbk"><title>数据分析进阶实战课件大礼包</title></head><body>
+            <h1>数据分析进阶实战课件大礼包</h1>
+            <p>UC网盘链接：https://drive.uc.cn/s/gbk286uc 提取码: uc86</p>
+          </body></html>`
+        : `<!doctype html><html><head><meta charset="gbk"><title>数据分析进阶实战课件大礼包</title></head><body><p>请先登录会员后查看下载链接</p></body></html>`;
+      res.writeHead(200, { 'Content-Type': 'text/html; charset=gbk' });
+      res.end(toGbkBuffer(detailHtml));
+      return;
+    }
+
+    res.writeHead(404, { 'Content-Type': 'text/plain; charset=utf-8' });
+    res.end('Not Found');
+  });
+
+  await new Promise((resolve) => mockSiteServer.listen(0, '127.0.0.1', resolve));
+  const mockSitePort = mockSiteServer.address().port;
+  const mockSiteOrigin = `http://127.0.0.1:${mockSitePort}`;
+
+  let mockBrowserKilled = false;
+  const srv = createPanWorkbenchServer({
+    dataDir,
+    detectBrowserFn: () => ({ available: true, kind: 'edge', name: 'Mock Edge', executablePath: 'mock-edge' }),
+    findPortFn: async () => 59286,
+    browserSpawnFn: () => {
+      const ee = new EventEmitter();
+      ee.pid = 42860;
+      ee.kill = () => {
+        mockBrowserKilled = true;
+        ee.emit('exit', 0);
+      };
+      return ee;
+    },
+    cdpReaderFn: async ({ siteUrl }) => ({
+      ready: true,
+      pageUrl: `${mockSiteOrigin}/member/home`,
+      cookies: [
+        { name: 'vip_sess', value: SECRET_COOKIE_VALUE, domain: '127.0.0.1', httpOnly: true },
+        { name: 'uid', value: 'u286', domain: '127.0.0.1', httpOnly: false },
+        { name: 'unrelated', value: 'ignore_me', domain: 'other.example.org', httpOnly: false },
+      ],
+      siteUrl,
+    }),
+  });
+
+  const { url } = await srv.listen(0, '127.0.0.1');
+  try {
+    // 3) 首页自动探测：识别 GBK、自动从 <form> 生成搜索模板、未带 Cookie 给出 needsLoginHint
+    const detectHome = await (
+      await fetch(`${url}/api/sources/detect-html`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ url: `${mockSiteOrigin}/`, sampleKeyword: '课件' }),
+      })
+    ).json();
+    assert.equal(detectHome.ok, true);
+    assert.equal(detectHome.charset, 'gbk', '必须自动识别 GBK 编码');
+    assert.equal(detectHome.title, '经典学习资料小站');
+    assert.equal(detectHome.matchedBy, 'html_form');
+    assert.equal(detectHome.searchUrlTemplate, `${mockSiteOrigin}/search.asp?cat=all&keyword={keyword}`);
+    assert.equal(detectHome.sampleCount, 0, '未带会员 Cookie 时详情页仅返回登录提示');
+    assert.equal(detectHome.needsLoginHint, true, '未带 Cookie 应友好提示需要登录可见');
+
+    // 4) 非回环 / 服务器模式调用通用网站 CDP 一键登录必须被 403 LOOPBACK_ONLY 拦截
+    const serverModeRuntime = createPanWorkbenchRuntime({
+      dataDir: path.join(tmp, 'srv-mode-data'),
+      deployMode: 'server',
+      accessToken: 'tok-286-guard',
+    });
+    try {
+      const blockedRes = await handlePanWorkbenchRequest(
+        new Request('http://127.0.0.1/api/sources/site-login/start', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json', Authorization: 'Bearer tok-286-guard' },
+          body: JSON.stringify({ siteUrl: mockSiteOrigin }),
+        }),
+        { runtime: serverModeRuntime, isLoopback: false }
+      );
+      assert.equal(blockedRes.status, 403);
+      const blockedJson = await blockedRes.json();
+      assert.equal(blockedJson.code, 'LOOPBACK_ONLY');
+    } finally {
+      serverModeRuntime.close();
+    }
+
+    // 5) 通用网站本机 CDP 一键辅助提取 Cookie（全链路零明文泄露 + 自动关窗清临时目录）
+    const startLogin = await (
+      await fetch(`${url}/api/pan-workbench/sources/site-login/start`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ siteUrl: mockSiteOrigin, name: '经典学习资料小站' }),
+      })
+    ).json();
+    assert.equal(startLogin.ok, true);
+    assert.ok(startLogin.sessionId);
+    assert.equal(startLogin.status, 'waiting_login');
+
+    const pollLogin = await (
+      await fetch(`${url}/api/sources/site-login/${encodeURIComponent(startLogin.sessionId)}`)
+    ).json();
+    assert.equal(pollLogin.ok, true);
+    assert.equal(pollLogin.status, 'waiting_login');
+    assert.equal(pollLogin.hasCookie, false);
+
+    const extracted = await (
+      await fetch(`${url}/api/sources/site-login/${encodeURIComponent(startLogin.sessionId)}/extract`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: '{}',
+      })
+    ).json();
+    assert.equal(extracted.ok, true, `extract 失败: ${JSON.stringify(extracted)}`);
+    assert.equal(extracted.status, 'captured');
+    assert.equal(extracted.hasCookie, true);
+    assert.equal(extracted.cookieCount, 2);
+    assert.equal(extracted.profileCleaned, true);
+    assert.equal(mockBrowserKilled, true, '提取完成后必须自动关闭临时浏览器');
+    assert.equal(JSON.stringify(extracted).includes(SECRET_COOKIE_VALUE), false, 'extract 接口绝不可回传明文 Cookie');
+
+    // 6) 带上 siteLoginSessionId 再做一次 detect-html（不消费会话），立刻试拉出 3 条真实网盘样本
+    const detectAuthed = await (
+      await fetch(`${url}/api/sources/detect-html`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          url: `${mockSiteOrigin}/search.asp?cat=all&keyword=${gbkKwEnc}`,
+          sampleKeyword: '课件',
+          siteLoginSessionId: startLogin.sessionId,
+        }),
+      })
+    ).json();
+    assert.equal(detectAuthed.ok, true);
+    assert.equal(detectAuthed.charset, 'gbk');
+    assert.equal(detectAuthed.hasCookie, true);
+    assert.equal(detectAuthed.sampleCount, 3, '带上本机捕获登录态后必须从详情页提取到夸克+百度+UC 共 3 条样本');
+    assert.equal(JSON.stringify(detectAuthed).includes(SECRET_COOKIE_VALUE), false);
+
+    // 7) 创建 custom_html 源并凭 siteLoginSessionId 原子加密落库（验证明文零回传 + SQLite 存密文）
+    const createdSrc = await (
+      await fetch(`${url}/api/sources`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          name: '经典学习资料小站',
+          type: 'custom_html',
+          searchUrlTemplate: detectAuthed.searchUrlTemplate,
+          siteUrl: mockSiteOrigin,
+          sampleKeyword: '课件',
+          charset: 'auto', // 故意选 auto，验证运行时自动探测 GBK 编码重查！
+          followDetailPages: true,
+          siteLoginSessionId: startLogin.sessionId,
+        }),
+      })
+    ).json();
+    assert.equal(createdSrc.ok, true);
+    assert.equal(createdSrc.source.type, 'custom_html');
+    assert.equal(createdSrc.source.hasCookie, true);
+    assert.ok(createdSrc.source.cookieHint);
+    assert.equal(JSON.stringify(createdSrc).includes(SECRET_COOKIE_VALUE), false, '创建源响应绝不可包含明文 Cookie');
+    assert.equal(JSON.stringify(createdSrc).includes('cookieEnc'), false, '创建源响应绝不可暴露密文字段 cookieEnc');
+
+    // 验证 SQLite 原始表记录为 AES-256-GCM 密文而非明文
+    const dbRow = srv.runtime.db.db.prepare('SELECT mapping_json, headers_json FROM search_sources WHERE id = ?').get(createdSrc.source.id);
+    assert.equal(dbRow.mapping_json.includes(SECRET_COOKIE_VALUE), false, 'SQLite mapping_json 绝不可存明文 Cookie');
+    assert.equal(dbRow.headers_json.includes(SECRET_COOKIE_VALUE), false, 'SQLite headers_json 绝不可存明文 Cookie');
+    assert.ok(JSON.parse(dbRow.mapping_json).cookieEnc, 'SQLite mapping_json 必须存有加密 cookieEnc');
+
+    // 编辑源但不传 cookie，确保原有本机加密登录态完好保留
+    const patchedSrc = await (
+      await fetch(`${url}/api/sources/${encodeURIComponent(createdSrc.source.id)}`, {
+        method: 'PATCH',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ name: '经典学习资料小站（VIP）' }),
+      })
+    ).json();
+    assert.equal(patchedSrc.ok, true);
+    assert.equal(patchedSrc.source.hasCookie, true, '编辑源留空 Cookie 时必须保留原加密登录态');
+
+    // 8) 真实并发搜盘 POST /api/discover/search：charset=auto 自动探测 GBK -> 用 GBK 编码查中文「课件」-> 钻取 2 个需 Cookie 详情页提全 3 条网盘链与提取码！
+    receivedSearchUrls.length = 0;
+    receivedDetailCookies.length = 0;
+    const searchRes = await (
+      await fetch(`${url}/api/discover/search`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ query: '课件', prioritizeLibrary: false }),
+      })
+    ).json();
+    assert.equal(searchRes.ok, true);
+    assert.equal(searchRes.items.length, 3, '必须无规则从 GBK 双层详情页完整提取 3 条网盘链接');
+    assert.ok(receivedSearchUrls.some((u) => u.toUpperCase().includes('%BF%CE%BC%FE')), 'auto 模式遇到 GBK 站点必须自动切换 GBK 编码重查');
+    assert.ok(receivedDetailCookies.every((c) => c.includes(`vip_sess=${SECRET_COOKIE_VALUE}`)), '详情页抓取必须携带本机解密后的 Cookie');
+
+    const quarkHit = searchRes.items.find((it) => it.provider === 'quark');
+    const baiduHit = searchRes.items.find((it) => it.provider === 'baidu');
+    const ucHit = searchRes.items.find((it) => it.provider === 'uc');
+    assert.ok(quarkHit && quarkHit.shareUrl === 'https://pan.quark.cn/s/gbk286quark' && quarkHit.passcode === 'qk86');
+    assert.ok(quarkHit.title.includes('Python 自动化全套课件高清版'), 'GBK 详情页中文标题必须无乱码');
+    assert.ok(baiduHit && baiduHit.shareUrl === 'https://pan.baidu.com/s/1gbk286baidu' && baiduHit.passcode === 'bd86');
+    assert.ok(ucHit && ucHit.shareUrl === 'https://drive.uc.cn/s/gbk286uc' && ucHit.passcode === 'uc86');
+
+    // 9) 实测连通接口 POST /api/sources/:id/test（零传参自动复用 sampleKeyword）
+    const testRes = await (
+      await fetch(`${url}/api/pan-workbench/sources/${encodeURIComponent(createdSrc.source.id)}/test`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: '{}',
+      })
+    ).json();
+    assert.equal(testRes.ok, true);
+    assert.equal(testRes.sampleCount, 3);
+    assert.equal(testRes.source.lastStatus, 'ok');
+    assert.equal(testRes.source.hasCookie, true);
+  } finally {
+    await srv.close();
+    await new Promise((resolve) => mockSiteServer.close(resolve));
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test('35. 阿里禁分享后缀saved_no_share + 删源第5道并发锁与迅雷续签落库 + ASP %uXXXX检索 + site-login远程点击输入导航与403/SSRF边界 (#293)', async () => {
+  const tmp = makeTempDir('heyang-pan-prod293-');
+  const dataDir = path.join(tmp, 'data');
+
+  try {
+    // 1) 阿里云盘驱动：识别 with extension 'zip' share not allowed -> ALIYUN_SHARE_EXT_FORBIDDEN
+    const aliExtClient = new AliyunPanHttpProvider({
+      credential: { access_token: 'tok_ali_293', drive_id: 'res_293', expires_at_ms: Date.now() + 600000 },
+      httpClient: async (u) => {
+        if (String(u).includes('/adrive/v2/share_link/create')) {
+          return mockJsonRes({ code: 'InvalidParameter', message: "file 'bundle.zip' with extension 'zip' share not allowed" }, 400);
+        }
+        return mockJsonRes({});
+      },
+    });
+    const aliExtShare = await aliExtClient.createShareLink({ fileIds: ['af_zip_1'], title: '打包素材' });
+    assert.equal(aliExtShare.ok, false);
+    assert.equal(aliExtShare.code, 'ALIYUN_SHARE_EXT_FORBIDDEN');
+    assert.ok(aliExtShare.message.includes('文件已安全存入您的阿里云盘'));
+
+    // 2) 迅雷合法续签：附带 Authorization 且将新 captcha_token 持久化回调写库
+    let rotatedXunleiCred = null;
+    let seenXunleiInitAuth = '';
+    const xlRefreshClient = new XunleiPanHttpProvider({
+      credential: {
+        refresh_token: 'xl_rt_293',
+        access_token: 'xl_at_293',
+        device_id: 'dev_293',
+        user_id: 'uid_293',
+        expires_at_ms: Date.now() + 600000,
+        captcha_sign: '1.valid_sign_293',
+        captcha_timestamp: '1760000000000',
+      },
+      onCredentialRotated: async (next) => {
+        rotatedXunleiCred = next;
+      },
+      httpClient: async (u, init = {}) => {
+        if (String(u).includes('/v1/shield/captcha/init')) {
+          seenXunleiInitAuth = String(init.headers?.Authorization || '');
+          return mockJsonRes({ captcha_token: 'xl_fresh_cap_293', expires_in: 300 });
+        }
+        return mockJsonRes({});
+      },
+    });
+    const xlCap = await xlRefreshClient.ensureCaptchaToken({ action: 'POST:/drive/v1/files', force: true });
+    assert.equal(xlCap.ok, true);
+    assert.equal(xlCap.captcha_token, 'xl_fresh_cap_293');
+    assert.equal(seenXunleiInitAuth, 'Bearer xl_at_293', '续签 captcha/init 必须带上 Authorization 鉴权头');
+    assert.equal(rotatedXunleiCred?.captcha_token, 'xl_fresh_cap_293', '合法续签后的新 captcha_token 必须通过 onCredentialRotated 持久写库');
+
+    // 3) 循环腾空间第 5 道「并发任务锁」：同目录/父目录/子目录均硬拦截 CONCURRENT_TASK_ACTIVE
+    const targetFolder = path.join(tmp, 'series_293');
+    const subFolder = path.join(targetFolder, 'ep01');
+    fs.mkdirSync(subFolder, { recursive: true });
+    const sampleFile = path.join(subFolder, 'ep01.mp4');
+    fs.writeFileSync(sampleFile, Buffer.alloc(1024, 0x55));
+    const snap = captureLocalTargetSnapshot(targetFolder);
+
+    assert.ok(findConflictingActiveTaskPath(targetFolder, [{ taskId: 't_other', path: targetFolder }]));
+    assert.ok(findConflictingActiveTaskPath(targetFolder, [{ taskId: 't_child', path: subFolder }]));
+    assert.ok(findConflictingActiveTaskPath(subFolder, [{ taskId: 't_parent', path: targetFolder }]));
+    assert.equal(findConflictingActiveTaskPath(targetFolder, [{ taskId: 't_unrelated', path: path.join(tmp, 'other_dir') }]), null);
+
+    const blockedByConcurrency = safeDeleteVerifiedLocalSource({
+      targetPath: targetFolder,
+      preSnapshot: snap,
+      uploadResults: [{ provider: 'quark', ok: true, verified: true, upload: { fid: 'q1', verified: true } }],
+      expectedProviders: ['quark'],
+      enabled: true,
+      activeTaskPaths: [{ taskId: 'tsk_running_other', path: subFolder, status: 'running' }],
+    });
+    assert.equal(blockedByConcurrency.deleted, false);
+    assert.equal(blockedByConcurrency.code, 'CONCURRENT_TASK_ACTIVE');
+    assert.equal(blockedByConcurrency.conflictingTaskId, 'tsk_running_other');
+    assert.equal(fs.existsSync(sampleFile), true, '存在并发任务占用同一/子目录时绝不可删除本地源');
+
+    // 4) ASP %uXXXX 纯函数编码/解码与模板自动识别
+    const aspEncoded = encodeAspUnicodeEscape('小说推文');
+    assert.equal(aspEncoded, '%u5C0F%u8BF4%u63A8%u6587');
+    assert.equal(decodeAspUnicodeEscape(aspEncoded), '小说推文');
+    const infAsp = inferSearchUrlTemplate('https://asp.example.test/search.asp?m=2&keyword=%u5C0F%u8BF4%u63A8%u6587', '小说推文');
+    assert.equal(infAsp.ok, true);
+    assert.equal(infAsp.template, 'https://asp.example.test/search.asp?m=2&keyword={keyword}');
+    assert.equal(infAsp.queryEncoding, 'asp_escape');
+    const infAspNoSample = inferSearchUrlTemplate('https://asp.example.test/search.asp?m=2&keyword=%u5C0F%u8BF4%u63A8%u6587');
+    assert.equal(infAspNoSample.ok, true);
+    assert.equal(infAspNoSample.queryEncoding, 'asp_escape');
+
+    // 5) 启动本地 Mock 传统 ASP 站（仅接受 %u5C0F%u8BF4%u63A8%u6587 查询参数）
+    const seenAspUrls = [];
+    const aspMockServer = http.createServer((req, res) => {
+      const rawUrl = String(req.url || '/');
+      seenAspUrls.push(rawUrl);
+      if (rawUrl.startsWith('/search.asp') && rawUrl.toUpperCase().includes('%U5C0F%U8BF4%U63A8%U6587')) {
+        res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
+        res.end(`<!doctype html><html><head><meta charset="utf-8"><title>ASP精选资料站</title></head><body>
+          <h1>小说推文全套剪辑素材包</h1>
+          <p>夸克网盘：<a href="https://pan.quark.cn/s/asp293quark">点击下载</a> 提取码：as93</p>
+        </body></html>`);
+        return;
+      }
+      res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
+      res.end('<!doctype html><html><head><title>ASP精选资料站</title></head><body><p>暂无结果</p></body></html>');
+    });
+    await new Promise((resolve) => aspMockServer.listen(0, '127.0.0.1', resolve));
+    const aspOrigin = `http://127.0.0.1:${aspMockServer.address().port}`;
+
+    // 6) 端到端 HTTP 集成：阿里禁分享后缀跨盘/本地上传 saved_no_share + ASP %u 探测与搜索 + site-login 远程点击/弹窗追踪/输入/导航与 403/SSRF 边界
+    let popupOpened = false;
+    const cdpCommandsLog = [];
+    const localZipFile = path.join(tmp, 'pack_293.zip');
+    fs.writeFileSync(localZipFile, Buffer.alloc(1024, 0x33));
+
+    const srv = createPanWorkbenchServer({
+      dataDir,
+      detectBrowserFn: () => ({ available: true, kind: 'edge', name: 'Mock Edge', executablePath: 'mock-edge' }),
+      findPortFn: async () => 59293,
+      browserSpawnFn: () => {
+        const ee = new EventEmitter();
+        ee.pid = 42930;
+        ee.kill = () => ee.emit('exit', 0);
+        return ee;
+      },
+      cdpTargetsFn: async () => ({
+        pageTargets: popupOpened
+          ? [
+              { id: 'tab_main', type: 'page', url: 'https://member.example.test/login', webSocketDebuggerUrl: 'ws://127.0.0.1/tab_main' },
+              { id: 'tab_qq_popup', type: 'page', url: 'https://graph.qq.com/oauth2.0/show', webSocketDebuggerUrl: 'ws://127.0.0.1/tab_qq_popup' },
+            ]
+          : [
+              { id: 'tab_main', type: 'page', url: 'https://member.example.test/login', webSocketDebuggerUrl: 'ws://127.0.0.1/tab_main' },
+            ],
+        versionInfo: { webSocketDebuggerUrl: 'ws://127.0.0.1/browser' },
+      }),
+      cdpCommandFn: async (wsUrl, method, params) => {
+        cdpCommandsLog.push({ wsUrl, method, params });
+        if (method === 'Runtime.evaluate') {
+          return { result: { value: { width: 1200, height: 800 } } };
+        }
+        if (method === 'Input.dispatchMouseEvent' && params?.type === 'mouseReleased') {
+          popupOpened = true;
+        }
+        if (method === 'Page.captureScreenshot') {
+          return { data: Buffer.from('mockpng').toString('base64') };
+        }
+        return {};
+      },
+      providerFactory: ({ account }) => {
+        if (account.provider === 'quark') {
+          return {
+            async checkAuthAndQuota() { return { ok: true, total_capacity: 5e12, use_capacity: 1e12, free_capacity: 4e12 }; },
+            async ensureDir() { return { ok: true, fid: 'q_dir_293' }; },
+            async transferShareUrl() { return { ok: true, saved_fids: ['q_src_293'], share_title: '打包素材.zip' }; },
+            async listSavedFiles() { return { ok: true, files: [{ fid: 'q_src_293', file_name: 'pack_293.zip', size: 1024 }] }; },
+            async getDownloadUrl() { return { ok: true, download_url: 'https://dl.mock.local/pack_293.zip', headers: {} }; },
+            async downloadFileToLocal(_fid, localPath) { fs.writeFileSync(localPath, Buffer.alloc(1024, 0x33)); return { ok: true, size: 1024 }; },
+            async deleteFiles() { return { ok: true }; },
+            async uploadLocalFile() { return { ok: true, verified: true, fid: 'q_up_293', file_name: 'pack_293.zip', size: 1024 }; },
+            async createShareLink() { return { ok: true, share_url: 'https://pan.quark.cn/s/q293zipok', passcode: '' }; },
+          };
+        }
+        if (account.provider === 'aliyun') {
+          return {
+            async checkAuthAndQuota() { return { ok: true, total_capacity: 5e12, use_capacity: 1e12, free_capacity: 4e12 }; },
+            async ensureDir() { return { ok: true, file_id: 'ali_dir_293' }; },
+            async uploadLocalFile() { return { ok: true, verified: true, file_id: 'ali_zip_293', remote_path: '/HeyangPan_Archive/pack_293.zip', size: 1024 }; },
+            async createShareLink() {
+              return {
+                ok: false,
+                code: 'ALIYUN_SHARE_EXT_FORBIDDEN',
+                message: '阿里云盘官方禁止公开分享该类型文件后缀（如 .zip/.rar/.exe），文件已安全存入您的阿里云盘',
+              };
+            },
+          };
+        }
+        return null;
+      },
+    });
+
+    const { url } = await srv.listen(0, '127.0.0.1');
+    try {
+      // A. 本地上传 .zip 到夸克+阿里（开启删源）-> 阿里优雅归类 saved_no_share，任务全绿 completed，不阻断删源，资料库 0 死链！
+      srv.runtime.pool.createAccount({ provider: 'quark', name: '夸克293', credential: '__pus=q293' });
+      srv.runtime.pool.createAccount({ provider: 'aliyun', name: '阿里293', credential: { refresh_token: 'rt_ali_293' } });
+
+      const upZip = await (
+        await fetch(`${url}/api/ingest/upload`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            path: localZipFile,
+            title: '压缩素材包293',
+            targetProviders: ['quark', 'aliyun'],
+            deleteLocalAfterUpload: true,
+            stableSeconds: 0,
+          }),
+        })
+      ).json();
+      let doneUp = null;
+      for (let i = 0; i < 60; i++) {
+        const t = (await (await fetch(`${url}/api/tasks/${upZip.task.id}`)).json()).task;
+        if (['completed', 'partial', 'failed'].includes(t.status)) { doneUp = t; break; }
+        await new Promise((r) => setTimeout(r, 25));
+      }
+      assert.equal(doneUp.status, 'completed', '阿里禁分享后缀已存盘不应让任务标红失败或 partial');
+      assert.equal(doneUp.perProvider.aliyun.ok, true);
+      assert.equal(doneUp.perProvider.aliyun.status, 'saved_no_share');
+      assert.equal(doneUp.perProvider.aliyun.savedNoShare, true);
+      assert.equal(doneUp.perProvider.aliyun.needRealName, false);
+      assert.equal(doneUp.perProvider.aliyun.code, 'ALIYUN_SHARE_EXT_FORBIDDEN');
+      assert.equal(doneUp.perProvider.aliyun.message, '已存盘（阿里禁分享此后缀）');
+      assert.equal(doneUp.localDeleted, true, '阿里禁分享后缀文件已确认存盘，绝不应阻断循环腾空间删源');
+      assert.equal(fs.existsSync(localZipFile), false);
+
+      // 轨道 B 跨盘桥接（夸克源 -> 阿里目标遇到禁分享后缀）同样优雅归类 saved_no_share
+      const bridgeZip = await (
+        await fetch(`${url}/api/discover/relay`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            shareUrl: 'https://pan.quark.cn/s/src293zip',
+            title: '跨盘压缩包293',
+            targetProviders: ['aliyun'],
+            saveToLibrary: true,
+          }),
+        })
+      ).json();
+      assert.equal(bridgeZip.ok, true);
+      assert.equal(bridgeZip.partial, false, '跨盘阿里禁分享后缀已优雅归类 saved_no_share，不应判为 partial 失败');
+      assert.equal(bridgeZip.perProvider.aliyun.status, 'saved_no_share');
+      assert.equal(bridgeZip.perProvider.aliyun.code, 'ALIYUN_SHARE_EXT_FORBIDDEN');
+      assert.equal(bridgeZip.perProvider.aliyun.message, '已存盘（阿里禁分享此后缀）');
+      assert.equal(bridgeZip.libraryItem?.deadLinkCount, 0);
+      assert.equal(bridgeZip.libraryItem?.savedNoShareCount, 1);
+
+      // B. ASP %uXXXX 探测 + auto 模式自动兜底搜索
+      const detAsp = await (
+        await fetch(`${url}/api/sources/detect-html`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            url: `${aspOrigin}/search.asp?m=2&keyword=%u5C0F%u8BF4%u63A8%u6587`,
+            sampleKeyword: '小说推文',
+          }),
+        })
+      ).json();
+      assert.equal(detAsp.ok, true);
+      assert.equal(detAsp.queryEncoding, 'asp_escape');
+      assert.equal(detAsp.searchUrlTemplate, `${aspOrigin}/search.asp?m=2&keyword={keyword}`);
+      assert.equal(detAsp.sampleCount, 1);
+
+      // 故意以 queryEncoding='auto' 建 .asp 源，验证自动降级重查 asp_escape 100% 命中！
+      const aspSrc = await (
+        await fetch(`${url}/api/sources`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            name: 'ASP经典资料站',
+            type: 'custom_html',
+            searchUrlTemplate: `${aspOrigin}/search.asp?m=2&keyword={keyword}`,
+            queryEncoding: 'auto',
+          }),
+        })
+      ).json();
+      assert.equal(aspSrc.ok, true);
+      seenAspUrls.length = 0;
+      const aspSearch = await (
+        await fetch(`${url}/api/discover/search`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ query: '小说推文', sourceIds: [aspSrc.source.id], prioritizeLibrary: false }),
+        })
+      ).json();
+      assert.equal(aspSearch.ok, true);
+      assert.equal(aspSearch.items.length, 1);
+      assert.equal(aspSearch.items[0].shareUrl, 'https://pan.quark.cn/s/asp293quark');
+      assert.equal(aspSearch.items[0].passcode, 'as93');
+      assert.ok(seenAspUrls.some((u) => u.toUpperCase().includes('%U5C0F%U8BF4%U63A8%U6587')));
+
+      // C. site-login 远程点击 / 弹窗追踪 / 输入 / 导航与参数/SSRF 校验
+      const slStart = await (
+        await fetch(`${url}/api/sources/site-login/start`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ siteUrl: 'https://member.example.test/login', name: '会员站' }),
+        })
+      ).json();
+      assert.equal(slStart.ok, true);
+      const sid = slStart.sessionId;
+
+      const slStatus = await (await fetch(`${url}/api/sources/site-login/${encodeURIComponent(sid)}`)).json();
+      assert.equal(slStatus.ok, true);
+      assert.equal(typeof slStatus.desktopIsolated, 'boolean');
+      assert.ok(slStatus.viewport?.width > 0 && slStatus.viewport?.height > 0);
+
+      // 越界点击比例 -> 400
+      const badClick = await fetch(`${url}/api/sources/site-login/${encodeURIComponent(sid)}/click`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ xRatio: 1.5, yRatio: 0.5 }),
+      });
+      assert.equal(badClick.status, 400);
+
+      // 合法比例点击 -> 按 1200x800 换算为 (600, 400)，点击触发 QQ 登录新弹窗后自动切换 currentUrl
+      const goodClick = await (
+        await fetch(`${url}/api/pan-workbench/sources/site-login/${encodeURIComponent(sid)}/click`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ xRatio: 0.5, yRatio: 0.5 }),
+        })
+      ).json();
+      assert.equal(goodClick.ok, true);
+      assert.equal(goodClick.clicked.x, 600);
+      assert.equal(goodClick.clicked.y, 400);
+      assert.equal(goodClick.switchedToPopup, true, '点击触发新弹窗后必须自动追踪并切至新登录窗');
+      assert.equal(goodClick.currentUrl, 'https://graph.qq.com/oauth2.0/show');
+
+      // 远程输入文本：成功执行且响应绝不回传明文
+      const secretInput = 'MyPrivateSitePassword_293';
+      const typeRes = await (
+        await fetch(`${url}/api/sources/site-login/${encodeURIComponent(sid)}/type`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ text: secretInput, pressEnter: true }),
+        })
+      ).json();
+      assert.equal(typeRes.ok, true);
+      assert.equal(typeRes.typedLength, secretInput.length);
+      assert.equal(typeRes.pressEnter, true);
+      assert.equal(JSON.stringify(typeRes).includes(secretInput), false, 'type 响应绝不可回传明文文本');
+      assert.ok(cdpCommandsLog.some((c) => c.method === 'Input.insertText'));
+
+      // 远程导航：公网合法链接放行，私网/内网 SSRF 地址返回 400 SSRF_BLOCKED
+      const navSsrf = await fetch(`${url}/api/sources/site-login/${encodeURIComponent(sid)}/navigate`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ url: 'http://192.168.1.1/admin' }),
+      });
+      assert.equal(navSsrf.status, 400);
+      assert.equal((await navSsrf.json()).code, 'SSRF_BLOCKED');
+
+      const navOk = await (
+        await fetch(`${url}/api/sources/site-login/${encodeURIComponent(sid)}/navigate`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ url: 'https://member.example.test/qr-login' }),
+        })
+      ).json();
+      assert.equal(navOk.ok, true);
+      assert.equal(navOk.currentUrl, 'https://member.example.test/qr-login');
+
+      // D. 非回环调用 /click、/type、/navigate 全部必须 403 LOOPBACK_ONLY
+      for (const action of ['click', 'type', 'navigate']) {
+        const res403 = await handlePanWorkbenchRequest(
+          new Request(`http://127.0.0.1/api/sources/site-login/${encodeURIComponent(sid)}/${action}`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify(action === 'click' ? { xRatio: 0.5, yRatio: 0.5 } : action === 'type' ? { text: 'a' } : { url: 'https://member.example.test' }),
+          }),
+          { runtime: srv.runtime, isLoopback: false }
+        );
+        assert.equal(res403.status, 403, `非回环访问 /site-login/${action} 必须拦截 403`);
+        assert.equal((await res403.json()).code, 'LOOPBACK_ONLY');
+      }
+
+      await fetch(`${url}/api/sources/site-login/${encodeURIComponent(sid)}`, { method: 'DELETE' });
+    } finally {
+      await srv.close();
+      await new Promise((resolve) => aspMockServer.close(resolve));
+    }
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test('36. 个人资源站 3 跳多级下载链追踪（搜索页 -> 详情页立即下载 -> 下载确认页安全下载 -> 网盘链+?pwd=xx#/#密码:xx 清洗 + 站方维护显式诊断）', async () => {
+  const tmp = makeTempDir('heyang-pan-multihop-');
+  let simulateDbError = false;
+  const visitedPaths = [];
+
+  const mockSite = http.createServer((req, res) => {
+    const reqUrl = new URL(req.url || '/', 'http://127.0.0.1');
+    visitedPaths.push(`${reqUrl.pathname}${reqUrl.search}`);
+    const hasCookie = String(req.headers.cookie || '').includes('vip_session=ok_member');
+
+    if (simulateDbError) {
+      res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
+      res.end('数据库连接出错，请打开conn.asp文件检查连接字串。');
+      return;
+    }
+
+    if (reqUrl.pathname === '/search.asp') {
+      res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
+      res.end(`
+        <html><head><title>通用课程资源站 - 搜索结果</title></head><body>
+          <div class="result-item">
+            <a href="/course/9001.html">AI自媒体小说推文项目实战课程</a>
+            <a href="/down_confirm.asp?id=9001">点击下载</a>
+          </div>
+          <div class="result-item">
+            <a href="/course/9002.html">小说推文混剪剪辑实操全集</a>
+          </div>
+        </body></html>
+      `);
+      return;
+    }
+
+    if (reqUrl.pathname === '/course/9001.html') {
+      res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
+      res.end(`
+        <html><head><title>AI自媒体小说推文项目实战课程</title></head><body>
+          <h1>AI自媒体小说推文项目实战课程</h1>
+          <p>完整实操教程目录</p>
+          <a class="btn-down" href="/down_confirm.asp?id=9001">立即下载</a>
+        </body></html>
+      `);
+      return;
+    }
+
+    if (reqUrl.pathname === '/course/9002.html') {
+      res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
+      res.end(`
+        <html><head><title>小说推文混剪剪辑实操全集</title></head><body>
+          <h1>小说推文混剪剪辑实操全集</h1>
+          <a class="btn-down" href="/down_confirm.asp?id=9002">立即下载</a>
+        </body></html>
+      `);
+      return;
+    }
+
+    if (reqUrl.pathname === '/down_confirm.asp') {
+      const id = reqUrl.searchParams.get('id');
+      res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
+      if (!hasCookie) {
+        res.end(`<html><body><p>注意：一定要先登录好账户，再点击下载，点击登录</p></body></html>`);
+        return;
+      }
+      res.end(`
+        <html><head><title>安全下载确认</title></head><body>
+          <p>提示：此次下载需要 15 点数（终身会员免费）</p>
+          <a href="/down_final.asp?id=${id}">安全下载z</a>
+        </body></html>
+      `);
+      return;
+    }
+
+    if (reqUrl.pathname === '/down_final.asp') {
+      const id = reqUrl.searchParams.get('id');
+      res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
+      if (id === '9001') {
+        res.end(`
+          <html><body>
+            <div>下载地址:<a href="https://pan.baidu.com/s/1XojOT9FaQAYwaebXWhVdqA?pwd=h5ad#">https://pan.baidu.com/s/1XojOT9FaQAYwaebXWhVdqA?pwd=h5ad#</a> 提取码: h5ad</div>
+          </body></html>
+        `);
+      } else {
+        res.end(`
+          <html><body>
+            <p>百度网盘地址：https://pan.baidu.com/s/1o6z5v6a#密码: coda</p>
+          </body></html>
+        `);
+      }
+      return;
+    }
+
+    res.writeHead(404);
+    res.end('Not found');
+  });
+
+  await new Promise((resolve) => mockSite.listen(0, '127.0.0.1', resolve));
+  const sitePort = mockSite.address().port;
+  const siteBase = `http://127.0.0.1:${sitePort}`;
+
+  const srv = createPanWorkbenchServer({ dataDir: path.join(tmp, 'data') });
+  const { url } = await srv.listen(0, '127.0.0.1');
+  try {
+    // 1. 注册带本机加密 Cookie 的个人资源站源
+    const addRes = await (
+      await fetch(`${url}/api/sources`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          name: '测试多跳会员站',
+          type: 'custom_html',
+          searchUrlTemplate: `${siteBase}/search.asp?m=2&keyword={keyword}`,
+          siteUrl: siteBase,
+          charset: 'utf-8',
+          queryEncoding: 'utf-8',
+          followDetailPages: true,
+          cookie: 'vip_session=ok_member',
+        }),
+      })
+    ).json();
+    assert.equal(addRes.ok, true, `添加源失败: ${JSON.stringify(addRes)}`);
+
+    // 2. 实测 3 跳自动追踪（搜索页 -> 详情页立即下载 -> 下载确认页安全下载 -> 最终网盘链与提取码）
+    const searchRes = await (
+      await fetch(`${url}/api/discover/search`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ query: '小说推文', checkLinks: false, includePrivate: false }),
+      })
+    ).json();
+    assert.equal(searchRes.ok, true);
+    assert.equal(searchRes.items.length, 2, `应通过 3 跳下载追踪提取全部 2 条真实网盘链接，实际: ${JSON.stringify(searchRes)}`);
+
+    const item1 = searchRes.items.find((x) => x.shareUrl.includes('1XojOT9FaQAYwaebXWhVdqA'));
+    assert.ok(item1, '应提取出第 1 条百度网盘链接');
+    assert.equal(item1.shareUrl, 'https://pan.baidu.com/s/1XojOT9FaQAYwaebXWhVdqA?pwd=h5ad', '应自动清洗尾部孤立 #');
+    assert.equal(item1.passcode, 'h5ad');
+    assert.ok(item1.title.includes('AI自媒体小说推文项目实战课程'), `标题应继承真实资源标题而非“点击下载”，实际: ${item1.title}`);
+
+    const item2 = searchRes.items.find((x) => x.shareUrl.includes('1o6z5v6a'));
+    assert.ok(item2, '应提取出第 2 条带 #密码: coda 的百度网盘链接');
+    assert.equal(item2.shareUrl, 'https://pan.baidu.com/s/1o6z5v6a', '应自动剥离 #密码: coda 伪 hash');
+    assert.equal(item2.passcode, 'coda', '应从 #密码: coda 准确解析出提取码');
+    assert.ok(item2.title.includes('小说推文混剪剪辑实操全集'));
+
+    // 3. 模拟目标站点自身数据库维护报错时，sourceStats 必须显式透出站方异常原因，严禁沉默返回空白
+    simulateDbError = true;
+    const errRes = await (
+      await fetch(`${url}/api/discover/search`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ query: '小说推文', checkLinks: false, includePrivate: false }),
+      })
+    ).json();
+    assert.equal(errRes.ok, true);
+    assert.equal(errRes.items.length, 0);
+    const stat = errRes.sourceStats.find((s) => s.sourceName === '测试多跳会员站');
+    assert.equal(stat.ok, false, '站方返回数据库连接出错时应标记该源异常');
+    assert.ok(stat.error.includes('数据库连接出错'), `应向用户清晰展示站方报错，实际: ${stat.error}`);
+  } finally {
+    await srv.close();
+    await new Promise((resolve) => mockSite.close(resolve));
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test('37. 官方公共聚合源首次默认预置与开源自主权（用户删除后重启绝不自动复活）', async () => {
+  const tmp = makeTempDir('heyang-pan-official-src-');
+  const dataDir = path.join(tmp, 'data');
+  try {
+    const srv1 = createPanWorkbenchServer({ dataDir, seedOfficialSource: true });
+    const { url: url1 } = await srv1.listen(0, '127.0.0.1');
+    try {
+      const list1 = await (await fetch(`${url1}/api/sources`)).json();
+      assert.equal(list1.ok, true);
+      const official = list1.sources.find((s) => s.id === 'src_heyang_official_hub');
+      assert.ok(official, '首次启动应自动预置官方公共合规聚合源');
+      assert.equal(official.type, 'pansou_json');
+      assert.equal(official.baseUrl, 'https://so.heyangai.com');
+      assert.equal(official.enabled, true);
+
+      // 用户主动删除官方默认源
+      const delRes = await (await fetch(`${url1}/api/sources/src_heyang_official_hub`, { method: 'DELETE' })).json();
+      assert.equal(delRes.ok, true);
+    } finally {
+      await srv1.close();
+    }
+
+    // 模拟二次重启：绝不能偷偷复活用户已删除的默认源
+    const srv2 = createPanWorkbenchServer({ dataDir, seedOfficialSource: true });
+    const { url: url2 } = await srv2.listen(0, '127.0.0.1');
+    try {
+      const list2 = await (await fetch(`${url2}/api/sources`)).json();
+      assert.equal(list2.sources.some((s) => s.id === 'src_heyang_official_hub'), false, '用户主动删除后重启绝不可复活默认源');
+    } finally {
+      await srv2.close();
+    }
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test('38. 05云盘管理已有历史文件一键生成分享链并自动收录进03资料库（支持逐项与合集模式 + 自动跳过系统保护目录）', async () => {
+  const tmp = makeTempDir('heyang-pan-share-existing-');
+  const shareCalls = [];
+  const srv = createPanWorkbenchServer({
+    dataDir: path.join(tmp, 'data'),
+    startAutoPostTimer: false,
+    providerFactory: () => ({
+      async checkAuthAndQuota() {
+        return { ok: true, status: 'active', quotaTotalBytes: 1024 ** 4, quotaUsedBytes: 1024 ** 3, quotaFreeBytes: 1023 * 1024 ** 3 };
+      },
+      async createShareLink(params) {
+        shareCalls.push(params);
+        const fids = params.fids || params.fileIds || [];
+        return {
+          ok: true,
+          share_url: `https://pan.quark.cn/s/existing_${fids.join('_')}`,
+          passcode: params.passcode || '',
+        };
+      },
+    }),
+  });
+  const { url } = await srv.listen(0, '127.0.0.1');
+  try {
+    const acc = srv.runtime.pool.createAccount({ provider: 'quark', name: '夸克主盘', credential: 'demo_quark_cookie=mock_ok_123' });
+    const aid = acc.id;
+
+    // 1. 逐项建链入库（自动跳过系统保护目录）
+    const res1 = await (
+      await fetch(`${url}/api/files/share-and-index`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          accountId: aid,
+          mode: 'each',
+          items: [
+            { fid: 'sys_bak', name: '我的备份', isDir: true, systemProtected: true },
+            { fid: 'f101', name: '2026前端面试手写题合集', isDir: true, sizeBytes: 51200000 },
+            { fid: 'f102', name: 'Excel财务自动化模板.xlsx', isDir: false, sizeBytes: 4096000 },
+          ],
+          addToLibrary: true,
+        }),
+      })
+    ).json();
+    assert.equal(res1.ok, true);
+    assert.equal(res1.succeededCount, 2);
+    assert.equal(res1.indexedCount, 2);
+    assert.equal(res1.skippedProtectedCount, 1);
+
+    // 2. 合集模式把多个文件打包成 1 条分享链并带提取码入库
+    const res2 = await (
+      await fetch(`${url}/api/files/share-and-index`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          accountId: aid,
+          mode: 'bundle',
+          title: '精品职场大礼包',
+          passcode: 'hy88',
+          items: [
+            { fid: 'b1', name: '模块A.pdf', isDir: false, sizeBytes: 1000 },
+            { fid: 'b2', name: '模块B.pdf', isDir: false, sizeBytes: 2000 },
+          ],
+          addToLibrary: true,
+        }),
+      })
+    ).json();
+    assert.equal(res2.ok, true);
+    assert.equal(res2.succeededCount, 1);
+    assert.equal(res2.results[0].shareUrl, 'https://pan.quark.cn/s/existing_b1_b2');
+    assert.equal(res2.results[0].passcode, 'hy88');
+
+    // 验证全部 3 条已自动写入 03 资料库
+    const lib = await (await fetch(`${url}/api/library`)).json();
+    assert.equal(lib.items.length, 3);
+    assert.ok(lib.items.some((x) => x.title === '精品职场大礼包' && x.links[0]?.passcode === 'hy88'));
+  } finally {
+    await srv.close();
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test('39. DSH 0.2.2-rc.5 兼容（exports["./client"] / webServer.register 路由与 SSE 桥接 / 14 工具 output.render）与五端 MCP 严格 Schema 校验', async () => {
+  const httpMod = await import('node:http');
+  const { fileURLToPath } = await import('node:url');
+  const { createPanWorkbenchRuntime } = await import('../server/http-server.mjs');
+  const dshMod = await import('../hosts/dsh/index.js');
+  const mcpMod = await import('../hosts/mcp/server.mjs');
+  const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
+
+  // 1. 校验 package.json exports["./client"] 与关键跨客户端清单存在
+  const pkg = JSON.parse(fs.readFileSync(path.join(repoRoot, 'package.json'), 'utf8'));
+  assert.equal(pkg.exports['.'], './index.js');
+  assert.equal(pkg.exports['./client'], './hosts/dsh/client.js');
+  assert.equal(fs.existsSync(path.join(repoRoot, pkg.exports['./client'])), true, 'exports["./client"] 指向文件必须存在');
+  assert.equal(fs.existsSync(path.join(repoRoot, 'plugin.json')), true, 'AGY plugin.json 必须存在');
+  assert.equal(fs.existsSync(path.join(repoRoot, 'mcp_config.json')), true, 'AGY mcp_config.json 必须存在');
+  assert.equal(fs.existsSync(path.join(repoRoot, 'assets', 'icon.png')), true, '512x512 icon.png 必须存在');
+  assert.equal(fs.existsSync(path.join(repoRoot, 'skills', 'heyang-pan-workbench', 'SKILL.md')), true, '标准 skills 目录 SKILL.md 必须存在');
+
+  // 2. 模拟真实 DSH 0.2.2-rc.5 宿主：无 connection.fetch，仅有 webServer.register + 强校验 output.render 的 tools.register
+  const tmp = makeTempDir('heyang-pan-dsh-rc5-');
+  const isolatedRuntime = createPanWorkbenchRuntime({ dataDir: tmp, webDir: path.join(repoRoot, 'web'), hostMode: 'dsh' });
+  const registeredRoutes = [];
+  const registeredTools = [];
+  const mockCtx = {
+    effect(fn) {
+      return fn();
+    },
+    inject(deps, cb) {
+      if (deps.includes('webServer')) {
+        cb({
+          effect: (fn) => fn(),
+          webServer: {
+            register(routeDef) {
+              assert.equal(routeDef.kind, 'prefix');
+              assert.equal(routeDef.path, '/api/pan-workbench');
+              assert.equal(typeof routeDef.handler, 'function');
+              registeredRoutes.push(routeDef);
+              return () => {};
+            },
+          },
+        });
+      }
+      if (deps.includes('connection')) {
+        // 真实 DSH 0.2.2-rc.5 的 connection 没有 fetch 成员
+        cb({ connection: { rpc: { handle() {} } } });
+      }
+      if (deps.includes('tools')) {
+        cb({
+          effect: (fn) => fn(),
+          tools: {
+            register(def) {
+              if (!def.output || !def.output.schema || typeof def.output.render !== 'function') {
+                throw new Error(`tool "${def.name}" must declare output { schema, render, presentationMeta? }`);
+              }
+              const blocks = def.output.render({}, { ok: true, sample: def.name });
+              assert.equal(Array.isArray(blocks), true);
+              assert.equal(blocks[0]?.type, 'text');
+              assert.ok(blocks[0]?.text.includes(def.name));
+              registeredTools.push(def);
+              return () => {};
+            },
+          },
+        });
+      }
+    },
+  };
+
+  dshMod.apply(mockCtx, { dataDir: tmp, runtime: isolatedRuntime });
+  assert.equal(registeredRoutes.length, 1, 'DSH webServer.register 应成功注册 1 条 prefix 路由');
+  assert.equal(registeredTools.length, 14, '14 个 DSH Cordis 工具应全部通过 output.render 强校验且 0 跳过');
+
+  // 用真实 Node HTTP Server 承载该 webServer handler，端到端校验 /health, /preferences, /ui/index.html, /events (SSE)
+  const testServer = httpMod.createServer((req, res) => {
+    if (String(req.url || '').startsWith('/api/pan-workbench')) {
+      registeredRoutes[0].handler(req, res);
+      return;
+    }
+    res.writeHead(404);
+    res.end();
+  });
+  await new Promise((resolve) => testServer.listen(0, '127.0.0.1', resolve));
+  const port = testServer.address().port;
+  const base = `http://127.0.0.1:${port}`;
+  try {
+    const hRes = await fetch(`${base}/api/pan-workbench/health`);
+    assert.equal(hRes.status, 200);
+    const hJson = await hRes.json();
+    assert.equal(hJson.service, 'heyang-pan-workbench');
+
+    const pRes = await fetch(`${base}/api/pan-workbench/preferences`);
+    assert.equal(pRes.status, 200);
+
+    const uiRes = await fetch(`${base}/api/pan-workbench/ui/index.html`);
+    assert.equal(uiRes.status, 200);
+    const uiHtml = await uiRes.text();
+    assert.ok(uiHtml.includes('__HEYANG_PAN_API_BASE__'), 'UI HTML 应注入 DSH API 前缀');
+
+    const sseCtrl = new AbortController();
+    const sseRes = await fetch(`${base}/api/pan-workbench/events`, { signal: sseCtrl.signal });
+    assert.equal(sseRes.status, 200);
+    assert.ok(String(sseRes.headers.get('content-type') || '').includes('text/event-stream'));
+    const reader = sseRes.body.getReader();
+    const firstChunk = await reader.read();
+    assert.ok(firstChunk.value && firstChunk.value.byteLength > 0, 'SSE 应立即可读首帧心跳/事件');
+    sseCtrl.abort();
+  } finally {
+    await new Promise((resolve) => testServer.close(resolve));
+    await isolatedRuntime.close();
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+
+  // 3. 递归强校验全部 MCP 工具与 DSH 工具 Schema（严格杜绝 OpenAI/Codex/Gemini 拒收的 array 缺 items）
+  const schemaIssues = [];
+  const checkSchema = (obj, p) => {
+    if (!obj || typeof obj !== 'object') return;
+    if (obj.type === 'array' && !obj.items) schemaIssues.push(`${p}: array missing items`);
+    if (obj.properties) {
+      for (const [k, v] of Object.entries(obj.properties)) checkSchema(v, `${p}.${k}`);
+    }
+    if (obj.items) checkSchema(obj.items, `${p}[]`);
+  };
+  const mcpTools = mcpMod.buildMcpTools();
+  assert.ok(mcpTools.length >= 23, 'MCP 应暴露至少 23 个工具（含 share_cloud_files）');
+  for (const t of mcpTools) checkSchema(t.inputSchema, `MCP.${t.name}`);
+  for (const t of dshMod.buildCordisToolDefs()) checkSchema(t.parameters, `DSH.${t.name}`);
+  assert.deepEqual(schemaIssues, [], `全部工具 Schema 不应存在不合规项: ${schemaIssues.join('; ')}`);
+
+  // 4. 验证 Streamable HTTP MCP (POST/GET/DELETE /mcp + Mcp-Session-Id + 批量请求)
+  const mcpServer = mcpMod.startMcpHttpServer({ host: '127.0.0.1', port: 0 });
+  await new Promise((resolve) => (mcpServer.listening ? resolve() : mcpServer.once('listening', resolve)));
+  const mcpPort = mcpServer.address().port;
+  const mcpUrl = `http://127.0.0.1:${mcpPort}/mcp`;
+  try {
+    const initRes = await fetch(mcpUrl, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Accept: 'application/json, text/event-stream' },
+      body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'initialize', params: { protocolVersion: '2025-03-26', clientInfo: { name: 'test', version: '1.0' } } }),
+    });
+    assert.equal(initRes.status, 200);
+    const sid = initRes.headers.get('mcp-session-id');
+    assert.ok(sid && sid.length > 8, 'Streamable HTTP initialize 应返回 Mcp-Session-Id');
+    const initJson = await initRes.json();
+    assert.equal(initJson.result.serverInfo.name, 'heyang-pan-workbench');
+
+    // GET /mcp 信息探活不应返回 404
+    const getInfo = await fetch(mcpUrl);
+    assert.equal(getInfo.status, 200);
+
+    // 批量 JSON-RPC 请求
+    const batchRes = await fetch(mcpUrl, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'Mcp-Session-Id': sid },
+      body: JSON.stringify([
+        { jsonrpc: '2.0', id: 2, method: 'tools/list', params: {} },
+        { jsonrpc: '2.0', id: 3, method: 'prompts/list', params: {} },
+      ]),
+    });
+    assert.equal(batchRes.status, 200);
+    const batchJson = await batchRes.json();
+    assert.equal(Array.isArray(batchJson), true);
+    assert.equal(batchJson.length, 2);
+    assert.ok(batchJson[0].result.tools.length >= 23);
+    assert.deepEqual(batchJson[1].result.prompts, []);
+
+    const delRes = await fetch(mcpUrl, { method: 'DELETE', headers: { 'Mcp-Session-Id': sid } });
+    assert.equal(delRes.status, 200);
+  } finally {
+    await new Promise((resolve) => mcpServer.close(resolve));
   }
 });

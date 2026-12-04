@@ -7,12 +7,33 @@
 
 import { spawn } from 'node:child_process'
 import fs from 'node:fs'
+import os from 'node:os'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
 
 const __filename = fileURLToPath(import.meta.url)
 const __dirname = path.dirname(__filename)
 export const REPO_ROOT = path.resolve(__dirname, '..')
+
+export function resolveDefaultDataDir(overrideDir = '') {
+  const candidate = String(overrideDir || process.env.PAN_DATA_DIR || '').trim()
+  if (candidate && !/\$\{[^}]+\}/.test(candidate)) {
+    return path.resolve(candidate)
+  }
+  const normalizedRoot = REPO_ROOT.replace(/\\/g, '/').toLowerCase()
+  if (normalizedRoot.includes('/node_modules/')) {
+    return path.join(os.homedir(), '.heyang-pan-workbench', 'data')
+  }
+  return path.join(REPO_ROOT, 'data')
+}
+
+export function resolveDefaultLogDir() {
+  const normalizedRoot = REPO_ROOT.replace(/\\/g, '/').toLowerCase()
+  if (normalizedRoot.includes('/node_modules/')) {
+    return path.join(os.homedir(), '.heyang-pan-workbench', 'logs')
+  }
+  return path.join(REPO_ROOT, 'logs')
+}
 
 function parseArgs(argv) {
   const opts = {
@@ -22,7 +43,7 @@ function parseArgs(argv) {
     daemon: false,
     foreground: false,
     hotFolder: process.env.PAN_HOT_FOLDER || '',
-    dataDir: process.env.PAN_DATA_DIR || path.join(REPO_ROOT, 'data'),
+    dataDir: resolveDefaultDataDir(),
     deployMode: process.env.PAN_DEPLOY_MODE || 'local',
   }
   for (let i = 0; i < argv.length; i += 1) {
@@ -116,8 +137,8 @@ export async function ensureLocalDaemonRunning(options = {}) {
     return { started: false, alreadyRunning: true, url: baseUrl, health: existing.data }
   }
 
-  const dataDir = options.dataDir || process.env.PAN_DATA_DIR || path.join(REPO_ROOT, 'data')
-  const logDir = path.join(REPO_ROOT, 'logs')
+  const dataDir = resolveDefaultDataDir(options.dataDir)
+  const logDir = resolveDefaultLogDir()
   fs.mkdirSync(dataDir, { recursive: true })
   fs.mkdirSync(logDir, { recursive: true })
 

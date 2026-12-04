@@ -14,16 +14,26 @@
 import EventEmitter from 'node:events';
 import fs from 'node:fs';
 import http from 'node:http';
+import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 import { PanDatabase, nowIso } from './db/database.mjs';
 import { CredentialVault, buildCredentialHint } from './cloud/vault.mjs';
-import { batchProbeShareLinks } from './cloud/link-checker.mjs';
-import { detectRcloneBinary } from './cloud/google-drive.mjs';
+import { batchProbeShareLinks, inspectShareContents } from './cloud/link-checker.mjs';
+import { detectRcloneBinary, GoogleOAuthManager, GoogleRcloneAuthManager } from './cloud/google-drive.mjs';
 import { BrowserLoginManager } from './cloud/browser-login.mjs';
+import { CloudFileManager } from './cloud/file-manager.mjs';
+import { getProviderMeta } from './cloud/registry.mjs';
 import { AccountPoolManager } from './relay/pool.mjs';
+import { CrossDiskBridgeEngine } from './relay/cross-disk-bridge.mjs';
 import { SearchGateway } from './relay/search-gateway.mjs';
+import { RemoteAccessManager } from './system/remote-access.mjs';
+import { BackupMigrateManager } from './system/backup-migrate.mjs';
+import { PushTargetsManager, PUSH_TARGET_PRESETS } from './system/push-targets.mjs';
+import { NotificationManager } from './notify/notifier.mjs';
+import { PromoAndAutoPostManager } from './promo/templates-and-scheduler.mjs';
+import { BrandKitManager } from './media/brand-kit.mjs';
 import {
   HotFolderWatcher,
   captureLocalTargetSnapshot,
@@ -32,6 +42,7 @@ import {
   createZipArchive,
   detectFfmpegTools,
   getDiskSpaceStats,
+  inferArchiveFolderName,
   mergeVideoSeries,
   safeDeleteVerifiedLocalSource,
   scanLocalTarget,
@@ -137,6 +148,32 @@ function makeJsonResponse(data, status = 200, extraHeaders = {}) {
   };
 }
 
+function makeBinaryResponse(buffer, contentType = 'application/octet-stream', status = 200, extraHeaders = {}) {
+  const buf = Buffer.isBuffer(buffer) ? buffer : Buffer.from(buffer || '');
+  return {
+    status,
+    headers: {
+      'Content-Type': contentType,
+      'Cache-Control': 'no-store',
+      'Content-Length': String(buf.length),
+      ...extraHeaders,
+    },
+    body: buf,
+  };
+}
+
+function makeHtmlResponse(html, status = 200, extraHeaders = {}) {
+  return {
+    status,
+    headers: {
+      'Content-Type': 'text/html; charset=utf-8',
+      'Cache-Control': 'no-store',
+      ...extraHeaders,
+    },
+    body: String(html || ''),
+  };
+}
+
 /** 剥离 /api/pan-workbench 或 /api 双前缀 */
 function normalizeApiRoute(pathname) {
   if (pathname === '/api/pan-workbench/ui' || pathname.startsWith('/api/pan-workbench/ui/')) {
@@ -162,15 +199,54 @@ function sanitizePreferencesForClient(prefs) {
     };
   }
   if (copy.agent) {
+    const cleanProfiles = {};
+    if (copy.agent.profiles && typeof copy.agent.profiles === 'object') {
+      for (const [k, p] of Object.entries(copy.agent.profiles)) {
+        cleanProfiles[k] = {
+          baseUrl: p?.baseUrl || '',
+          model: p?.model || '',
+          hasApiKey: Boolean(p?.apiKeyEnc),
+          apiKeyMasked: p?.apiKeyMasked || p?.apiKeyHint || '',
+        };
+      }
+    }
     copy.agent = {
       providerPreset: copy.agent.providerPreset || 'magpie',
       baseUrl: copy.agent.baseUrl || 'http://127.0.0.1:3425/v1',
       model: copy.agent.model || '',
       hasApiKey: Boolean(copy.agent.apiKeyEnc),
-      apiKeyHint: copy.agent.apiKeyHint || '',
+      apiKeyHint: copy.agent.apiKeyMasked || copy.agent.apiKeyHint || '',
+      apiKeyMasked: copy.agent.apiKeyMasked || copy.agent.apiKeyHint || '',
+      profiles: cleanProfiles,
       temperature: Number(copy.agent.temperature ?? 0.2),
       maxSteps: Number(copy.agent.maxSteps || 6),
     };
+  }
+  if (copy.remoteAccess) {
+    copy.remoteAccess = {
+      enabled: Boolean(copy.remoteAccess.enabled),
+      publicUrl: copy.remoteAccess.publicUrl || '',
+      selectedLanIp: copy.remoteAccess.selectedLanIp || '',
+      accessTokenEnabled: Boolean(copy.remoteAccess.mobileTokenEnc),
+      maskedToken: copy.remoteAccess.mobileTokenHint || '',
+      bindHost: copy.remoteAccess.bindHost || '127.0.0.1',
+    };
+  }
+  if (copy.notifyConfig) {
+    copy.notifyConfig = {
+      enabled: Boolean(copy.notifyConfig.enabled),
+      events: copy.notifyConfig.events || {},
+    };
+  }
+  if (Array.isArray(copy.pushTargets)) {
+    copy.pushTargets = copy.pushTargets.map((t) => {
+      if (!t || typeof t !== 'object') return t;
+      const { tokenEnc, ...rest } = t;
+      return {
+        ...rest,
+        hasToken: Boolean(tokenEnc),
+      };
+    });
   }
   return copy;
 }
@@ -188,6 +264,7 @@ export function createPanWorkbenchRuntime(options = {}) {
 
   const db = new PanDatabase({ dataDir, dbPath: options.dbPath });
   const vault = new CredentialVault({ dataDir, masterKey: options.masterKey });
+  const brandKit = new BrandKitManager({ db, dataDir, eventBus });
   const pool = new AccountPoolManager({
     db,
     vault,
@@ -196,20 +273,53 @@ export function createPanWorkbenchRuntime(options = {}) {
     execFileFn: options.execFileFn,
     spawnFn: options.spawnFn,
     providerFactory: options.providerFactory,
+    brandKit,
   });
   const browserLogin = new BrowserLoginManager({
     pool,
     db,
+    vault,
     eventBus,
     detectBrowserFn: options.detectBrowserFn,
     findPortFn: options.findPortFn,
     spawnFn: options.browserSpawnFn,
     cdpReaderFn: options.cdpReaderFn,
+    cdpCommandFn: options.cdpCommandFn,
+    cdpTargetsFn: options.cdpTargetsFn,
+    qrCaptureFn: options.qrCaptureFn,
+    focusWindowFn: options.focusWindowFn,
+    execFileFn: options.execFileFn,
     pollIntervalMs: options.browserLoginPollMs,
     defaultTimeoutMs: options.browserLoginTimeoutMs,
   });
+  const googleOAuth = new GoogleOAuthManager({
+    pool,
+    db,
+    eventBus,
+    httpClient: options.httpClient,
+  });
+  const googleRcloneAuth = new GoogleRcloneAuthManager({
+    dataDir,
+    pool,
+    eventBus,
+    httpClient: options.httpClient,
+    execFileFn: options.execFileFn,
+    spawnFn: options.spawnFn,
+  });
+  const crossDiskBridge = new CrossDiskBridgeEngine({
+    db,
+    pool,
+    dataDir,
+    eventBus,
+    brandKit,
+    getDiskSpaceFn: options.getDiskSpaceFn,
+  });
   const searchGateway = new SearchGateway({ db, vault, httpClient: options.httpClient, eventBus });
-  const library = new LibraryStore({ db, vault, pool, httpClient: options.httpClient, eventBus });
+  if (options.seedOfficialSource === true) {
+    searchGateway.ensureOfficialDefaultSource();
+  }
+  const library = new LibraryStore({ db, vault, pool, crossDiskBridge, httpClient: options.httpClient, eventBus });
+  searchGateway.setLibrary(library);
   const isolationVault = new PersonalIsolationVault({
     dataDir,
     vaultPath: options.isolationDbPath,
@@ -219,6 +329,28 @@ export function createPanWorkbenchRuntime(options = {}) {
     spawnFn: options.spawnFn,
   });
   const tasks = new TaskQueueManager({ db, eventBus });
+  const fileManager = new CloudFileManager({ db, pool, tasks, brandKit, eventBus });
+  const remoteAccess = new RemoteAccessManager({
+    db,
+    vault,
+    defaultHost: options.host || process.env.PAN_HOST || process.env.HOST || '127.0.0.1',
+    defaultPort: Number(options.port ?? process.env.PAN_PORT ?? process.env.PORT ?? 43120),
+    networkInterfacesFn: options.networkInterfacesFn,
+  });
+  const notifier = new NotificationManager({ db, vault, eventBus, httpClient: options.httpClient });
+  const promoManager = new PromoAndAutoPostManager({
+    db,
+    vault,
+    library,
+    eventBus,
+    httpClient: options.httpClient,
+    startTimer: options.startAutoPostTimer !== false,
+  });
+  const backupManager = new BackupMigrateManager({ db, vault, notifier });
+  const pushTargets = new PushTargetsManager({ db, vault, library, eventBus, httpClient: options.httpClient });
+  fileManager.setLibrary(library);
+  fileManager.setPushTargets(pushTargets);
+  let onToggleLanListener = null;
 
   const protectedRoots = [repoRoot, dataDir];
 
@@ -243,12 +375,17 @@ export function createPanWorkbenchRuntime(options = {}) {
       const targets = Array.isArray(detected.targetProviders) ? detected.targetProviders.filter(Boolean) : [];
       if (targets.length === 0) return;
       const hotPref = db.getPreference('hotFolder') || {};
+      // 源头防杂乱归档：按子目录名或剧名自动推导网盘归档文件夹（单文件归进 /HeyangPan_Archive/<剧名>，目录由 uploadLocalDirectory 自动以目录名建文件夹）
+      const archiveFolder = inferArchiveFolderName(detected.path, detected.dir);
+      const remoteDir = detected.isDirectory ? '/HeyangPan_Archive' : `/HeyangPan_Archive/${archiveFolder}`;
       tasks.createTask({
         type: 'local_ingest',
-        title: `热文件夹循环上传：${detected.name}`,
+        title: `热文件夹自动归档上传：${detected.name}`,
         payload: {
           path: detected.path,
-          title: detected.name,
+          title: detected.isDirectory ? detected.name : archiveFolder,
+          remoteDir,
+          inferredArchiveFolder: archiveFolder,
           targetProviders: targets,
           cleanAds: hotPref.autoCleanAds !== false,
           packZip: Boolean(hotPref.autoZip),
@@ -258,6 +395,7 @@ export function createPanWorkbenchRuntime(options = {}) {
           stableSeconds: Number(detected.stableSeconds ?? hotPref.stableSeconds ?? 10),
           cleanupEmptyDirs: detected.cleanupEmptyDirs !== false,
           stopCleanupAtDir: detected.dir,
+          attachBrandKit: hotPref.attachBrandKit,
           fromHotFolder: true,
         },
       });
@@ -267,7 +405,7 @@ export function createPanWorkbenchRuntime(options = {}) {
   // 统一本地全品类加工与多盘上传任务处理器（含四道防误删门禁：默认关闭/静默稳定期/全目标100%校验/系统目录保护锁）
   const runLocalIngestPipeline = async (payload = {}, ctx = null) => {
     const report = (patch) => (ctx ? ctx.report(patch) : null);
-    const localPath = String(payload.path || payload.localPath || '').trim();
+    const localPath = String(payload.path || payload.dirPath || payload.localPath || payload.targetPath || '').trim();
     if (!localPath || !fs.existsSync(localPath)) {
       return { ok: false, code: 'FILE_NOT_FOUND', message: `本地路径不存在: ${localPath}` };
     }
@@ -326,149 +464,617 @@ export function createPanWorkbenchRuntime(options = {}) {
       }
     }
 
-    let uploadArtifactPath = localPath;
-    let zipInfo = null;
-    if (payload.packZip || (fs.statSync(localPath).isDirectory() && (payload.targetProviders || []).some((p) => p === 'quark' || p === 'baidu'))) {
-      report({ progress: 65, stage: 'packing_zip' });
-      zipInfo = createZipArchive({ sourcePath: localPath, excludeAdFiles: payload.cleanAds !== false });
-      uploadArtifactPath = zipInfo.outputZipPath;
+    const targets = Array.isArray(payload.targetProviders) ? payload.targetProviders.map((p) => String(p).trim().toLowerCase()).filter(Boolean) : [];
+    const isPrivateOnly = Boolean(payload.privateOnly);
+    const targetBrandPlans = new Map();
+    for (const provider of targets) {
+      targetBrandPlans.set(
+        provider,
+        brandKit.resolveAttachPlan({
+          scene: 'local_ingest',
+          override: payload.attachBrandKit,
+          provider,
+          privateOnly: isPrivateOnly,
+          assetIds: payload.brandKitAssetIds || null,
+          placement: payload.brandKitPlacement || '',
+        })
+      );
     }
 
-    const targets = Array.isArray(payload.targetProviders) ? payload.targetProviders.map((p) => String(p).trim().toLowerCase()).filter(Boolean) : [];
+    const sourceIsDir = fs.statSync(localPath).isDirectory();
+    // 仅当用户显式开启 packZip === true 时才打包 ZIP；文件夹默认保留原始目录结构在网盘自动建立同名目录逐文件上传，杜绝巨型同步 ZIP 阻塞与杂乱！
+    const shouldPackZip = Boolean(payload.packZip === true);
+
+    // 预初始化全部目标网盘的逐盘实时状态（若为增量补跑，完整保留先前已成功的盘回执）
+    const previousPerProvider =
+      payload.previousPerProvider && typeof payload.previousPerProvider === 'object' ? payload.previousPerProvider : {};
+    const livePerProvider = {};
+    for (const [prevP, prevInfo] of Object.entries(previousPerProvider)) {
+      if (prevInfo && prevInfo.ok === true) {
+        livePerProvider[prevP] = { ...prevInfo };
+      }
+    }
+    for (const tp of targets) {
+      livePerProvider[tp] = {
+        provider: tp,
+        ok: false,
+        status: 'waiting',
+        progress: 0,
+        shareUrl: '',
+        passcode: '',
+        accountId: '',
+        remotePath: '',
+        code: 'WAITING',
+        message: '排队等待上传',
+      };
+    }
+    const displayTargets = Array.isArray(payload.originalTargetProviders) && payload.originalTargetProviders.length > 0
+      ? [...new Set([...payload.originalTargetProviders, ...targets])]
+      : [...new Set([...Object.keys(livePerProvider), ...targets])];
+
+    const stagingRoot = path.join(dataDir, 'tmp-brand-stage', `ing_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 8)}`);
+    let uploadArtifactPath = localPath;
+    let brandedZipInfo = null;
+    let brandedZipMeta = [];
+    let zipInfo = null;
+    const brandKitAttached = [];
+    const brandKitWarnings = [];
     const uploadResults = [];
     const createdLinks = [];
     let googleBackupStatus = 'none';
     let googleBackupPath = '';
 
-    for (let i = 0; i < targets.length; i++) {
-      if (ctx?.isCancelled()) {
-        return {
-          ok: false,
-          code: 'CANCELLED',
-          message: '任务已取消，已保护本地源文件不被删除',
-          uploadResults,
-          localDeleted: false,
-          reclaimedBytes: 0,
+    try {
+      if (shouldPackZip) {
+        report({
+          progress: 60,
+          stage: 'packing_zip',
+          targetProviders: targets,
+          perProvider: livePerProvider,
+        });
+        const firstBrandedPlan = [...targetBrandPlans.values()].find((p) => p?.shouldAttach);
+        const needsCleanZip =
+          !firstBrandedPlan ||
+          targets.length === 0 ||
+          targets.some((p) => !targetBrandPlans.get(p)?.shouldAttach && (p !== 'google_drive' || payload.packZip));
+
+        if (needsCleanZip) {
+          zipInfo = createZipArchive({ sourcePath: localPath, excludeAdFiles: payload.cleanAds !== false });
+          uploadArtifactPath = zipInfo.outputZipPath;
+        }
+        if (firstBrandedPlan) {
+          fs.mkdirSync(stagingRoot, { recursive: true });
+          const baseZipName = `${path.basename(localPath, path.extname(localPath))}_brand_archive.zip`;
+          const outBrandedZip = path.join(stagingRoot, baseZipName);
+          const { extraEntries, attachedMeta } = brandKit.buildZipEntriesFromPlan(firstBrandedPlan);
+          brandedZipInfo = createZipArchive({
+            sourcePath: localPath,
+            outputZipPath: outBrandedZip,
+            excludeAdFiles: payload.cleanAds !== false,
+            extraEntries,
+          });
+          brandedZipMeta = attachedMeta;
+          if (!zipInfo) {
+            uploadArtifactPath = brandedZipInfo.outputZipPath;
+          }
+        }
+      }
+
+      const targetAccountIds = payload.targetAccountIds && typeof payload.targetAccountIds === 'object' ? payload.targetAccountIds : {};
+      const uploadBasePct = shouldPackZip ? 68 : 30;
+      const uploadSpanPct = 95 - uploadBasePct;
+
+      for (let i = 0; i < targets.length; i++) {
+        if (ctx?.isCancelled()) {
+          return {
+            ok: false,
+            code: 'CANCELLED',
+            message: '任务已取消，已保护本地源文件不被删除',
+            uploadResults,
+            perProvider: livePerProvider,
+            brandKitAttached,
+            brandKitWarnings,
+            localDeleted: false,
+            reclaimedBytes: 0,
+          };
+        }
+        const provider = targets[i];
+        const targetBrandPlan = targetBrandPlans.get(provider) || { shouldAttach: false, assets: [] };
+        livePerProvider[provider] = {
+          ...livePerProvider[provider],
+          status: 'uploading',
+          progress: 0,
+          code: 'UPLOADING',
+          message: '正在上传中',
         };
+        const providerStartPct = uploadBasePct + Math.round((i / Math.max(1, targets.length)) * uploadSpanPct);
+        report({
+          progress: providerStartPct,
+          stage: `uploading_${provider}`,
+          targetProviders: targets,
+          currentProvider: provider,
+          currentFile: path.basename(localPath),
+          fileIndex: 1,
+          fileTotal: sourceIsDir && !shouldPackZip ? scan.totalFiles : 1,
+          perProvider: livePerProvider,
+          speedBps: 0,
+        });
+
+        const useBrandedZip = Boolean(shouldPackZip && targetBrandPlan.shouldAttach && brandedZipInfo?.outputZipPath);
+        const targetFile =
+          provider === 'google_drive' && !payload.packZip && !targetBrandPlan.shouldAttach
+            ? localPath
+            : useBrandedZip
+              ? brandedZipInfo.outputZipPath
+              : uploadArtifactPath;
+        const inlineBrandPlan = !useBrandedZip && targetBrandPlan.shouldAttach ? targetBrandPlan : null;
+        const defaultRemoteDir =
+          payload.remoteDir ||
+          (provider === 'google_drive' ? 'HeyangPan_ColdBackup' : '/HeyangPan_Archive');
+
+        const uploadStartAt = Date.now();
+        let up;
+        try {
+          if (sourceIsDir && !shouldPackZip && provider !== 'google_drive') {
+            up = await pool.uploadLocalDirectory({
+              localDir: localPath,
+              provider,
+              accountId: String(targetAccountIds[provider] || '').trim(),
+              remoteDir: defaultRemoteDir,
+              folderName: payload.folderName || path.basename(localPath),
+              createShare: true,
+              title: payload.title || scan.name,
+              cleanAds: payload.cleanAds !== false,
+              brandKitPlan: inlineBrandPlan,
+              isCancelled: () => Boolean(ctx?.isCancelled?.()),
+              onProgress: (p) => {
+                const pPct = Math.min(100, Math.max(0, Number(p?.percent || 0)));
+                const overall = uploadBasePct + Math.round(((i + pPct / 100) / Math.max(1, targets.length)) * uploadSpanPct);
+                const speedBps = Number(p?.speedBps || 0);
+                livePerProvider[provider] = {
+                  ...livePerProvider[provider],
+                  status: 'uploading',
+                  progress: pPct,
+                  currentFile: p?.currentFile || '',
+                  fileIndex: Number(p?.fileIndex || 0),
+                  fileTotal: Number(p?.fileTotal || scan.totalFiles || 0),
+                };
+                report({
+                  progress: Math.min(95, overall),
+                  stage: `uploading_${provider}`,
+                  speedBps,
+                  targetProviders: targets,
+                  currentProvider: provider,
+                  currentFile: p?.currentFile || '',
+                  fileIndex: Number(p?.fileIndex || 0),
+                  fileTotal: Number(p?.fileTotal || scan.totalFiles || 0),
+                  perProvider: livePerProvider,
+                });
+              },
+            });
+          } else {
+            up = await pool.uploadLocalFile({
+              localPath: targetFile,
+              provider,
+              accountId: String(targetAccountIds[provider] || '').trim(),
+              remoteDir: defaultRemoteDir,
+              createShare: provider !== 'google_drive',
+              title: payload.title || scan.name,
+              brandKitPlan: inlineBrandPlan,
+              onProgress: (p) => {
+                const pPct = Math.min(100, Math.max(0, Number(p?.percent || 0)));
+                const overall = uploadBasePct + Math.round(((i + pPct / 100) / Math.max(1, targets.length)) * uploadSpanPct);
+                const elapsed = Math.max(0.05, (Date.now() - uploadStartAt) / 1000);
+                const speedBps = Number(p?.speedBps || (p?.uploadedBytes ? Math.round(Number(p.uploadedBytes) / elapsed) : 0));
+                livePerProvider[provider] = {
+                  ...livePerProvider[provider],
+                  status: 'uploading',
+                  progress: pPct,
+                };
+                report({
+                  progress: Math.min(95, overall),
+                  stage: `uploading_${provider}`,
+                  speedBps,
+                  targetProviders: targets,
+                  currentProvider: provider,
+                  currentFile: path.basename(targetFile),
+                  fileIndex: 1,
+                  fileTotal: 1,
+                  perProvider: livePerProvider,
+                });
+              },
+            });
+          }
+        } catch (err) {
+          // 单盘异常绝不中断其余网盘上传
+          up = { ok: false, provider, code: 'UPLOAD_EXCEPTION', message: String(err?.message || err || '上传异常') };
+        }
+        up = up && typeof up === 'object' ? { provider, ...up } : { provider, ok: false, code: 'UPLOAD_FAILED', message: '上传失败' };
+        uploadResults.push(up);
+
+        const okFlag = Boolean(up && up.ok && up.verified !== false);
+        const isSavedNoShare = Boolean(okFlag && provider !== 'google_drive' && !up?.share?.shareUrl && (up?.savedNoShare || up?.shareError));
+        const isExtForbiddenNoShare = Boolean(
+          isSavedNoShare &&
+            (up?.shareError?.code === 'ALIYUN_SHARE_EXT_FORBIDDEN' ||
+              /with extension .* share not allowed|FileExtensionNotSupported|ShareLinkForbidden/i.test(String(up?.shareError?.message || '')))
+        );
+        const isRealNameNoShare = Boolean(
+          isSavedNoShare &&
+            !isExtForbiddenNoShare &&
+            (up?.shareError?.code === 'UC_REAL_NAME_REQUIRED' ||
+              up?.shareError?.code === 'CAIYUN_REAL_NAME_REQUIRED' ||
+              /未实名|实名认证/.test(String(up?.shareError?.message || '')))
+        );
+        const savedNoShareMsg = isExtForbiddenNoShare
+          ? '已存盘（阿里禁分享此后缀）'
+          : isRealNameNoShare
+            ? '已存盘（待实名建链）'
+            : `已存盘（建链失败：${String(up?.shareError?.message || up?.shareError?.code || '未返回公开分享链')}）`;
+        const savedNoShareReason = isExtForbiddenNoShare
+          ? 'saved_no_share_ext_forbidden'
+          : isRealNameNoShare
+            ? 'saved_no_share_need_realname'
+            : String(up?.shareError?.code || 'saved_no_share_share_failed');
+        const providerRemotePath = up?.remotePath || up?.upload?.remote_path || '';
+        livePerProvider[provider] = {
+          provider,
+          ok: okFlag,
+          status: okFlag ? (isSavedNoShare ? 'saved_no_share' : 'succeeded') : 'failed',
+          savedNoShare: isSavedNoShare,
+          needRealName: isRealNameNoShare,
+          progress: 100,
+          shareUrl: up?.share?.shareUrl || '',
+          passcode: up?.share?.passcode || '',
+          accountId: up?.accountId || '',
+          remotePath: providerRemotePath,
+          code: okFlag ? (isSavedNoShare ? (up?.shareError?.code || 'SAVED_NO_SHARE') : 'OK') : up?.code || 'UPLOAD_FAILED',
+          message: okFlag
+            ? isSavedNoShare
+              ? savedNoShareMsg
+              : '上传并校验成功'
+            : up?.message || '上传失败',
+        };
+        report({
+          progress: Math.min(95, uploadBasePct + Math.round(((i + 1) / Math.max(1, targets.length)) * uploadSpanPct)),
+          stage: `uploading_${provider}`,
+          targetProviders: targets,
+          currentProvider: provider,
+          perProvider: livePerProvider,
+          speedBps: 0,
+        });
+
+        if (up?.ok) {
+          if (useBrandedZip) {
+            brandKitAttached.push(
+              ...brandedZipMeta.map((m) => ({ ...m, provider, mode: 'zip_embedded' }))
+            );
+          } else if (Array.isArray(up.brandKitAttached) && up.brandKitAttached.length > 0) {
+            brandKitAttached.push(
+              ...up.brandKitAttached.map((m) => ({ ...m, provider, mode: 'remote_dir' }))
+            );
+          }
+          if (Array.isArray(up.brandKitWarnings) && up.brandKitWarnings.length > 0) {
+            brandKitWarnings.push(...up.brandKitWarnings);
+          }
+        }
+        if (up?.ok && up.share?.shareUrl) {
+          createdLinks.push({
+            provider,
+            shareUrl: up.share.shareUrl,
+            passcode: up.share.passcode || '',
+            accountId: up.accountId || '',
+            remotePath: providerRemotePath,
+            status: 'alive',
+            alive: true,
+          });
+        } else if (isSavedNoShare) {
+          createdLinks.push({
+            provider,
+            shareUrl: '',
+            passcode: '',
+            accountId: up.accountId || '',
+            remotePath: providerRemotePath,
+            status: 'saved_no_share',
+            savedNoShare: true,
+            alive: null,
+            isVoid: false,
+            lastReason: savedNoShareReason,
+          });
+        }
+        if (up?.ok && provider === 'google_drive') {
+          googleBackupStatus = 'backed_up';
+          googleBackupPath = providerRemotePath;
+        }
       }
-      const provider = targets[i];
-      report({ progress: 70 + Math.round((i / Math.max(1, targets.length)) * 24), stage: `uploading_${provider}` });
 
-      const targetFile = provider === 'google_drive' && !payload.packZip ? localPath : uploadArtifactPath;
-      const up = await pool.uploadLocalFile({
-        localPath: targetFile,
-        provider,
-        remoteDir: payload.remoteDir || '/HeyangPan_Archive',
-        createShare: provider !== 'google_drive',
-        title: payload.title || scan.name,
-        onProgress: (p) => {
-          const pct = 70 + Math.round(((i + (p.percent || 0) / 100) / Math.max(1, targets.length)) * 24);
-          report({ progress: Math.min(94, pct), stage: `uploading_${provider}` });
-        },
-      });
-      uploadResults.push(up);
-      if (up.ok && up.share?.shareUrl) {
-        createdLinks.push({ provider, shareUrl: up.share.shareUrl, passcode: up.share.passcode, accountId: up.accountId, status: 'alive', alive: true });
-      }
-      if (up.ok && provider === 'google_drive') {
-        googleBackupStatus = 'backed_up';
-        googleBackupPath = up.upload?.remote_path || '';
-      }
-    }
+      const succeededCount = uploadResults.filter((r) => r && r.ok && r.verified !== false).length;
+      const failedCount = uploadResults.length - succeededCount;
+      const allTargetsSucceeded = targets.length === 0 || failedCount === 0;
+      const isPartial = !allTargetsSucceeded && succeededCount > 0;
 
-    const allTargetsSucceeded = targets.length === 0 || uploadResults.every((r) => r && r.ok && r.verified !== false);
+      // 铁律 1~5 综合门禁：上传校验全部通过 + 无其他并发任务占用同一/父子目录后，才允许执行本地源文件安全删除（同时将全部品牌配套件母本加入不可删保护清单！）
+      const effectiveProtectedRoots = [...protectedRoots, ...brandKit.getProtectedPaths()];
+      let cleanupReport = { deleted: false, reclaimedBytes: 0, code: 'DELETE_DISABLED', message: '未开启上传后自动删源' };
+      if (deleteLocalAfterUpload) {
+        report({ progress: 96, stage: 'verifying_and_cleaning_local' });
+        const currentTaskId = String(ctx?.task?.id || '').trim();
+        const activeOtherTasks = [
+          ...tasks.listTasks({ status: 'running', limit: 200 }),
+          ...tasks.listTasks({ status: 'queued', limit: 200 }),
+        ].filter((t) => t && t.id !== currentTaskId);
+        const activeTaskPaths = activeOtherTasks
+          .map((t) => ({
+            taskId: t.id,
+            title: t.title || '',
+            status: t.status,
+            path: String(t.payload?.path || t.payload?.dirPath || t.payload?.localPath || t.payload?.targetPath || '').trim(),
+          }))
+          .filter((x) => Boolean(x.path));
+        cleanupReport = safeDeleteVerifiedLocalSource({
+          targetPath: localPath,
+          preSnapshot,
+          uploadResults,
+          expectedProviders: targets,
+          enabled: true,
+          cleanupEmptyDirs,
+          stopCleanupAtDir: payload.stopCleanupAtDir || hotFolder.dir || '',
+          protectedRoots: effectiveProtectedRoots,
+          extraArtifactsToDelete: zipInfo?.outputZipPath ? [zipInfo.outputZipPath] : [],
+          activeTaskPaths,
+        });
 
-    // 铁律 1~4 综合门禁：上传校验全部通过后才允许执行本地源文件安全删除
-    let cleanupReport = { deleted: false, reclaimedBytes: 0, code: 'DELETE_DISABLED', message: '未开启上传后自动删源' };
-    if (deleteLocalAfterUpload) {
-      report({ progress: 96, stage: 'verifying_and_cleaning_local' });
-      cleanupReport = safeDeleteVerifiedLocalSource({
-        targetPath: localPath,
-        preSnapshot,
-        uploadResults,
-        expectedProviders: targets,
-        enabled: true,
-        cleanupEmptyDirs,
-        stopCleanupAtDir: payload.stopCleanupAtDir || hotFolder.dir || '',
-        protectedRoots,
-        extraArtifactsToDelete: zipInfo?.outputZipPath ? [zipInfo.outputZipPath] : [],
-      });
-
-      if (cleanupReport.deleted) {
-        const prevReclaimed = Number(db.getPreference('reclaimedBytesTotal') || 0);
-        const nextReclaimed = prevReclaimed + Number(cleanupReport.reclaimedBytes || 0);
-        db.setPreference('reclaimedBytesTotal', nextReclaimed);
-        db.logAudit({
-          actor: payload.fromHotFolder ? 'hotfolder' : 'user',
-          action: 'local.source.deleted',
-          target: localPath,
-          detail: {
+        if (cleanupReport.deleted) {
+          const prevReclaimed = Number(db.getPreference('reclaimedBytesTotal') || 0);
+          const nextReclaimed = prevReclaimed + Number(cleanupReport.reclaimedBytes || 0);
+          db.setPreference('reclaimedBytesTotal', nextReclaimed);
+          db.logAudit({
+            actor: payload.fromHotFolder ? 'hotfolder' : 'user',
+            action: 'local.source.deleted',
+            target: localPath,
+            detail: {
+              reclaimedBytes: cleanupReport.reclaimedBytes,
+              reclaimedBytesTotal: nextReclaimed,
+              deletedFilesCount: cleanupReport.deletedFilesCount,
+              cleanedEmptyDirs: cleanupReport.cleanedEmptyDirs,
+              remoteReceipts: cleanupReport.remoteReceipts,
+            },
+          });
+          eventBus.emit('topology.pulse', {
+            type: 'local_reclaimed',
+            path: localPath,
+            localDeleted: true,
             reclaimedBytes: cleanupReport.reclaimedBytes,
             reclaimedBytesTotal: nextReclaimed,
-            deletedFilesCount: cleanupReport.deletedFilesCount,
-            cleanedEmptyDirs: cleanupReport.cleanedEmptyDirs,
-            remoteReceipts: cleanupReport.remoteReceipts,
-          },
-        });
-        eventBus.emit('topology.pulse', {
-          type: 'local_reclaimed',
-          path: localPath,
-          localDeleted: true,
-          reclaimedBytes: cleanupReport.reclaimedBytes,
-          reclaimedBytesTotal: nextReclaimed,
-        });
-      } else {
-        db.logAudit({
-          actor: payload.fromHotFolder ? 'hotfolder' : 'user',
-          action: 'local.source.delete_blocked',
-          target: localPath,
-          detail: { code: cleanupReport.code, message: cleanupReport.message },
-        });
+          });
+        } else {
+          db.logAudit({
+            actor: payload.fromHotFolder ? 'hotfolder' : 'user',
+            action: 'local.source.delete_blocked',
+            target: localPath,
+            detail: { code: cleanupReport.code, message: cleanupReport.message },
+          });
+        }
+      }
+
+      let libraryItem = null;
+      if (payload.saveToLibrary !== false) {
+        const mergeTargetId = String(payload.mergeIntoLibraryItemId || '').trim();
+        if (mergeTargetId) {
+          libraryItem = library.mergeLinksToItem(mergeTargetId, {
+            links: createdLinks,
+            googleBackupStatus,
+            googleBackupPath,
+            localPath: cleanupReport.deleted ? '' : undefined,
+          });
+        }
+        if (!libraryItem) {
+          libraryItem = library.createItem({
+            title: String(payload.title || scan.name).trim(),
+            category: payload.category || scan.primaryCategory,
+            sourceType: 'local_ingest',
+            localPath: cleanupReport.deleted ? '' : (zipInfo ? zipInfo.outputZipPath : localPath),
+            sizeBytes: (brandedZipInfo || zipInfo) ? (brandedZipInfo || zipInfo).sizeBytes : scan.totalSizeBytes,
+            fileCount: scan.totalFiles,
+            googleBackupStatus,
+            googleBackupPath,
+            links: createdLinks,
+          });
+        }
+      }
+
+      const perProvider = {};
+      for (const [prevP, prevInfo] of Object.entries(previousPerProvider)) {
+        if (prevInfo && prevInfo.ok === true) {
+          perProvider[prevP] = { ...prevInfo };
+        }
+      }
+      for (const r of uploadResults) {
+        if (!r || !r.provider) continue;
+        const okFlag = Boolean(r.ok && r.verified !== false);
+        const isSavedNoShare = Boolean(okFlag && r.provider !== 'google_drive' && !r.share?.shareUrl && (r.savedNoShare || r.shareError));
+        const isExtForbiddenNoShare = Boolean(
+          isSavedNoShare &&
+            (r.shareError?.code === 'ALIYUN_SHARE_EXT_FORBIDDEN' ||
+              /with extension .* share not allowed|FileExtensionNotSupported|ShareLinkForbidden/i.test(String(r.shareError?.message || '')))
+        );
+        const isRealNameNoShare = Boolean(
+          isSavedNoShare &&
+            !isExtForbiddenNoShare &&
+            (r.shareError?.code === 'UC_REAL_NAME_REQUIRED' ||
+              r.shareError?.code === 'CAIYUN_REAL_NAME_REQUIRED' ||
+              /未实名|实名认证/.test(String(r.shareError?.message || '')))
+        );
+        perProvider[r.provider] = {
+          provider: r.provider,
+          ok: okFlag,
+          status: okFlag ? (isSavedNoShare ? 'saved_no_share' : 'succeeded') : 'failed',
+          savedNoShare: isSavedNoShare,
+          needRealName: isRealNameNoShare,
+          progress: 100,
+          shareUrl: r.share?.shareUrl || '',
+          passcode: r.share?.passcode || '',
+          accountId: r.accountId || '',
+          remotePath: r.remotePath || r.upload?.remote_path || '',
+          code: okFlag ? (isSavedNoShare ? (r.shareError?.code || 'SAVED_NO_SHARE') : 'OK') : r.code || 'UPLOAD_FAILED',
+          message: okFlag
+            ? isSavedNoShare
+              ? isExtForbiddenNoShare
+                ? '已存盘（阿里禁分享此后缀）'
+                : isRealNameNoShare
+                  ? '已存盘（待实名建链）'
+                  : `已存盘（建链失败：${String(r.shareError?.message || r.shareError?.code || '未返回公开分享链')}）`
+              : '上传并校验成功'
+            : r.message || '上传失败',
+        };
+      }
+
+      const mergedEntries = Object.values(perProvider);
+      const mergedSucceededCount = mergedEntries.filter((e) => e && e.ok === true).length;
+      const mergedFailedCount = mergedEntries.filter((e) => !e || e.ok !== true).length;
+      const effectiveAllSucceeded = targets.length === 0 ? allTargetsSucceeded : mergedFailedCount === 0 && allTargetsSucceeded;
+      const effectiveIsPartial = !effectiveAllSucceeded && mergedSucceededCount > 0;
+
+      const localDeleteProtection = {
+        enabled: deleteLocalAfterUpload,
+        deleted: Boolean(cleanupReport.deleted),
+        blocked: Boolean(deleteLocalAfterUpload && !cleanupReport.deleted),
+        code: cleanupReport.code || (deleteLocalAfterUpload ? 'DELETE_BLOCKED' : 'DELETE_DISABLED'),
+        reason: cleanupReport.message || '',
+        reclaimedBytes: Number(cleanupReport.reclaimedBytes || 0),
+      };
+
+      const terminalStatus = effectiveAllSucceeded ? 'completed' : effectiveIsPartial ? 'partial' : 'failed';
+      const finalPayload = {
+        ok: effectiveAllSucceeded || effectiveIsPartial,
+        partial: effectiveIsPartial,
+        allTargetsSucceeded: effectiveAllSucceeded,
+        status: terminalStatus,
+        code: effectiveAllSucceeded ? 'OK' : effectiveIsPartial ? 'PARTIAL_SUCCESS' : 'UPLOAD_FAILED',
+        message: effectiveAllSucceeded
+          ? cleanupReport.deleted
+            ? `全部网盘上传校验通过，已安全删除本地源并释放 ${cleanupReport.reclaimedBytes} 字节`
+            : payload.retryOfTaskId
+              ? '失败盘增量补传已全部完成，并已合并回原资料库条目'
+              : '本地加工与上传已完成'
+          : effectiveIsPartial
+            ? deleteLocalAfterUpload
+              ? `部分网盘上传成功（${mergedSucceededCount}/${displayTargets.length}），其余网盘失败；循环腾空间 4 道防误删锁已自动拦截，本地源文件 100% 完好保留`
+              : `部分网盘上传成功（${mergedSucceededCount}/${displayTargets.length}），请查看逐盘回执`
+            : deleteLocalAfterUpload
+              ? `全部目标网盘上传失败，循环腾空间 4 道防误删锁已自动拦截，本地源文件完好保留（${cleanupReport.message}）`
+              : '目标网盘上传失败，请检查号池状态后重试',
+        targetProviders: displayTargets,
+        retriedProviders: payload.retryOfTaskId ? targets : undefined,
+        retryOfTaskId: payload.retryOfTaskId || '',
+        preserveStructure: Boolean(sourceIsDir && !shouldPackZip),
+        scan: { name: scan.name, primaryCategory: scan.primaryCategory, totalFiles: scan.totalFiles, totalSizeBytes: scan.totalSizeBytes },
+        cleanedAds,
+        mergedVideos,
+        zipInfo: brandedZipInfo || zipInfo,
+        brandKitAttached,
+        brandKitWarnings,
+        uploadResults,
+        perProvider,
+        links: createdLinks,
+        libraryItem,
+        localDeleted: Boolean(cleanupReport.deleted),
+        reclaimedBytes: Number(cleanupReport.reclaimedBytes || 0),
+        reclaimedBytesTotal: Number(db.getPreference('reclaimedBytesTotal') || 0),
+        localDeleteProtection,
+        deletePolicy: {
+          requested: deleteLocalAfterUpload,
+          stableSeconds,
+          cleanupEmptyDirs,
+          code: cleanupReport.code,
+          message: cleanupReport.message,
+          remoteReceipts: cleanupReport.remoteReceipts || [],
+        },
+      };
+      report({
+        progress: 100,
+        speedBps: 0,
+        stage: terminalStatus,
+        targetProviders: displayTargets,
+        perProvider,
+      });
+      return finalPayload;
+    } finally {
+      // 始终清理本次临时装配目录，零残留且绝不触碰用户原目录或品牌母本
+      try {
+        if (fs.existsSync(stagingRoot)) {
+          fs.rmSync(stagingRoot, { recursive: true, force: true });
+        }
+      } catch {
+        // ignore
       }
     }
+  };
 
-    let libraryItem = null;
-    if (payload.saveToLibrary !== false) {
-      libraryItem = library.createItem({
-        title: String(payload.title || scan.name).trim(),
-        category: payload.category || scan.primaryCategory,
-        sourceType: 'local_ingest',
-        localPath: cleanupReport.deleted ? '' : uploadArtifactPath,
-        sizeBytes: zipInfo ? zipInfo.sizeBytes : scan.totalSizeBytes,
-        fileCount: scan.totalFiles,
-        googleBackupStatus,
-        googleBackupPath,
-        links: createdLinks,
-      });
+  /** 智能双轨单条目转存/跨盘桥接并自动聚合多盘链路至同一条资料库记录 */
+  const executeDualTrackRelayItem = async (it = {}, payload = {}, { onProgress = null, isCancelled = () => false } = {}) => {
+    const shareUrl = String(it.shareUrl || it.url || payload.shareUrl || payload.url || '').trim();
+    const passcode = String(it.passcode ?? payload.passcode ?? '').trim();
+    const rawTargets = Array.isArray(it.targetProviders) && it.targetProviders.length > 0
+      ? it.targetProviders
+      : Array.isArray(payload.targetProviders) && payload.targetProviders.length > 0
+        ? payload.targetProviders
+        : it.provider || payload.provider
+          ? [it.provider || payload.provider]
+          : [];
+    const coldBackupGoogle = Boolean(it.coldBackupGoogle ?? payload.coldBackupGoogle);
+    const attachBrandKit = it.attachBrandKit !== undefined ? it.attachBrandKit : payload.attachBrandKit;
+    const targetAccountIds =
+      it.targetAccountIds && typeof it.targetAccountIds === 'object'
+        ? it.targetAccountIds
+        : payload.targetAccountIds && typeof payload.targetAccountIds === 'object'
+          ? payload.targetAccountIds
+          : null;
+
+    const res = await crossDiskBridge.bridgeShareToTargets({
+      shareUrl,
+      passcode,
+      sourceProvider: it.sourceProvider || it.provider || '',
+      targetProviders: rawTargets,
+      targetAccountIds,
+      selectedFids: Array.isArray(it.selectedFids) ? it.selectedFids : Array.isArray(payload.selectedFids) ? payload.selectedFids : [],
+      coldBackupGoogle,
+      title: it.title || payload.title || '',
+      cleanAds: payload.cleanAds !== false,
+      attachBrandKit,
+      brandKitAssetIds: it.brandKitAssetIds || payload.brandKitAssetIds || null,
+      brandKitPlacement: it.brandKitPlacement || payload.brandKitPlacement || '',
+      privateOnly: Boolean(it.privateOnly || payload.privateOnly),
+      onProgress,
+      isCancelled,
+    });
+
+    if (res.ok && payload.saveToLibrary !== false) {
+      const mergeTargetId = String(it.mergeIntoLibraryItemId || payload.mergeIntoLibraryItemId || '').trim();
+      let item = null;
+      if (mergeTargetId) {
+        item = library.mergeLinksToItem(mergeTargetId, {
+          links: Array.isArray(res.links) ? res.links : [],
+          googleBackupStatus: res.googleBackupStatus || 'none',
+          googleBackupPath: res.googleBackupPath || '',
+        });
+      }
+      if (!item) {
+        item = library.createItem({
+          title: it.title || payload.title || res.title || '跨盘同步资料',
+          category: it.category || payload.category || '',
+          sourceType: res.mode === 'same_disk_relay' ? 'relay' : 'cross_disk_bridge',
+          sizeBytes: Number(res.sizeBytes || 0),
+          fileCount: Number(res.fileCount || 0),
+          googleBackupStatus: res.googleBackupStatus || 'none',
+          googleBackupPath: res.googleBackupPath || '',
+          links: Array.isArray(res.links) ? res.links : [],
+        });
+        eventBus.emit('library.update', { action: 'created', itemId: item.id, mode: res.mode });
+      }
+      res.libraryItem = item;
     }
-
-    const finalPayload = {
-      ok: allTargetsSucceeded,
-      code: allTargetsSucceeded ? 'OK' : 'PARTIAL_OR_UPLOAD_FAILED',
-      message: allTargetsSucceeded
-        ? cleanupReport.deleted
-          ? `全部网盘上传校验通过，已安全删除本地源并释放 ${cleanupReport.reclaimedBytes} 字节`
-          : '本地加工与上传已完成'
-        : `部分或全部目标网盘上传失败，已硬拦截保留本地源文件（${cleanupReport.message}）`,
-      scan: { name: scan.name, primaryCategory: scan.primaryCategory, totalFiles: scan.totalFiles, totalSizeBytes: scan.totalSizeBytes },
-      cleanedAds,
-      mergedVideos,
-      zipInfo,
-      uploadResults,
-      libraryItem,
-      localDeleted: Boolean(cleanupReport.deleted),
-      reclaimedBytes: Number(cleanupReport.reclaimedBytes || 0),
-      reclaimedBytesTotal: Number(db.getPreference('reclaimedBytesTotal') || 0),
-      deletePolicy: {
-        requested: deleteLocalAfterUpload,
-        stableSeconds,
-        cleanupEmptyDirs,
-        code: cleanupReport.code,
-        message: cleanupReport.message,
-        remoteReceipts: cleanupReport.remoteReceipts || [],
-      },
-    };
-    return finalPayload;
+    return res;
   };
 
   tasks.registerExecutor('local_ingest', runLocalIngestPipeline);
@@ -476,34 +1082,132 @@ export function createPanWorkbenchRuntime(options = {}) {
     const items = Array.isArray(payload.items) ? payload.items : [];
     const results = [];
     for (let i = 0; i < items.length; i++) {
-      if (ctx.isCancelled()) return { ok: false, code: 'CANCELLED', message: '批量换链任务已取消', results };
+      if (ctx.isCancelled()) return { ok: false, code: 'CANCELLED', message: '批量转存/跨盘桥接任务已取消', results };
+      if (ctx.isPaused()) return { ok: true, paused: true, message: '任务已暂停', results };
       const it = items[i];
-      ctx.report({ progress: Math.round((i / Math.max(1, items.length)) * 95), stage: `relaying_${i + 1}_of_${items.length}` });
-      const res = await pool.relayShareUrl({
-        shareUrl: it.shareUrl || it.url,
-        passcode: it.passcode || '',
-        provider: it.provider || '',
-        title: it.title || '',
-        cleanAds: payload.cleanAds !== false,
+      const basePct = Math.round((i / Math.max(1, items.length)) * 95);
+      const spanPct = Math.max(1, Math.round(95 / Math.max(1, items.length)));
+      ctx.report({ progress: basePct, stage: `relaying_${i + 1}_of_${items.length}` });
+
+      const res = await executeDualTrackRelayItem(it, payload, {
+        isCancelled: () => ctx.isCancelled() || ctx.isPaused(),
+        onProgress: (p) => {
+          const inner = Math.min(100, Math.max(0, Number(p.progress || 0)));
+          const overall = Math.min(98, basePct + Math.round((inner / 100) * spanPct));
+          ctx.report({
+            progress: overall,
+            stage: p.stage || `relaying_${i + 1}_of_${items.length}`,
+            speedBps: Number(p.speedBps || 0),
+          });
+        },
       });
-      if (res.ok && payload.saveToLibrary !== false) {
-        library.createItem({
-          title: it.title || res.title || '换链资料',
-          category: it.category || '',
-          sourceType: 'relay',
-          links: [{ provider: res.provider, shareUrl: res.shareUrl, passcode: res.passcode, accountId: res.accountId, status: 'alive', alive: true }],
-        });
-      }
       results.push({ input: it, ...res });
     }
-    return { ok: results.some((r) => r.ok) || items.length === 0, total: items.length, succeeded: results.filter((r) => r.ok).length, results };
+    const aggregateBatchRelaySummary = (resultsList, totalItems) => {
+      const succeeded = resultsList.filter((r) => r.ok).length;
+      const allLinks = [];
+      const allTrackResults = [];
+      const allErrors = [];
+      const previousPerProvider =
+        payload.previousPerProvider && typeof payload.previousPerProvider === 'object' ? payload.previousPerProvider : {};
+      const mergedPerProvider = {};
+      for (const [prevP, prevInfo] of Object.entries(previousPerProvider)) {
+        if (prevInfo && prevInfo.ok === true) {
+          mergedPerProvider[prevP] = { ...prevInfo };
+        }
+      }
+      let hasAnyPartialItem = false;
+      let maxLocalDiskPeakBytes = 0;
+      const seenTransferModes = new Set();
+
+      for (const r of resultsList) {
+        if (r.partial || r.code === 'PARTIAL_SUCCESS') hasAnyPartialItem = true;
+        if (Number(r.localDiskPeakBytes || 0) > maxLocalDiskPeakBytes) {
+          maxLocalDiskPeakBytes = Number(r.localDiskPeakBytes || 0);
+        }
+        if (r.transferMode) seenTransferModes.add(r.transferMode);
+        if (Array.isArray(r.links)) allLinks.push(...r.links);
+        if (Array.isArray(r.trackResults)) allTrackResults.push(...r.trackResults);
+        if (Array.isArray(r.errors)) allErrors.push(...r.errors);
+        if (r.perProvider && typeof r.perProvider === 'object') {
+          for (const [prov, info] of Object.entries(r.perProvider)) {
+            const prev = mergedPerProvider[prov];
+            if (!prev || (!prev.ok && info.ok) || (prev.ok && !info.ok)) {
+              mergedPerProvider[prov] = prev && prev.ok && !info.ok
+                ? { ...info, partial: true, message: `${prev.message || '部分成功'}；${info.message || '部分失败'}` }
+                : { ...info };
+            }
+          }
+        }
+      }
+
+      const overallTransferMode = seenTransferModes.has('rolling_file_cache')
+        ? 'rolling_file_cache'
+        : seenTransferModes.has('zero_disk_stream')
+          ? 'zero_disk_stream'
+          : seenTransferModes.has('zero_disk_instant')
+            ? 'zero_disk_instant'
+            : 'same_disk_instant';
+
+      const mergedEntries = Object.values(mergedPerProvider);
+      const anyMergedOk = mergedEntries.some((e) => e && e.ok === true);
+      const anyMergedFail = mergedEntries.some((e) => !e || e.ok !== true);
+      const ok = succeeded > 0 || anyMergedOk || totalItems === 0;
+      const partial = ok && totalItems > 0 && (succeeded < totalItems || hasAnyPartialItem || allErrors.length > 0 || anyMergedFail);
+      const code = !ok
+        ? resultsList[0]?.code || 'ALL_RELAY_FAILED'
+        : partial
+          ? 'PARTIAL_SUCCESS'
+          : 'OK';
+      const errBrief = allErrors
+        .slice(0, 3)
+        .map((e) => `${e.provider ? `${e.provider}: ` : ''}${e.message || e.code || '失败'}`)
+        .join('；');
+      const message = !ok
+        ? resultsList[0]?.message || '批量转存/跨盘桥接全部失败'
+        : partial
+          ? `批量双轨同步部分成功（${succeeded}/${totalItems} 项产出链路，存在失败目标：${errBrief || '详见逐盘回执'}）`
+          : payload.retryOfTaskId
+            ? '失败盘增量补同步已全部完成，并已合并回原资料库条目'
+            : `批量双轨同步完成：成功 ${succeeded}/${totalItems} 项`;
+
+      const displayTargets = Array.isArray(payload.originalTargetProviders) && payload.originalTargetProviders.length > 0
+        ? [...new Set([...payload.originalTargetProviders, ...Object.keys(mergedPerProvider)])]
+        : [...new Set([...(Array.isArray(payload.targetProviders) ? payload.targetProviders : []), ...Object.keys(mergedPerProvider)])];
+      const firstLibItem = resultsList.find((r) => r?.libraryItem)?.libraryItem || null;
+
+      return {
+        ok,
+        partial,
+        allTargetsSucceeded: ok && !partial,
+        code,
+        message,
+        targetProviders: displayTargets,
+        retryOfTaskId: payload.retryOfTaskId || '',
+        libraryItem: firstLibItem,
+        transferMode: overallTransferMode,
+        localDiskPeakBytes: maxLocalDiskPeakBytes,
+        preserveStructure: true,
+        total: totalItems,
+        succeeded,
+        failedCount: allErrors.length,
+        links: allLinks,
+        perProvider: mergedPerProvider,
+        targetResults: allTrackResults,
+        trackResults: allTrackResults,
+        errors: allErrors,
+        results: resultsList,
+      };
+    };
+
+    return aggregateBatchRelaySummary(results, items.length);
   });
 
   function configureHotFolder(opts = {}) {
     const pref = db.getPreference('hotFolder') || {};
     const isCycle = opts.mode === 'cycle';
     const wantEnabled = opts.enabled !== undefined ? Boolean(opts.enabled) : isCycle ? true : !hotFolder.enabled;
-    const dir = String(opts.dir ?? pref.dir ?? '').trim();
+    const dir = String(opts.dir ?? opts.dirPath ?? opts.path ?? pref.dir ?? '').trim();
     const pollIntervalSec = Math.max(2, Number(opts.pollIntervalSec ?? pref.pollIntervalSec ?? 15));
     const deleteLocalAfterUpload =
       opts.deleteLocalAfterUpload !== undefined
@@ -602,6 +1306,12 @@ export function createPanWorkbenchRuntime(options = {}) {
     library,
     tasks,
     hotFolder,
+    crossDiskBridge,
+    fileManager,
+    promoManager,
+    brandKit,
+    notifier,
+    backupManager,
     eventBus,
     httpClient: options.httpClient,
     ingestHandler: async (args) => {
@@ -701,17 +1411,29 @@ export function createPanWorkbenchRuntime(options = {}) {
   /** 核心统一 API 分发器（与传输层无关，Node HTTP 与 Web Fetch 共用） */
   async function dispatchApi({ method, apiPath, query, body, headers, remoteAddress, isLoopbackOverride = null }) {
     const reqHeaders = normalizeHeaders(headers);
-    const isLoopback = isLoopbackOverride === true ? true : isLoopbackAddress(remoteAddress, reqHeaders);
-    const currentDeployMode = db.getPreference('deployMode') || deployMode;
+    const isLoopback =
+      isLoopbackOverride === true ? true : isLoopbackOverride === false ? false : isLoopbackAddress(remoteAddress, reqHeaders);
+    const currentDeployMode = deployMode !== 'local' ? deployMode : db.getPreference('deployMode') || deployMode;
 
-    // 鉴权门禁（仅当设置 PAN_ACCESS_TOKEN 时启用，放行 /health）
-    if (accessToken && apiPath !== '/health') {
+    // 鉴权门禁（PAN_ACCESS_TOKEN 全局门禁，以及非本机局域网/公网访问时的 mobileAccessToken 门禁，放行 /health）
+    if (apiPath !== '/health') {
       const authHeader = reqHeaders.authorization || '';
       const bearer = authHeader.startsWith('Bearer ') ? authHeader.slice(7).trim() : '';
       const headerToken = reqHeaders['x-pan-token'] || '';
       const queryToken = query.get('token') || query.get('access_token') || '';
-      if (bearer !== accessToken && headerToken !== accessToken && queryToken !== accessToken) {
-        return makeJsonResponse({ ok: false, code: 'UNAUTHORIZED', message: '访问令牌无效或缺失，请提供正确的 PAN_ACCESS_TOKEN' }, 401);
+      const suppliedToken = bearer || headerToken || queryToken;
+
+      if (accessToken) {
+        if (suppliedToken !== accessToken && !(remoteAccess.isRemoteEnabled() && remoteAccess.verifyRemoteToken(suppliedToken))) {
+          return makeJsonResponse({ ok: false, code: 'UNAUTHORIZED', message: '访问令牌无效或缺失，请提供正确的 PAN_ACCESS_TOKEN' }, 401);
+        }
+      } else if (!isLoopback && remoteAccess.isRemoteEnabled() && remoteAccess.getActiveMobileToken()) {
+        if (!remoteAccess.verifyRemoteToken(suppliedToken)) {
+          return makeJsonResponse(
+            { ok: false, code: 'REMOTE_TOKEN_REQUIRED', message: '远程手机访问鉴权失败，请重新扫描桌面端手机操控二维码或核对访问令牌' },
+            401
+          );
+        }
       }
     }
 
@@ -720,7 +1442,7 @@ export function createPanWorkbenchRuntime(options = {}) {
       if (method === 'GET' && apiPath === '/health') {
         const [ffmpegTools, rcloneInfo] = await Promise.all([
           detectFfmpegTools({ execFileFn: options.execFileFn }),
-          detectRcloneBinary({ execFileFn: options.execFileFn }),
+          detectRcloneBinary({ dataDir, execFileFn: options.execFileFn }),
         ]);
         const isoGate = isolationVault.assertAccessAllowed({ remoteAddress, headers: reqHeaders, deployMode: currentDeployMode });
         return makeJsonResponse({
@@ -751,6 +1473,120 @@ export function createPanWorkbenchRuntime(options = {}) {
         });
       }
 
+      // 1.5 本机目录与文件可视化浏览（仅本机或已通过管理员鉴权的会话可用）
+      if (method === 'GET' && apiPath === '/system/fs/browse') {
+        const rawTarget = String(query.get('path') || '').trim();
+        const mode = String(query.get('mode') || 'all').trim().toLowerCase() === 'dirs' ? 'dirs' : 'all';
+        const extRaw = String(query.get('ext') || '').trim();
+        const allowedExts = extRaw
+          ? new Set(
+              extRaw
+                .split(',')
+                .map((s) => s.trim().toLowerCase())
+                .filter(Boolean)
+                .map((s) => (s.startsWith('.') ? s : `.${s}`))
+            )
+          : null;
+
+        const roots = [];
+        if (process.platform === 'win32') {
+          for (let code = 65; code <= 90; code++) {
+            const drive = `${String.fromCharCode(code)}:\\`;
+            try {
+              if (fs.existsSync(drive)) {
+                roots.push({ name: `${String.fromCharCode(code)}:`, path: drive, isDir: true });
+              }
+            } catch {
+              // ignore inaccessible drive
+            }
+          }
+        } else {
+          roots.push({ name: '/', path: '/', isDir: true });
+        }
+
+        const homeDir = os.homedir();
+        const shortcuts = [];
+        for (const sc of [
+          { name: '桌面', p: path.join(homeDir, 'Desktop') },
+          { name: '下载', p: path.join(homeDir, 'Downloads') },
+          { name: '文档', p: path.join(homeDir, 'Documents') },
+          { name: '用户主目录', p: homeDir },
+        ]) {
+          try {
+            if (sc.p && fs.existsSync(sc.p) && fs.statSync(sc.p).isDirectory()) {
+              shortcuts.push({ name: sc.name, path: sc.p, isDir: true });
+            }
+          } catch {
+            // ignore
+          }
+        }
+
+        if (!rawTarget) {
+          return makeJsonResponse({
+            ok: true,
+            currentPath: '',
+            parentPath: '',
+            mode,
+            roots,
+            shortcuts,
+            entries: roots.map((r) => ({ name: r.name, path: r.path, isDir: true, sizeBytes: 0, ext: '', updatedAt: '' })),
+          });
+        }
+
+        let resolvedPath = path.resolve(rawTarget);
+        try {
+          if (!fs.existsSync(resolvedPath)) {
+            return makeJsonResponse({ ok: false, code: 'PATH_NOT_FOUND', message: `目录不存在: ${resolvedPath}`, roots, shortcuts }, 404);
+          }
+          const st = fs.statSync(resolvedPath);
+          if (!st.isDirectory()) {
+            resolvedPath = path.dirname(resolvedPath);
+          }
+        } catch (err) {
+          return makeJsonResponse({ ok: false, code: 'PATH_INACCESSIBLE', message: `无权访问路径: ${err?.message || err}`, roots, shortcuts }, 403);
+        }
+
+        const parsedRoot = path.parse(resolvedPath).root;
+        const parentPath = resolvedPath === parsedRoot ? '' : path.dirname(resolvedPath);
+        const entries = [];
+        try {
+          const dirents = fs.readdirSync(resolvedPath, { withFileTypes: true });
+          for (const d of dirents) {
+            const fullPath = path.join(resolvedPath, d.name);
+            let isDir = d.isDirectory();
+            let sizeBytes = 0;
+            let updatedAt = '';
+            try {
+              const st = fs.statSync(fullPath);
+              isDir = st.isDirectory();
+              sizeBytes = isDir ? 0 : Number(st.size || 0);
+              updatedAt = st.mtime ? st.mtime.toISOString() : '';
+            } catch {
+              // 无权限访问的系统条目（如 System Volume Information）静默跳过，绝不抛 500
+              continue;
+            }
+            if (mode === 'dirs' && !isDir) continue;
+            const ext = isDir ? '' : path.extname(d.name).toLowerCase();
+            if (!isDir && allowedExts && allowedExts.size > 0 && !allowedExts.has(ext)) continue;
+            entries.push({ name: d.name, path: fullPath, isDir, sizeBytes, ext, updatedAt });
+            if (entries.length >= 600) break;
+          }
+        } catch (err) {
+          return makeJsonResponse({ ok: false, code: 'READ_DIR_FAILED', message: `无法读取目录内容: ${err?.message || err}`, currentPath: resolvedPath, parentPath, roots, shortcuts }, 403);
+        }
+
+        entries.sort((a, b) => Number(b.isDir) - Number(a.isDir) || a.name.localeCompare(b.name, 'zh-CN'));
+        return makeJsonResponse({
+          ok: true,
+          currentPath: resolvedPath,
+          parentPath,
+          mode,
+          roots,
+          shortcuts,
+          entries,
+        });
+      }
+
       // 2. 偏好设置
       if (apiPath === '/preferences') {
         if (method === 'GET') {
@@ -775,6 +1611,9 @@ export function createPanWorkbenchRuntime(options = {}) {
           if (patch.autoCleanupEmptyDirs !== undefined) {
             patch.autoCleanupEmptyDirs = Boolean(patch.autoCleanupEmptyDirs);
           }
+          if (patch.crossDiskMaxBytes !== undefined) {
+            patch.crossDiskMaxBytes = Math.max(64 * 1024 * 1024, Number(patch.crossDiskMaxBytes));
+          }
           if (patch.opc && typeof patch.opc === 'object' && patch.opc.token !== undefined) {
             const rawTok = String(patch.opc.token || '').trim();
             patch.opc = {
@@ -795,8 +1634,108 @@ export function createPanWorkbenchRuntime(options = {}) {
           return makeJsonResponse({ ok: true, sources: searchGateway.listSources() });
         }
         if (method === 'POST') {
-          const source = searchGateway.createSource(body || {});
+          const payload = { ...(body || {}) };
+          if (payload.siteLoginSessionId && !String(payload.cookie || '').trim()) {
+            const capturedCookie = browserLogin.getCapturedCustomSiteCookie(payload.siteLoginSessionId, { consume: true });
+            if (!capturedCookie) {
+              return makeJsonResponse(
+                { ok: false, code: 'SITE_LOGIN_SESSION_EXPIRED', message: '网站登录态会话已过期或已使用，请重新点击「打开网站一键登录」提取登录态' },
+                400
+              );
+            }
+            payload.cookie = capturedCookie;
+          }
+          delete payload.siteLoginSessionId;
+          const source = searchGateway.createSource(payload);
           return makeJsonResponse({ ok: true, source }, 201);
+        }
+      }
+      if (method === 'POST' && apiPath === '/sources/telegram/import-channels') {
+        const res = searchGateway.importTelegramChannels(body || {});
+        return makeJsonResponse(res, res.ok ? 200 : 400);
+      }
+      if (method === 'POST' && apiPath === '/sources/detect-html') {
+        let cookieForDetect = String(body?.cookie || '').trim();
+        if (!cookieForDetect && body?.siteLoginSessionId) {
+          cookieForDetect = browserLogin.getCapturedCustomSiteCookie(body.siteLoginSessionId, { consume: false });
+        }
+        if (!cookieForDetect && body?.sourceId) {
+          cookieForDetect = searchGateway.getDecryptedSourceCookie(body.sourceId);
+        }
+        const res = await searchGateway.detectHtmlSource({
+          url: body?.url || body?.searchUrlTemplate || body?.baseUrl || '',
+          sampleKeyword: body?.sampleKeyword || body?.keyword || '',
+          cookie: cookieForDetect,
+          charset: body?.charset || 'auto',
+          queryEncoding: body?.queryEncoding || 'auto',
+          timeoutMs: body?.timeoutMs,
+        });
+        return makeJsonResponse(res, typeof res.status === 'number' ? res.status : res.ok ? 200 : 400);
+      }
+      // 3.1 通用个人资源站 / 会员站本机 CDP 一键辅助登录提取 Cookie（严格 127.0.0.1 回环保护）
+      if (apiPath === '/sources/site-login/start' || apiPath.startsWith('/sources/site-login/')) {
+        if (!isLoopback || currentDeployMode === 'server') {
+          return makeJsonResponse(
+            {
+              ok: false,
+              code: 'LOOPBACK_ONLY',
+              message: '安全策略：通用网站本机一键辅助登录提取 Cookie 仅允许 127.0.0.1 / ::1 本机直连使用（服务器远程模式已禁用）',
+            },
+            403
+          );
+        }
+        if (method === 'POST' && apiPath === '/sources/site-login/start') {
+          const res = await browserLogin.startCustomSiteSession(body || {});
+          return makeJsonResponse(res, res.ok ? 200 : typeof res.status === 'number' ? res.status : 400);
+        }
+        const siteQrMatch = /^\/sources\/site-login\/([^/]+)\/qr$/.exec(apiPath);
+        if (siteQrMatch && method === 'GET') {
+          const sid = decodeURIComponent(siteQrMatch[1]);
+          const refresh = query.get('refresh') === '1' || query.get('refresh') === 'true';
+          const wantRaw = query.get('raw') === '1' || query.get('raw') === 'true';
+          const res = await browserLogin.captureCustomSiteQr(sid, { refresh });
+          if (wantRaw && res.ok && res.buffer) {
+            return makeBinaryResponse(res.buffer, res.contentType || 'image/png', 200);
+          }
+          const { buffer: _omitBuf, ...jsonPayload } = res;
+          return makeJsonResponse(jsonPayload, typeof res.status === 'number' ? res.status : res.ok ? 200 : 400);
+        }
+        const siteFocusMatch = /^\/sources\/site-login\/([^/]+)\/focus$/.exec(apiPath);
+        if (siteFocusMatch && method === 'POST') {
+          const res = await browserLogin.focusCustomSiteSession(decodeURIComponent(siteFocusMatch[1]));
+          return makeJsonResponse(res, typeof res.status === 'number' ? res.status : res.ok ? 200 : 400);
+        }
+        const siteClickMatch = /^\/sources\/site-login\/([^/]+)\/click$/.exec(apiPath);
+        if (siteClickMatch && method === 'POST') {
+          const res = await browserLogin.clickCustomSiteAt(decodeURIComponent(siteClickMatch[1]), body || {});
+          return makeJsonResponse(res, typeof res.status === 'number' ? res.status : res.ok ? 200 : 400);
+        }
+        const siteTypeMatch = /^\/sources\/site-login\/([^/]+)\/type$/.exec(apiPath);
+        if (siteTypeMatch && method === 'POST') {
+          const res = await browserLogin.typeCustomSiteText(decodeURIComponent(siteTypeMatch[1]), body || {});
+          return makeJsonResponse(res, typeof res.status === 'number' ? res.status : res.ok ? 200 : 400);
+        }
+        const siteNavMatch = /^\/sources\/site-login\/([^/]+)\/navigate$/.exec(apiPath);
+        if (siteNavMatch && method === 'POST') {
+          const res = await browserLogin.navigateCustomSite(decodeURIComponent(siteNavMatch[1]), body || {});
+          return makeJsonResponse(res, typeof res.status === 'number' ? res.status : res.ok ? 200 : 400);
+        }
+        const siteExtractMatch = /^\/sources\/site-login\/([^/]+)\/extract$/.exec(apiPath);
+        if (siteExtractMatch && method === 'POST') {
+          const res = await browserLogin.extractCustomSiteCookieNow(decodeURIComponent(siteExtractMatch[1]));
+          return makeJsonResponse(res, typeof res.status === 'number' ? res.status : res.ok ? 200 : 400);
+        }
+        const siteIdMatch = /^\/sources\/site-login\/([^/]+)$/.exec(apiPath);
+        if (siteIdMatch) {
+          const sid = decodeURIComponent(siteIdMatch[1]);
+          if (method === 'GET') {
+            const res = await browserLogin.getCustomSiteSessionStatus(sid);
+            return makeJsonResponse(res, res.ok ? 200 : typeof res.status === 'number' ? res.status : 404);
+          }
+          if (method === 'DELETE') {
+            const res = await browserLogin.cancelCustomSiteSession(sid);
+            return makeJsonResponse(res);
+          }
         }
       }
       const srcTestMatch = /^\/sources\/([^/]+)\/test$/.exec(apiPath);
@@ -808,7 +1747,19 @@ export function createPanWorkbenchRuntime(options = {}) {
       if (srcIdMatch) {
         const sid = decodeURIComponent(srcIdMatch[1]);
         if (method === 'PATCH' || method === 'PUT') {
-          const source = searchGateway.updateSource(sid, body || {});
+          const patch = { ...(body || {}) };
+          if (patch.siteLoginSessionId && !String(patch.cookie || '').trim()) {
+            const capturedCookie = browserLogin.getCapturedCustomSiteCookie(patch.siteLoginSessionId, { consume: true });
+            if (!capturedCookie) {
+              return makeJsonResponse(
+                { ok: false, code: 'SITE_LOGIN_SESSION_EXPIRED', message: '网站登录态会话已过期或已使用，请重新点击「打开网站一键登录」提取登录态' },
+                400
+              );
+            }
+            patch.cookie = capturedCookie;
+          }
+          delete patch.siteLoginSessionId;
+          const source = searchGateway.updateSource(sid, patch);
           return source ? makeJsonResponse({ ok: true, source }) : makeJsonResponse({ ok: false, message: '搜索源不存在' }, 404);
         }
         if (method === 'DELETE') {
@@ -827,61 +1778,87 @@ export function createPanWorkbenchRuntime(options = {}) {
         const results = await batchProbeShareLinks(links, { httpClient: options.httpClient, concurrency: Number(body?.concurrency || 5) });
         return makeJsonResponse({ ok: true, count: results.length, results });
       }
+      if (method === 'POST' && apiPath === '/discover/inspect-share') {
+        const res = await inspectShareContents({
+          shareUrl: body?.shareUrl || body?.url || '',
+          passcode: body?.passcode || body?.pwd || '',
+          provider: body?.provider || '',
+          dirId: body?.dirId ?? '',
+          dirPath: body?.dirPath ?? '',
+          keyword: body?.keyword || '',
+          pool,
+          httpClient: options.httpClient,
+        });
+        return makeJsonResponse(res, res.status || (res.ok ? 200 : 400));
+      }
       if (method === 'POST' && apiPath === '/discover/relay') {
-        if (Array.isArray(body?.items) && body.items.length > 0) {
-          if (body.async === true) {
+        const payload = body || {};
+        if (Array.isArray(payload.items) && payload.items.length > 0) {
+          if (payload.async === true) {
             const task = tasks.createTask({
               type: 'batch_relay',
-              title: `批量转存换链 (${body.items.length} 项)`,
-              payload: body,
+              title: `智能双轨同步 (${payload.items.length} 项)`,
+              payload,
             });
             return makeJsonResponse({ ok: true, queued: true, task }, 202);
           }
           const results = [];
-          for (const it of body.items) {
-            const r = await pool.relayShareUrl({
-              shareUrl: it.shareUrl || it.url,
-              passcode: it.passcode || '',
-              provider: it.provider || '',
-              title: it.title || '',
-              cleanAds: body.cleanAds !== false,
-            });
-            if (r.ok && body.saveToLibrary !== false) {
-              library.createItem({
-                title: it.title || r.title || '转存资料',
-                category: it.category || '',
-                sourceType: 'relay',
-                links: [{ provider: r.provider, shareUrl: r.shareUrl, passcode: r.passcode, accountId: r.accountId, status: 'alive', alive: true }],
-              });
-            }
+          for (const it of payload.items) {
+            const r = await executeDualTrackRelayItem(it, payload);
             results.push({ input: it, ...r });
           }
-          return makeJsonResponse({ ok: results.some((r) => r.ok), total: results.length, succeeded: results.filter((r) => r.ok).length, results });
+          const succeeded = results.filter((r) => r.ok).length;
+          const allErrors = results.flatMap((r) => (Array.isArray(r.errors) ? r.errors : []));
+          const allLinks = results.flatMap((r) => (Array.isArray(r.links) ? r.links : []));
+          const allTrackResults = results.flatMap((r) => (Array.isArray(r.trackResults) ? r.trackResults : []));
+          const perProvider = {};
+          for (const r of results) {
+            if (r.perProvider && typeof r.perProvider === 'object') {
+              Object.assign(perProvider, r.perProvider);
+            }
+          }
+          const partial = succeeded > 0 && (succeeded < results.length || allErrors.length > 0 || results.some((r) => r.partial));
+          return makeJsonResponse({
+            ok: succeeded > 0,
+            partial,
+            allTargetsSucceeded: succeeded > 0 && !partial,
+            code: succeeded === 0 ? results[0]?.code || 'ALL_RELAY_FAILED' : partial ? 'PARTIAL_SUCCESS' : 'OK',
+            total: results.length,
+            succeeded,
+            links: allLinks,
+            perProvider,
+            targetResults: allTrackResults,
+            errors: allErrors,
+            message:
+              succeeded > 0
+                ? partial
+                  ? `部分同步成功 ${succeeded}/${results.length} 项（存在失败目标：${allErrors.map((e) => e.message).join('；')}）`
+                  : `成功同步 ${succeeded}/${results.length} 项`
+                : results[0]?.message || '转存/跨盘桥接失败',
+            results,
+          });
         }
 
-        const res = await pool.relayShareUrl({
-          shareUrl: body?.shareUrl || body?.url || '',
-          passcode: body?.passcode || '',
-          provider: body?.provider || '',
-          title: body?.title || '',
-          requiredBytes: Number(body?.requiredBytes || 0),
-          cleanAds: body?.cleanAds !== false,
-        });
-        if (res.ok && body?.saveToLibrary) {
-          const item = library.createItem({
-            title: body?.title || res.title || '转存资料',
-            category: body?.category || '',
-            sourceType: 'relay',
-            links: [{ provider: res.provider, shareUrl: res.shareUrl, passcode: res.passcode, accountId: res.accountId, status: 'alive', alive: true }],
-          });
-          res.libraryItem = item;
-        }
+        const singlePayload = {
+          ...payload,
+          saveToLibrary: Boolean(payload.saveToLibrary),
+        };
+        const res = await executeDualTrackRelayItem(
+          {
+            shareUrl: payload.shareUrl || payload.url || '',
+            passcode: payload.passcode || '',
+            provider: payload.provider || '',
+            title: payload.title || '',
+            category: payload.category || '',
+          },
+          singlePayload
+        );
         return makeJsonResponse(res, res.ok ? 200 : 400);
       }
 
       // 5. 本地全品类加工与热文件夹
       if (method === 'POST' && apiPath === '/ingest/scan-local') {
-        const target = String(body?.path || body?.targetPath || '').trim();
+        const target = String(body?.path || body?.dirPath || body?.targetPath || '').trim();
         if (!target) return makeJsonResponse({ ok: false, message: '请提供本地目录或文件路径 path' }, 400);
         const scan = scanLocalTarget(target, { extraAdPatterns: body?.extraAdPatterns || [] });
         const ffmpegTools = await detectFfmpegTools({ execFileFn: options.execFileFn });
@@ -889,7 +1866,7 @@ export function createPanWorkbenchRuntime(options = {}) {
       }
       if (method === 'POST' && apiPath === '/ingest/clean-ads') {
         const res = cleanLocalAdFiles({
-          targetPath: body?.path || body?.targetPath || '',
+          targetPath: body?.path || body?.dirPath || body?.targetPath || '',
           files: body?.files || null,
           mode: body?.mode || 'quarantine',
         });
@@ -910,12 +1887,12 @@ export function createPanWorkbenchRuntime(options = {}) {
         return makeJsonResponse({ ok: true, ...stats });
       }
       if (method === 'POST' && apiPath === '/ingest/upload') {
-        const target = String(body?.path || body?.localPath || '').trim();
+        const target = String(body?.path || body?.dirPath || body?.localPath || '').trim();
         if (!target) return makeJsonResponse({ ok: false, message: '请提供待上传路径 path' }, 400);
         const task = tasks.createTask({
           type: 'local_ingest',
           title: `本地加工上传：${body?.title || path.basename(target)}`,
-          payload: body || {},
+          payload: { ...(body || {}), path: target },
         });
         return makeJsonResponse({ ok: true, task }, 202);
       }
@@ -928,6 +1905,102 @@ export function createPanWorkbenchRuntime(options = {}) {
       if (method === 'GET' && apiPath === '/tasks') {
         const list = tasks.listTasks({ status: query.get('status') || '', limit: Number(query.get('limit') || 100) });
         return makeJsonResponse({ ok: true, tasks: list, total: list.length });
+      }
+      const taskRetryFailedMatch = /^\/tasks\/([^/]+)\/retry-failed$/.exec(apiPath);
+      if (taskRetryFailedMatch && method === 'POST') {
+        const tid = decodeURIComponent(taskRetryFailedMatch[1]);
+        const origTask = tasks.getTask(tid);
+        if (!origTask) return makeJsonResponse({ ok: false, code: 'TASK_NOT_FOUND', message: '任务不存在' }, 404);
+        if (!['local_ingest', 'batch_relay'].includes(origTask.type)) {
+          return makeJsonResponse({ ok: false, code: 'UNSUPPORTED_TASK_TYPE', message: `任务类型 ${origTask.type} 暂不支持按失败网盘增量补跑` }, 400);
+        }
+
+        const rawPer = origTask.result?.perProvider && typeof origTask.result.perProvider === 'object'
+          ? origTask.result.perProvider
+          : origTask.perProvider && typeof origTask.perProvider === 'object'
+            ? origTask.perProvider
+            : {};
+        const explicitList = Array.isArray(body?.providers)
+          ? [...new Set(body.providers.map((p) => String(p || '').trim().toLowerCase()).filter(Boolean))]
+          : [];
+        const failedProviders = explicitList.length > 0
+          ? explicitList
+          : Object.entries(rawPer)
+              .filter(([, info]) => info && (info.ok !== true || info.status === 'failed'))
+              .map(([p]) => String(p).trim().toLowerCase())
+              .filter(Boolean);
+
+        if (failedProviders.length === 0) {
+          return makeJsonResponse({
+            ok: false,
+            code: 'NO_FAILED_PROVIDERS',
+            message: '该任务当前没有失败的网盘，无需增量补跑',
+          }, 400);
+        }
+
+        const previousPerProvider = {};
+        const skippedSucceededProviders = [];
+        const failedSet = new Set(failedProviders);
+        for (const [p, info] of Object.entries(rawPer)) {
+          if (info && info.ok === true && !failedSet.has(p)) {
+            previousPerProvider[p] = { ...info };
+            skippedSucceededProviders.push(p);
+          }
+        }
+
+        const mergeIntoLibraryItemId = String(
+          origTask.result?.libraryItem?.id ||
+          (Array.isArray(origTask.result?.results) ? origTask.result.results.find((r) => r?.libraryItem?.id)?.libraryItem?.id : '') ||
+          origTask.payload?.mergeIntoLibraryItemId ||
+          ''
+        ).trim();
+        const originalTargetProviders = Array.isArray(origTask.targetProviders) && origTask.targetProviders.length > 0
+          ? [...new Set([...origTask.targetProviders, ...Object.keys(rawPer)])]
+          : [...new Set([...Object.keys(rawPer), ...failedProviders])];
+
+        const fmtNames = (arr) => arr.map((p) => getProviderMeta(p)?.name || p).join('、');
+        const failedNames = fmtNames(failedProviders);
+        const skippedNames = fmtNames(skippedSucceededProviders);
+
+        const nextPayload = {
+          ...(origTask.payload || {}),
+          targetProviders: failedProviders,
+          coldBackupGoogle: failedProviders.includes('google_drive'),
+          originalTargetProviders,
+          previousPerProvider,
+          mergeIntoLibraryItemId,
+          retryOfTaskId: origTask.id,
+        };
+        if (origTask.type === 'batch_relay' && Array.isArray(origTask.payload?.items)) {
+          nextPayload.items = origTask.payload.items.map((it) => ({
+            ...it,
+            targetProviders: failedProviders,
+            coldBackupGoogle: failedProviders.includes('google_drive'),
+            mergeIntoLibraryItemId: it.mergeIntoLibraryItemId || mergeIntoLibraryItemId,
+          }));
+        }
+
+        const baseTitle = String(origTask.title || '任务').replace(/（补跑[^）]*）$/, '').trim();
+        const childTask = tasks.createTask({
+          type: origTask.type,
+          title: `${baseTitle}（补跑 ${failedNames}）`,
+          payload: nextPayload,
+        });
+        db.logAudit({
+          actor: 'user',
+          action: 'tasks.retry_failed',
+          target: childTask.id,
+          detail: { retryOfTaskId: origTask.id, failedProviders, skippedSucceededProviders, mergeIntoLibraryItemId },
+        });
+        return makeJsonResponse({
+          ok: true,
+          task: childTask,
+          retryOfTaskId: origTask.id,
+          failedProviders,
+          skippedSucceededProviders,
+          mergeIntoLibraryItemId,
+          message: `仅补跑 ${failedNames}${skippedNames ? `（已跳过成功的 ${skippedNames}，结果将合并回原资料库条目）` : ''}`,
+        });
       }
       const taskActionMatch = /^\/tasks\/([^/]+)\/(pause|resume|retry|cancel)$/.exec(apiPath);
       if (taskActionMatch && method === 'POST') {
@@ -956,7 +2029,7 @@ export function createPanWorkbenchRuntime(options = {}) {
             query: query.get('q') || query.get('query') || '',
             category: query.get('category') || 'all',
             provider: query.get('provider') || '',
-            health: query.get('health') || '',
+            health: query.get('health') || query.get('status') || '',
             limit: Number(query.get('limit') || 100),
           });
           return makeJsonResponse({ ok: true, ...res });
@@ -981,6 +2054,10 @@ export function createPanWorkbenchRuntime(options = {}) {
         eventBus.emit('library.update', { action: 'health_checked', deadCount: res.deadCount });
         return makeJsonResponse(res);
       }
+      if (method === 'POST' && apiPath === '/library/cleanup-dead') {
+        const res = library.cleanupDeadItems(body || {});
+        return makeJsonResponse(res);
+      }
       if (method === 'POST' && apiPath === '/library/promo-copy') {
         return makeJsonResponse(library.generatePromoCopy(body || {}));
       }
@@ -993,6 +2070,47 @@ export function createPanWorkbenchRuntime(options = {}) {
       if (libHandoffMatch && method === 'POST') {
         const res = await library.handoffToOpc(decodeURIComponent(libHandoffMatch[1]), body || {});
         return makeJsonResponse(res, res.code === 'ITEM_NOT_FOUND' ? 404 : 200);
+      }
+      if (method === 'POST' && apiPath === '/library/batch-push') {
+        const res = await pushTargets.batchPushLibraryItems(body || {});
+        return makeJsonResponse(res, res.status || (res.ok ? 200 : 400));
+      }
+      const libPushMatch = /^\/library\/([^/]+)\/push$/.exec(apiPath);
+      if (libPushMatch && method === 'POST') {
+        const res = await pushTargets.pushLibraryItem(decodeURIComponent(libPushMatch[1]), body || {});
+        return makeJsonResponse(res, res.status || (res.ok ? 200 : 400));
+      }
+
+      // 7.5 外部站点 / Webhook 多目标自定义推送中心
+      if (apiPath === '/push-targets') {
+        if (method === 'GET') {
+          return makeJsonResponse({
+            ok: true,
+            targets: pushTargets.listTargets(),
+            presets: PUSH_TARGET_PRESETS,
+          });
+        }
+        if (method === 'POST') {
+          const res = pushTargets.createTarget(body || {});
+          return makeJsonResponse(res, res.status || (res.ok ? 201 : 400));
+        }
+      }
+      const pushTargetTestMatch = /^\/push-targets\/([^/]+)\/test$/.exec(apiPath);
+      if (pushTargetTestMatch && method === 'POST') {
+        const res = await pushTargets.testTarget(decodeURIComponent(pushTargetTestMatch[1]));
+        return makeJsonResponse(res, res.status || 200);
+      }
+      const pushTargetIdMatch = /^\/push-targets\/([^/]+)$/.exec(apiPath);
+      if (pushTargetIdMatch) {
+        const tid = decodeURIComponent(pushTargetIdMatch[1]);
+        if (method === 'PUT' || method === 'PATCH') {
+          const res = pushTargets.updateTarget(tid, body || {});
+          return makeJsonResponse(res, res.status || (res.ok ? 200 : 400));
+        }
+        if (method === 'DELETE') {
+          const res = pushTargets.deleteTarget(tid);
+          return makeJsonResponse(res, res.status || (res.ok ? 200 : 404));
+        }
       }
       const libIdMatch = /^\/library\/([^/]+)$/.exec(apiPath);
       if (libIdMatch) {
@@ -1041,6 +2159,21 @@ export function createPanWorkbenchRuntime(options = {}) {
           const res = browserLogin.getStatus(query.get('sessionId') || query.get('id') || '');
           return makeJsonResponse(res, res.ok ? 200 : res.status || 404);
         }
+        if (method === 'POST' && apiPath === '/pool/browser-login/focus') {
+          const res = await browserLogin.focusSession(body?.sessionId || body?.id || query.get('sessionId') || query.get('id') || '');
+          return makeJsonResponse(res, res.status || (res.ok ? 200 : 400));
+        }
+        if (method === 'GET' && apiPath === '/pool/browser-login/qr') {
+          const sid = query.get('sessionId') || query.get('id') || '';
+          const refresh = query.get('refresh') === '1' || query.get('refresh') === 'true';
+          const wantRaw = query.get('raw') === '1' || query.get('raw') === 'true';
+          const res = await browserLogin.captureLoginQr(sid, { refresh });
+          if (wantRaw && res.ok && res.buffer) {
+            return makeBinaryResponse(res.buffer, res.contentType || 'image/png', 200);
+          }
+          const { buffer: _omitBuf, ...jsonPayload } = res;
+          return makeJsonResponse(jsonPayload, res.status || (res.ok ? 200 : 400));
+        }
         if (method === 'POST' && apiPath === '/pool/browser-login/extract') {
           const res = await browserLogin.extractNow(body?.sessionId || body?.id || query.get('sessionId') || query.get('id') || '');
           return makeJsonResponse(res, res.status || (res.ok ? 200 : 400));
@@ -1049,6 +2182,92 @@ export function createPanWorkbenchRuntime(options = {}) {
           const res = await browserLogin.cancelSession(body?.sessionId || body?.id || query.get('sessionId') || query.get('id') || '');
           return makeJsonResponse(res);
         }
+      }
+      // 8.5 Google Drive 官方 OAuth 2.0 Loopback PKCE 授权（仅本机 127.0.0.1 可调，免装 rclone）
+      if (apiPath.startsWith('/pool/google-oauth/')) {
+        if (!isLoopback || currentDeployMode === 'server') {
+          return makeJsonResponse(
+            {
+              ok: false,
+              code: 'LOOPBACK_ONLY',
+              message: '安全策略：Google OAuth 2.0 本地回调授权仅允许本机 127.0.0.1 直连发起（服务器模式请使用 Service Account JSON 或在本地授权后迁移）',
+            },
+            403
+          );
+        }
+        if (method === 'POST' && apiPath === '/pool/google-oauth/start') {
+          const hostHdr = String(reqHeaders.host || '');
+          const portFromHdr = Number(hostHdr.split(':')[1] || 0);
+          const effectivePort = portFromHdr || remoteAccess.port || 43120;
+          const res = googleOAuth.startSession({
+            clientId: body?.clientId || body?.client_id || '',
+            clientSecret: body?.clientSecret || body?.client_secret || '',
+            accountName: body?.accountName || body?.name || '',
+            baseDir: body?.baseDir || body?.base_dir || 'HeyangPan_ColdBackup',
+            accountId: body?.accountId || '',
+            port: effectivePort,
+            callbackPrefix: '/api',
+          });
+          return makeJsonResponse(res, res.ok ? 200 : res.status || 400);
+        }
+        if (method === 'GET' && apiPath === '/pool/google-oauth/status') {
+          const res = googleOAuth.getStatus(query.get('sessionId') || query.get('id') || '');
+          return makeJsonResponse(res, res.ok ? 200 : res.status || 404);
+        }
+        if (method === 'GET' && apiPath === '/pool/google-oauth/callback') {
+          const cbRes = await googleOAuth.handleCallback({
+            code: query.get('code') || '',
+            state: query.get('state') || '',
+            error: query.get('error') || '',
+          });
+          if (query.get('format') === 'json' || String(reqHeaders.accept || '').includes('application/json')) {
+            return makeJsonResponse(cbRes, cbRes.ok ? 200 : cbRes.status || 400);
+          }
+          const escHtml = (s) => String(s || '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+          const titleText = cbRes.ok ? 'Google Drive 官方授权成功' : 'Google Drive 授权未完成';
+          const descText = cbRes.ok
+            ? cbRes.session?.message || '已将加密凭据安全写入本机 AES-256-GCM 凭据保险箱并自动探活，现在可以关闭此页面返回禾杨云盘工坊。'
+            : cbRes.message || '授权失败，请返回禾杨云盘工坊重新发起授权。';
+          const badgeColor = cbRes.ok ? '#10b981' : '#ef4444';
+          const html = `<!doctype html><html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>${escHtml(titleText)} · 禾杨云盘工坊</title><style>body{margin:0;min-height:100vh;display:flex;align-items:center;justify-content:center;background:#0b1120;color:#e2e8f0;font-family:-apple-system,BlinkMacSystemFont,"Segoe UI","PingFang SC","Microsoft YaHei",sans-serif}.card{max-width:460px;padding:32px;border-radius:16px;background:#111c33;border:1px solid rgba(148,163,184,.25);box-shadow:0 24px 60px rgba(0,0,0,.45);text-align:center}.dot{display:inline-block;width:14px;height:14px;border-radius:50%;background:${badgeColor};margin-bottom:14px}h1{margin:0 0 12px;font-size:20px;color:#f8fafc}p{margin:0 0 22px;font-size:14px;line-height:1.65;color:#cbd5e1}button{padding:10px 22px;border-radius:10px;border:0;background:#38bdf8;color:#082f49;font-weight:600;cursor:pointer;font-size:14px}</style></head><body><div class="card"><span class="dot"></span><h1>${escHtml(titleText)}</h1><p>${escHtml(descText)}</p><button onclick="window.close()">关闭页面返回禾杨云盘工坊</button></div></body></html>`;
+          return makeHtmlResponse(html, cbRes.ok ? 200 : cbRes.status || 400);
+        }
+      }
+      // 8.6 Google Drive 极简中文一键登录（私有绿色 rclone 自动安装 + rclone authorize "drive"，严格回环 127.0.0.1 保护）
+      if (apiPath.startsWith('/pool/google-rclone/')) {
+        if (!isLoopback || currentDeployMode === 'server') {
+          return makeJsonResponse(
+            {
+              ok: false,
+              code: 'LOOPBACK_ONLY',
+              message: '安全保护：Google Drive 官方组件安装与本机一键授权仅允许本机回环地址 (127.0.0.1) 调用',
+            },
+            403
+          );
+        }
+        if (method === 'GET' && apiPath === '/pool/google-rclone/status') {
+          const sid = query.get('sessionId') || query.get('id') || '';
+          const res = await googleRcloneAuth.getStatus(sid);
+          return makeJsonResponse(res, res.ok ? 200 : res.status || 404);
+        }
+        if (method === 'POST' && apiPath === '/pool/google-rclone/auto-install') {
+          const res = await googleRcloneAuth.autoInstallRclone({
+            downloadUrl: body?.downloadUrl || '',
+          });
+          return makeJsonResponse(res, res.ok ? 200 : res.status || 400);
+        }
+        if (method === 'POST' && apiPath === '/pool/google-rclone/authorize') {
+          const res = await googleRcloneAuth.startAuthorizeSession({
+            accountName: body?.accountName || body?.name || 'Google Drive 冷备通道',
+            baseDir: body?.baseDir || body?.base_dir || 'HeyangPan_ColdBackup',
+            accountId: body?.accountId || '',
+          });
+          return makeJsonResponse(res, res.ok ? 200 : res.status || 400);
+        }
+      }
+      if (method === 'POST' && apiPath === '/pool/probe-all') {
+        const res = await pool.probeAllAccounts({ provider: body?.provider || query.get('provider') || '' });
+        return makeJsonResponse(res);
       }
       if (apiPath === '/pool/accounts') {
         if (method === 'GET') {
@@ -1150,6 +2369,9 @@ export function createPanWorkbenchRuntime(options = {}) {
       if (method === 'GET' && apiPath === '/agent/probe') {
         return makeJsonResponse(await agent.probeModelGateway());
       }
+      if (method === 'POST' && apiPath === '/agent/test') {
+        return makeJsonResponse(await agent.testSlotConnection(body || {}));
+      }
       if (method === 'GET' && apiPath === '/agent/tools') {
         const tools = agent.getToolSpecs();
         return makeJsonResponse({ ok: true, tools, count: tools.length });
@@ -1181,6 +2403,187 @@ export function createPanWorkbenchRuntime(options = {}) {
       }
       if (method === 'POST' && apiPath === '/demo/clear') {
         return makeJsonResponse(clearDemoData());
+      }
+
+      // 13. 在线网盘文件管理（跨盘目录浏览 / 建目录 / 删除 / 实时预览批量重命名 / 勾选批量下载到本地）
+      if (method === 'GET' && apiPath === '/files/list') {
+        const res = await fileManager.listDirectory({
+          accountId: query.get('accountId') || '',
+          dirId: query.get('dirId') || '',
+          dirPath: query.get('dirPath') || '/',
+          page: Number(query.get('page') || 1),
+          size: Number(query.get('size') || 100),
+        });
+        return makeJsonResponse(res, res.ok ? 200 : res.status || 400);
+      }
+      if (method === 'POST' && apiPath === '/files/mkdir') {
+        const res = await fileManager.createDirectory(body || {});
+        return makeJsonResponse(res, res.ok ? 201 : res.status || 400);
+      }
+      if (method === 'POST' && apiPath === '/files/delete') {
+        const res = await fileManager.deleteEntries(body || {});
+        return makeJsonResponse(res, res.ok ? 200 : res.status || 400);
+      }
+      if (method === 'POST' && apiPath === '/files/batch-rename/preview') {
+        const res = fileManager.previewBatchRename(body || {});
+        return makeJsonResponse(res, res.ok ? 200 : 400);
+      }
+      if (method === 'POST' && apiPath === '/files/batch-rename/apply') {
+        const res = await fileManager.applyBatchRename(body || {});
+        return makeJsonResponse(res, res.ok ? 200 : res.status || 400);
+      }
+      if (method === 'POST' && apiPath === '/files/batch-download') {
+        const res = fileManager.createBatchDownloadTask(body || {});
+        return makeJsonResponse(res, res.ok ? 202 : res.status || 400);
+      }
+      if (method === 'POST' && apiPath === '/files/batch-attach-brand-kit') {
+        const res = fileManager.createBatchAttachBrandKitTask(body || {});
+        return makeJsonResponse(res, res.ok ? 202 : res.status || 400);
+      }
+      if (method === 'POST' && apiPath === '/files/move') {
+        const res = await fileManager.moveEntries(body || {});
+        return makeJsonResponse(res, res.ok ? 200 : res.status || 400);
+      }
+      if (method === 'POST' && apiPath === '/files/organize/preview') {
+        const res = await fileManager.organizeDirectory({ ...(body || {}), dryRun: true });
+        return makeJsonResponse(res, res.ok ? 200 : res.status || 400);
+      }
+      if (method === 'POST' && apiPath === '/files/organize/apply') {
+        const res = await fileManager.organizeDirectory({ ...(body || {}), dryRun: false });
+        return makeJsonResponse(res, res.ok ? 200 : res.status || 400);
+      }
+      if (method === 'POST' && apiPath === '/files/share-and-index') {
+        const res = await fileManager.shareAndIndexEntries(body || {});
+        return makeJsonResponse(res, res.ok ? 200 : res.status || 400);
+      }
+
+      // 13.5 可控品牌配套件 / 推广附件配置与资产管理（默认关闭、安全格式白名单、零硬编码文件）
+      if (apiPath === '/brand-kit') {
+        if (method === 'GET') {
+          return makeJsonResponse(brandKit.getState());
+        }
+        if (method === 'PUT' || method === 'PATCH') {
+          const res = brandKit.updateConfig(body || {});
+          return makeJsonResponse(res, res.ok ? 200 : res.status || 400);
+        }
+      }
+      if (apiPath === '/brand-kit/assets') {
+        if (method === 'GET') {
+          return makeJsonResponse({
+            ok: true,
+            assets: brandKit.listAssets(),
+            allowedExtensions: brandKit.getState().allowedExtensions,
+          });
+        }
+        if (method === 'POST') {
+          const res = brandKit.addAsset(body || {});
+          return makeJsonResponse(res, res.ok ? 201 : res.status || 400);
+        }
+      }
+      const brandAssetMatch = /^\/brand-kit\/assets\/([^/]+)$/.exec(apiPath);
+      if (brandAssetMatch) {
+        const assetId = decodeURIComponent(brandAssetMatch[1]);
+        if (method === 'PATCH' || method === 'PUT') {
+          const res = brandKit.updateAsset(assetId, body || {});
+          return makeJsonResponse(res, res.ok ? 200 : res.status || 400);
+        }
+        if (method === 'DELETE') {
+          const res = brandKit.deleteAsset(assetId);
+          return makeJsonResponse(res, res.ok ? 200 : res.status || 400);
+        }
+      }
+
+      // 14. 局域网 / 公网手机扫码远程操控（同时等价挂载 /remote/* 与 /system/remote-access）
+      if (method === 'GET' && (apiPath === '/remote/info' || apiPath === '/system/remote-access')) {
+        const hostHeader = String(reqHeaders.host || '');
+        const [reqHost, reqPortStr] = hostHeader.split(':');
+        const skipProbe = query.get('skipProbe') === '1';
+        const info = await remoteAccess.getRemoteInfoWithProbe({
+          requestHost: reqHost || '',
+          requestPort: Number(reqPortStr || 0),
+          probe: !skipProbe,
+        });
+        return makeJsonResponse(info);
+      }
+      if ((method === 'PUT' || method === 'PATCH') && (apiPath === '/remote/config' || apiPath === '/system/remote-access')) {
+        const res = await remoteAccess.updateConfig(body || {}, { onToggleLanListener });
+        return makeJsonResponse(res, res.ok ? 200 : res.status || 400);
+      }
+
+      // 15. 多渠道实时通知推送
+      if (apiPath === '/notify/config') {
+        if (method === 'GET') return makeJsonResponse(notifier.getConfig());
+        if (method === 'PUT' || method === 'PATCH') return makeJsonResponse(notifier.updateConfig(body || {}));
+      }
+      if (method === 'POST' && apiPath === '/notify/test') {
+        const res = await notifier.sendTest(body || {});
+        return makeJsonResponse(res, res.ok ? 200 : 400);
+      }
+      if (method === 'GET' && apiPath === '/notify/logs') {
+        return makeJsonResponse(notifier.listLogs({ limit: Number(query.get('limit') || 50) }));
+      }
+
+      // 16. 一键数据完整备份与换机无损迁移
+      if (method === 'POST' && apiPath === '/backup/export') {
+        const res = backupManager.exportBackup(body || {});
+        return makeJsonResponse(res, res.ok ? 200 : res.status || 400);
+      }
+      if (method === 'POST' && apiPath === '/backup/import') {
+        const res = backupManager.importBackup(body || {});
+        if (res.ok) eventBus.emit('library.update', { action: 'backup_restored', mode: res.mode });
+        return makeJsonResponse(res, res.ok ? 200 : res.status || 400);
+      }
+
+      // 17. 7 大平台高定排版模板工坊 & 合规群机器人定时推送队列
+      if (apiPath === '/promo/templates') {
+        if (method === 'GET') return makeJsonResponse(promoManager.listTemplates({ platform: query.get('platform') || '' }));
+        if (method === 'POST') {
+          const tpl = promoManager.createTemplate(body || {});
+          return makeJsonResponse({ ok: true, template: tpl }, 201);
+        }
+      }
+      if (method === 'POST' && apiPath === '/promo/render') {
+        return makeJsonResponse(promoManager.renderPromo(body || {}));
+      }
+      const promoTplMatch = /^\/promo\/templates\/([^/]+)$/.exec(apiPath);
+      if (promoTplMatch) {
+        const tid = decodeURIComponent(promoTplMatch[1]);
+        if (method === 'PUT' || method === 'PATCH') {
+          const tpl = promoManager.updateTemplate(tid, body || {});
+          return tpl ? makeJsonResponse({ ok: true, template: tpl }) : makeJsonResponse({ ok: false, message: '模板不存在' }, 404);
+        }
+        if (method === 'DELETE') {
+          const res = promoManager.deleteTemplate(tid);
+          return makeJsonResponse(res, res.ok ? 200 : res.status || 400);
+        }
+      }
+
+      if (apiPath === '/autopost/tasks') {
+        if (method === 'GET') return makeJsonResponse(promoManager.listAutoPostTasks());
+        if (method === 'POST') {
+          const task = promoManager.createAutoPostTask(body || {});
+          return makeJsonResponse({ ok: true, task }, 201);
+        }
+      }
+      if (method === 'GET' && apiPath === '/autopost/logs') {
+        return makeJsonResponse(promoManager.listAutoPostLogs({ taskId: query.get('taskId') || '', limit: Number(query.get('limit') || 50) }));
+      }
+      const apRunMatch = /^\/autopost\/tasks\/([^/]+)\/run-now$/.exec(apiPath);
+      if (apRunMatch && method === 'POST') {
+        const res = await promoManager.runTaskNow(decodeURIComponent(apRunMatch[1]), body || {});
+        return makeJsonResponse(res, res.status || (res.ok ? 200 : 400));
+      }
+      const apIdMatch = /^\/autopost\/tasks\/([^/]+)$/.exec(apiPath);
+      if (apIdMatch) {
+        const aid = decodeURIComponent(apIdMatch[1]);
+        if (method === 'PUT' || method === 'PATCH') {
+          const task = promoManager.updateAutoPostTask(aid, body || {});
+          return task ? makeJsonResponse({ ok: true, task }) : makeJsonResponse({ ok: false, message: '定时推送任务不存在' }, 404);
+        }
+        if (method === 'DELETE') {
+          const deleted = promoManager.deleteAutoPostTask(aid);
+          return deleted ? makeJsonResponse({ ok: true, deletedId: aid }) : makeJsonResponse({ ok: false, message: '定时推送任务不存在' }, 404);
+        }
       }
 
       return makeJsonResponse({ ok: false, code: 'NOT_FOUND', message: `未找到 API 路由: ${method} ${apiPath}` }, 404);
@@ -1263,15 +2666,21 @@ export function createPanWorkbenchRuntime(options = {}) {
 
     // SSE 实时事件流
     if (method === 'GET' && route.apiPath === '/events') {
-      if (accessToken) {
-        const hdrs = normalizeHeaders(req.headers);
-        const bearer = (hdrs.authorization || '').replace(/^Bearer\s+/i, '').trim();
-        const qTok = urlObj.searchParams.get('token') || urlObj.searchParams.get('access_token') || '';
-        if (bearer !== accessToken && hdrs['x-pan-token'] !== accessToken && qTok !== accessToken) {
-          res.writeHead(401, { 'Content-Type': 'application/json; charset=utf-8', ...corsHeaders });
-          res.end(JSON.stringify({ ok: false, code: 'UNAUTHORIZED', message: 'SSE 鉴权失败' }));
-          return true;
-        }
+      const hdrs = normalizeHeaders(req.headers);
+      const sseLoopback = isLoopbackAddress(remoteAddress, hdrs);
+      const bearer = (hdrs.authorization || '').replace(/^Bearer\s+/i, '').trim();
+      const qTok = urlObj.searchParams.get('token') || urlObj.searchParams.get('access_token') || '';
+      const supplied = bearer || hdrs['x-pan-token'] || qTok;
+      const blockedByEnvToken = Boolean(
+        accessToken && supplied !== accessToken && !(remoteAccess.isRemoteEnabled() && remoteAccess.verifyRemoteToken(supplied))
+      );
+      const blockedByRemoteToken = Boolean(
+        !accessToken && !sseLoopback && remoteAccess.isRemoteEnabled() && remoteAccess.getActiveMobileToken() && !remoteAccess.verifyRemoteToken(supplied)
+      );
+      if (blockedByEnvToken || blockedByRemoteToken) {
+        res.writeHead(401, { 'Content-Type': 'application/json; charset=utf-8', ...corsHeaders });
+        res.end(JSON.stringify({ ok: false, code: 'UNAUTHORIZED', message: 'SSE 鉴权失败' }));
+        return true;
       }
 
       res.writeHead(200, {
@@ -1361,7 +2770,7 @@ export function createPanWorkbenchRuntime(options = {}) {
     const urlObj = new URL(request.url, 'http://127.0.0.1');
     const route = normalizeApiRoute(urlObj.pathname);
     const reqHeaders = normalizeHeaders(request.headers);
-    const remoteAddress = String(reqOpts.remoteAddress || (reqOpts.isLoopback ? '127.0.0.1' : '127.0.0.1'));
+    const remoteAddress = String(reqOpts.remoteAddress || (reqOpts.isLoopback === false ? '203.0.113.1' : '127.0.0.1'));
 
     if (route.kind === 'static' || route.kind === 'ui_static') {
       const asset = readStaticAsset(route.subPath, route.injectPrefix);
@@ -1437,16 +2846,22 @@ export function createPanWorkbenchRuntime(options = {}) {
       body,
       headers: reqHeaders,
       remoteAddress,
-      isLoopbackOverride: reqOpts.isLoopback === true ? true : null,
+      isLoopbackOverride: typeof reqOpts.isLoopback === 'boolean' ? reqOpts.isLoopback : null,
     });
     return new Response(result.body, { status: result.status, headers: result.headers });
   }
 
   function close() {
+    promoManager.stop();
     void browserLogin.disposeAll();
+    googleRcloneAuth.shutdown();
     hotFolder.stop();
     isolationVault.close();
     db.close();
+  }
+
+  function setLanToggleHandler(fn) {
+    onToggleLanListener = typeof fn === 'function' ? fn : null;
   }
 
   return {
@@ -1457,13 +2872,22 @@ export function createPanWorkbenchRuntime(options = {}) {
     db,
     vault,
     pool,
+    crossDiskBridge,
     browserLogin,
+    googleOAuth,
+    fileManager,
     searchGateway,
     library,
     isolationVault,
     tasks,
     hotFolder,
+    remoteAccess,
+    notifier,
+    promoManager,
+    brandKit,
+    backupManager,
     agent,
+    setLanToggleHandler,
     dispatchApi,
     handleNodeRequest,
     handleFetchRequest,
@@ -1516,6 +2940,70 @@ export function createPanWorkbenchServer(options = {}) {
 
   const host = String(options.host || process.env.PAN_HOST || process.env.HOST || '127.0.0.1').trim();
   const port = Number(options.port ?? process.env.PAN_PORT ?? process.env.PORT ?? 43120);
+  let activePort = port;
+  let lanAuxServer = null;
+  let lanAuxIp = '';
+
+  const closeLanAux = async () => {
+    if (!lanAuxServer) return;
+    const s = lanAuxServer;
+    lanAuxServer = null;
+    lanAuxIp = '';
+    runtime.remoteAccess.attachLanListener(null);
+    await new Promise((r) => s.close(() => r()));
+  };
+
+  // 支持无重启热启用/关闭/切网卡热重绑局域网接口监听（若主服务仅绑定 127.0.0.1，则按选中 LAN IP 热拉起辅助 HTTP 监听）
+  const toggleLanListener = async ({ enabled, port: targetPort = 0, selectedLanIp = '', rebind = false } = {}) => {
+    const bindPort = Number(targetPort || activePort || port);
+    if (!enabled) {
+      await closeLanAux();
+      return { ok: true, lanListenerActive: false };
+    }
+    if (host === '0.0.0.0' || host === '::') {
+      return { ok: true, lanListenerActive: true, message: '主服务已监听 0.0.0.0，局域网设备可直接扫码连接' };
+    }
+    const info = runtime.remoteAccess.getRemoteInfo();
+    const lanIp = String(selectedLanIp || info.selectedLanIp || '').trim();
+    if (!lanIp || lanIp === '127.0.0.1') {
+      return { ok: false, lanListenerActive: false, message: '未检测到可用局域网 IPv4，请检查网络或配置公网穿透地址' };
+    }
+    if (lanAuxServer && lanAuxIp === lanIp && !rebind) {
+      return { ok: true, lanListenerActive: true, host: lanAuxIp, port: bindPort, message: '局域网辅助监听已在运行' };
+    }
+    if (lanAuxServer) {
+      await closeLanAux();
+    }
+    try {
+      const aux = http.createServer((req, res) => {
+        runtime.handleNodeRequest(req, res).catch((err) => {
+          if (!res.headersSent) {
+            res.writeHead(500, { 'Content-Type': 'application/json; charset=utf-8' });
+            res.end(JSON.stringify({ ok: false, message: String(err?.message || err) }));
+          }
+        });
+      });
+      await new Promise((resolve, reject) => {
+        aux.once('error', reject);
+        aux.listen(bindPort, lanIp, () => {
+          aux.off('error', reject);
+          resolve();
+        });
+      });
+      lanAuxServer = aux;
+      lanAuxIp = lanIp;
+      runtime.remoteAccess.attachLanListener(aux, { host: lanIp, port: bindPort });
+      return { ok: true, lanListenerActive: true, host: lanIp, port: bindPort, message: `已热启用局域网监听 http://${lanIp}:${bindPort}` };
+    } catch (err) {
+      return {
+        ok: false,
+        lanListenerActive: false,
+        message: `热启用局域网监听失败 (${err?.message || err})，请使用 PAN_HOST=0.0.0.0 重启服务`,
+      };
+    }
+  };
+
+  runtime.setLanToggleHandler(toggleLanListener);
 
   return {
     server,
@@ -1527,20 +3015,36 @@ export function createPanWorkbenchServer(options = {}) {
     listen(listenPort = port, listenHost = host) {
       return new Promise((resolve, reject) => {
         server.once('error', reject);
-        server.listen(listenPort, listenHost, () => {
+        server.listen(listenPort, listenHost, async () => {
           server.off('error', reject);
           const addr = server.address();
           const actualPort = typeof addr === 'object' && addr ? addr.port : listenPort;
-          resolve({ host: listenHost, port: actualPort, url: `http://${listenHost}:${actualPort}` });
+          activePort = actualPort;
+          runtime.remoteAccess.setServerBinding({ host: listenHost, port: actualPort });
+          // 服务重启自恢复：若 DB 中已开启局域网手机远程操控，自动重新拉起局域网端口监听，彻底根治重启后手机 ERR_CONNECTION_REFUSED！
+          let lanAutoBind = null;
+          if (runtime.remoteAccess.isRemoteEnabled() && listenHost !== '0.0.0.0' && listenHost !== '::') {
+            lanAutoBind = await toggleLanListener({ enabled: true, port: actualPort }).catch(() => null);
+          }
+          resolve({ host: listenHost, port: actualPort, url: `http://${listenHost}:${actualPort}`, lanAutoBind });
         });
       });
     },
     close() {
       return new Promise((resolve) => {
-        server.close(() => {
-          runtime.close();
-          resolve();
-        });
+        const closeMain = () => {
+          server.close(() => {
+            runtime.close();
+            resolve();
+          });
+        };
+        if (lanAuxServer) {
+          const s = lanAuxServer;
+          lanAuxServer = null;
+          s.close(() => closeMain());
+        } else {
+          closeMain();
+        }
       });
     },
   };

@@ -71,28 +71,34 @@ function parseSimpleCsv(csvText) {
 }
 
 export class LibraryStore {
-  constructor({ db, vault, pool, httpClient = null, eventBus = null } = {}) {
+  constructor({ db, vault, pool, crossDiskBridge = null, httpClient = null, eventBus = null } = {}) {
     this.db = db;
     this.vault = vault;
     this.pool = pool;
+    this.crossDiskBridge = crossDiskBridge;
     this.httpClient = typeof httpClient === 'function' ? httpClient : defaultHttpClient;
     this.eventBus = eventBus;
   }
 
   _serializeLink(row) {
+    const status = row.status || 'unknown';
+    const lastReason = row.last_reason || '';
+    const savedNoShare = status === 'saved_no_share' || lastReason === 'saved_no_share_need_realname';
     return {
       id: row.id,
       itemId: row.item_id,
       provider: row.provider,
       providerName: getProviderMeta(row.provider)?.name || row.provider,
-      shareUrl: row.share_url,
+      shareUrl: row.share_url || '',
       passcode: row.passcode || '',
       accountId: row.account_id || '',
-      status: row.status || 'unknown',
+      status,
+      savedNoShare,
+      remotePath: row.remote_path || '',
       alive: row.alive === null || row.alive === undefined ? null : Boolean(row.alive),
-      isVoid: Boolean(row.is_void),
+      isVoid: savedNoShare ? false : Boolean(row.is_void),
       httpStatus: Number(row.http_status || 0),
-      lastReason: row.last_reason || '',
+      lastReason,
       lastCheckedAt: row.last_checked_at || null,
       createdAt: row.created_at,
       updatedAt: row.updated_at,
@@ -115,14 +121,16 @@ export class LibraryStore {
 
     return itemRows.map((row) => {
       const links = linksByItem.get(row.id) || [];
-      const deadCount = links.filter((l) => l.status === 'dead' || l.isVoid).length;
+      const deadCount = links.filter((l) => !l.savedNoShare && (l.status === 'dead' || l.isVoid)).length;
+      const savedNoShareCount = links.filter((l) => l.savedNoShare || l.status === 'saved_no_share').length;
       const aliveCount = links.filter((l) => l.status === 'alive' || l.status === 'needs_pwd' || l.alive === true).length;
+      const healthyChannelCount = aliveCount + savedNoShareCount;
       const healthStatus =
         links.length === 0
           ? 'no_links'
-          : deadCount === 0 && aliveCount > 0
+          : deadCount === 0 && healthyChannelCount > 0
             ? 'healthy'
-            : deadCount > 0 && aliveCount > 0
+            : deadCount > 0 && healthyChannelCount > 0
               ? 'degraded'
               : deadCount > 0
                 ? 'dead'
@@ -148,6 +156,7 @@ export class LibraryStore {
         healthStatus,
         deadLinkCount: deadCount,
         aliveLinkCount: aliveCount,
+        savedNoShareCount,
         providers: [...new Set(links.map((l) => l.provider))],
         createdAt: row.created_at,
         updatedAt: row.updated_at,
@@ -250,35 +259,93 @@ export class LibraryStore {
 
   addLinkToItem(itemId, link = {}) {
     const shareUrl = String(link.shareUrl || link.share_url || link.url || '').trim();
-    if (!shareUrl) return null;
-    const provider = String(link.provider || detectNetdiskProvider(shareUrl)).trim().toLowerCase();
-    const existing = this.db.db
-      .prepare('SELECT id FROM library_links WHERE item_id = ? AND share_url = ?')
-      .get(itemId, shareUrl);
-    if (existing) return existing.id;
+    const status = String(link.status || 'unknown').trim();
+    const isSavedNoShare = status === 'saved_no_share' || link.savedNoShare === true;
+    const provider = String(link.provider || (shareUrl ? detectNetdiskProvider(shareUrl) : '')).trim().toLowerCase();
+    if (!shareUrl && !(isSavedNoShare && provider)) return null;
+
+    const remotePath = String(link.remotePath || link.remote_path || '').trim();
+    const lastReason = String(
+      link.lastReason || link.last_reason || (isSavedNoShare ? 'saved_no_share_need_realname' : '')
+    ).trim();
+    const ts = nowIso();
+
+    if (shareUrl) {
+      const existing = this.db.db
+        .prepare('SELECT id FROM library_links WHERE item_id = ? AND share_url = ?')
+        .get(itemId, shareUrl);
+      if (existing) return existing.id;
+    } else if (isSavedNoShare) {
+      const existingSaved = this.db.db
+        .prepare("SELECT id FROM library_links WHERE item_id = ? AND provider = ? AND status = 'saved_no_share'")
+        .get(itemId, provider);
+      if (existingSaved) {
+        this.db.db
+          .prepare('UPDATE library_links SET remote_path = ?, last_reason = ?, account_id = ?, updated_at = ? WHERE id = ?')
+          .run(remotePath, lastReason, String(link.accountId || link.account_id || '').trim(), ts, existingSaved.id);
+        return existingSaved.id;
+      }
+    }
 
     const id = createId('lnk');
-    const ts = nowIso();
     this.db.db
       .prepare(
         `INSERT INTO library_links (
-          id, item_id, provider, share_url, passcode, account_id, status, alive, is_void, created_at, updated_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+          id, item_id, provider, share_url, passcode, account_id, status, alive, is_void, last_reason, remote_path, created_at, updated_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
       )
       .run(
         id,
         itemId,
-        provider,
+        provider || 'unknown',
         shareUrl,
         String(link.passcode || link.pwd || '').trim(),
         String(link.accountId || link.account_id || '').trim(),
-        String(link.status || 'unknown'),
-        link.alive === undefined || link.alive === null ? null : link.alive ? 1 : 0,
-        link.isVoid ? 1 : 0,
+        isSavedNoShare ? 'saved_no_share' : status,
+        isSavedNoShare ? null : (link.alive === undefined || link.alive === null ? null : link.alive ? 1 : 0),
+        isSavedNoShare ? 0 : (link.isVoid ? 1 : 0),
+        lastReason,
+        remotePath,
         ts,
         ts
       );
     return id;
+  }
+
+  /** 将增量补跑产出的新网盘链接合并回已有资料库条目（绝不重复建卡；若同盘产出了有效公开链，自动升级替换旧的 saved_no_share / dead 记录） */
+  mergeLinksToItem(itemId, { links = [], googleBackupStatus = '', googleBackupPath = '', localPath = undefined } = {}) {
+    const cleanId = String(itemId || '').trim();
+    if (!cleanId) return null;
+    const existing = this.db.db.prepare('SELECT * FROM library_items WHERE id = ?').get(cleanId);
+    if (!existing) return null;
+
+    const list = Array.isArray(links) ? links : [];
+    for (const l of list) {
+      if (!l || typeof l !== 'object') continue;
+      const shareUrl = String(l.shareUrl || l.share_url || l.url || '').trim();
+      const provider = String(l.provider || (shareUrl ? detectNetdiskProvider(shareUrl) : '')).trim().toLowerCase();
+      if (shareUrl && provider && l.status !== 'saved_no_share') {
+        // 新产出了该盘有效公开分享链：清理同盘旧的 saved_no_share 或死链占位
+        this.db.db
+          .prepare("DELETE FROM library_links WHERE item_id = ? AND provider = ? AND (status = 'saved_no_share' OR status = 'dead' OR is_void = 1)")
+          .run(cleanId, provider);
+      }
+      this.addLinkToItem(cleanId, l);
+    }
+
+    const nextGoogleStatus = googleBackupStatus === 'backed_up' ? 'backed_up' : existing.google_backup_status;
+    const nextGooglePath = googleBackupStatus === 'backed_up' && googleBackupPath ? String(googleBackupPath) : existing.google_backup_path;
+    const nextLocalPath = localPath !== undefined ? String(localPath) : existing.local_path;
+    const ts = nowIso();
+    this.db.db
+      .prepare('UPDATE library_items SET google_backup_status = ?, google_backup_path = ?, local_path = ?, updated_at = ? WHERE id = ?')
+      .run(nextGoogleStatus, nextGooglePath, nextLocalPath, ts, cleanId);
+
+    const updated = this.getItem(cleanId);
+    if (this.eventBus) {
+      this.eventBus.emit('library.update', { action: 'merged_links', itemId: cleanId, addedCount: list.length });
+    }
+    return updated;
   }
 
   updateItem(id, patch = {}) {
@@ -444,26 +511,46 @@ export class LibraryStore {
       return { ok: true, format: 'csv', contentType: 'text/csv; charset=utf-8', content: lines.join('\n'), total: items.length };
     }
 
-    if (fmt === 'markdown') {
-      const md = this.generatePromoCopy({ itemIds: items.map((i) => i.id), style: 'clean' }).text;
-      return { ok: true, format: 'markdown', contentType: 'text/markdown; charset=utf-8', content: md, total: items.length };
+    if (fmt === 'markdown' || fmt === 'promo' || fmt === 'text') {
+      const md = this.generatePromoCopy({ itemIds: items.map((i) => i.id), style: fmt === 'promo' ? 'community' : 'clean' }).text;
+      return {
+        ok: true,
+        format: fmt,
+        contentType: fmt === 'markdown' ? 'text/markdown; charset=utf-8' : 'text/plain; charset=utf-8',
+        content: md,
+        text: md,
+        total: items.length,
+      };
     }
 
     return { ok: true, format: 'json', contentType: 'application/json; charset=utf-8', data: { exportedAt: nowIso(), total: items.length, items } };
   }
 
-  /** 一键批量测活全库或指定资料的所有网盘链接 */
+  /** 一键批量测活全库或指定资料的所有网盘链接（自动跳过 saved_no_share 等无公开分享链的存盘记录） */
   async checkAllLinks({ itemIds = [], concurrency = 5 } = {}) {
-    let rows;
+    let allRows;
     if (Array.isArray(itemIds) && itemIds.length > 0) {
       const placeholders = itemIds.map(() => '?').join(',');
-      rows = this.db.db.prepare(`SELECT * FROM library_links WHERE item_id IN (${placeholders})`).all(...itemIds);
+      allRows = this.db.db.prepare(`SELECT * FROM library_links WHERE item_id IN (${placeholders})`).all(...itemIds);
     } else {
-      rows = this.db.db.prepare('SELECT * FROM library_links').all();
+      allRows = this.db.db.prepare('SELECT * FROM library_links').all();
     }
 
+    const rows = allRows.filter((r) => r.status !== 'saved_no_share' && Boolean(String(r.share_url || '').trim()));
+    const skippedSavedNoShareCount = allRows.length - rows.length;
+
     if (rows.length === 0) {
-      return { ok: true, checkedCount: 0, aliveCount: 0, deadCount: 0, unknownCount: 0, results: [] };
+      return {
+        ok: true,
+        checkedCount: 0,
+        aliveCount: 0,
+        deadCount: 0,
+        sourceDeletedCount: 0,
+        unknownCount: 0,
+        skippedSavedNoShareCount,
+        deadItemIds: [],
+        results: [],
+      };
     }
 
     const probes = await batchProbeShareLinks(
@@ -481,19 +568,33 @@ export class LibraryStore {
     let aliveCount = 0;
     let deadCount = 0;
     let unknownCount = 0;
+    let sourceDeletedCount = 0;
     const results = [];
+    const touchedItemIds = new Set();
 
     for (let i = 0; i < rows.length; i++) {
       const r = rows[i];
+      touchedItemIds.add(r.item_id);
       const p = probes[i] || { status: 'unknown', alive: null, is_void: false, http_status: 0, reason: 'probe_empty' };
       const aliveVal = p.alive === null || p.alive === undefined ? null : p.alive ? 1 : 0;
       updateStmt.run(p.status, aliveVal, p.is_void ? 1 : 0, Number(p.http_status || 0), String(p.reason || ''), ts, ts, r.id);
 
       if (p.status === 'alive' || p.status === 'needs_pwd') aliveCount++;
-      else if (p.status === 'dead') deadCount++;
-      else unknownCount++;
+      else if (p.status === 'dead') {
+        deadCount++;
+        if (p.sourceDeleted || p.reason === 'source_file_deleted_or_empty') sourceDeletedCount++;
+      } else unknownCount++;
 
       results.push({ linkId: r.id, itemId: r.item_id, provider: r.provider, shareUrl: r.share_url, ...p });
+    }
+
+    // 汇总所有链接全部失效的资料条目 ID，方便前端高亮「一键清理失效资料」按钮
+    const deadItemIds = [];
+    for (const iid of touchedItemIds) {
+      const item = this.getItem(iid);
+      if (item && item.links.length > 0 && item.links.every((l) => l.status === 'dead' || l.isVoid)) {
+        deadItemIds.push(iid);
+      }
     }
 
     if (this.eventBus) {
@@ -502,37 +603,140 @@ export class LibraryStore {
         checkedCount: rows.length,
         aliveCount,
         deadCount,
+        sourceDeletedCount,
         unknownCount,
       });
     }
 
-    return { ok: true, checkedCount: rows.length, aliveCount, deadCount, unknownCount, results };
+    return {
+      ok: true,
+      checkedCount: rows.length,
+      aliveCount,
+      deadCount,
+      sourceDeletedCount,
+      unknownCount,
+      skippedSavedNoShareCount,
+      deadItemIds,
+      results,
+    };
+  }
+
+  /** 一键清理失效资料（mode='delete_dead_items' 删除全部链接均失效的条目；mode='prune_dead_links' 仅剔除死链） */
+  cleanupDeadItems({ mode = 'delete_dead_items', itemIds = [] } = {}) {
+    const cleanMode = String(mode || 'delete_dead_items').trim().toLowerCase() === 'prune_dead_links'
+      ? 'prune_dead_links'
+      : 'delete_dead_items';
+    const allowSet = Array.isArray(itemIds) && itemIds.length > 0 ? new Set(itemIds.map(String)) : null;
+
+    if (cleanMode === 'prune_dead_links') {
+      const allDeadLinks = this.db.db
+        .prepare("SELECT id, item_id FROM library_links WHERE status = 'dead' OR is_void = 1")
+        .all();
+      const targetLinks = allowSet ? allDeadLinks.filter((l) => allowSet.has(l.item_id)) : allDeadLinks;
+      if (targetLinks.length > 0) {
+        const delStmt = this.db.db.prepare('DELETE FROM library_links WHERE id = ?');
+        for (const l of targetLinks) delStmt.run(l.id);
+        this.db.logAudit({ actor: 'user', action: 'library.cleanup_dead_links', target: 'library', detail: { count: targetLinks.length } });
+        if (this.eventBus) this.eventBus.emit('library.update', { action: 'dead_links_pruned', count: targetLinks.length });
+      }
+      return {
+        ok: true,
+        mode: cleanMode,
+        removedItemsCount: 0,
+        removedItemIds: [],
+        removedLinksCount: targetLinks.length,
+        message: targetLinks.length > 0 ? `已清理 ${targetLinks.length} 条失效死链` : '当前资料库无失效死链',
+      };
+    }
+
+    const allItems = this.listItems({ limit: 500 }).items;
+    const deadItems = allItems.filter((it) => {
+      if (allowSet && !allowSet.has(it.id)) return false;
+      return it.links.length > 0 && it.links.every((l) => l.status === 'dead' || l.isVoid);
+    });
+
+    const removedItemIds = [];
+    const removedTitles = [];
+    let removedLinksCount = 0;
+    const delItemStmt = this.db.db.prepare('DELETE FROM library_items WHERE id = ?');
+    for (const it of deadItems) {
+      removedLinksCount += it.links.length;
+      removedItemIds.push(it.id);
+      removedTitles.push(it.title);
+      delItemStmt.run(it.id);
+    }
+
+    if (removedItemIds.length > 0) {
+      this.db.logAudit({
+        actor: 'user',
+        action: 'library.cleanup_dead_items',
+        target: 'library',
+        detail: { removedItemsCount: removedItemIds.length, removedLinksCount },
+      });
+      if (this.eventBus) {
+        this.eventBus.emit('library.update', { action: 'dead_items_cleaned', removedItemsCount: removedItemIds.length });
+      }
+    }
+
+    return {
+      ok: true,
+      mode: cleanMode,
+      removedItemsCount: removedItemIds.length,
+      removedItemIds,
+      removedTitles,
+      removedLinksCount,
+      message:
+        removedItemIds.length > 0
+          ? `已清理 ${removedItemIds.length} 条全部失效的资料（含 ${removedLinksCount} 条失效链接）`
+          : '资料库中没有全部链接失效的资料，无需清理',
+    };
   }
 
   /**
-   * 死链补链：
-   * 1. 若存在本地源文件，优先通过号池直传并生成新分享链；
-   * 2. 若存在同盘或其他存活链接，尝试对缺失/死链网盘进行号池转存补链；
-   * 3. 均不可行时返回清晰缺失诊断，绝不伪造补链成功。
+   * 死链补链（真实测活 + 本地原件直传 / 同盘秒转 / 异构跨盘桥接恢复并落库）：
+   * 1. 若尚未测活且未显式指定 targetProviders，先真实测活本条目的全部链接并更新状态；
+   * 2. 存在本地源文件 → 优先通过号池直传并生成新分享链；
+   * 3. 存在同盘存活备用链 → 同盘号池秒转存换新链；
+   * 4. 存在异构网盘存活链且挂载跨盘桥接引擎 → 通过 CrossDiskBridgeEngine 流式跨盘桥接补链；
+   * 5. 均不可行时返回清晰缺失诊断，绝不伪造补链成功。
    */
-  async healItem(id, { targetProviders = [] } = {}) {
-    const item = this.getItem(id);
+  async healItem(id, { targetProviders = [], autoCheck = true } = {}) {
+    let item = this.getItem(id);
     if (!item) return { ok: false, code: 'ITEM_NOT_FOUND', message: '资料不存在' };
+
+    const explicitTargets = Array.isArray(targetProviders)
+      ? [...new Set(targetProviders.map((p) => String(p || '').trim().toLowerCase()).filter(Boolean))]
+      : [];
+
+    let checkReport = null;
+    const hasUnchecked = item.links.some((l) => !l.lastCheckedAt || l.status === 'unknown' || l.status === 'unchecked');
+    const hasDead = item.links.some((l) => l.status === 'dead' || l.isVoid);
+    if (autoCheck !== false && item.links.length > 0 && (hasUnchecked || (!hasDead && explicitTargets.length === 0))) {
+      checkReport = await this.checkAllLinks({ itemIds: [item.id] });
+      item = this.getItem(item.id);
+    }
 
     const deadLinks = item.links.filter((l) => l.status === 'dead' || l.isVoid);
     const providersToHeal =
-      Array.isArray(targetProviders) && targetProviders.length > 0
-        ? targetProviders.map((p) => String(p).toLowerCase())
-        : [...new Set(deadLinks.map((l) => l.provider))];
+      explicitTargets.length > 0 ? explicitTargets : [...new Set(deadLinks.map((l) => l.provider))];
 
     if (providersToHeal.length === 0) {
-      return { ok: true, healedCount: 0, message: '该资料当前无已标记失效的死链，无需补链', item };
+      return {
+        ok: true,
+        healedCount: 0,
+        checkedCount: checkReport?.checkedCount || 0,
+        message: checkReport
+          ? `已完成实测（共检测 ${checkReport.checkedCount} 条链接），全部存活无需补链`
+          : '该资料当前无失效死链，无需补链',
+        item,
+      };
     }
 
     const healed = [];
     const failed = [];
 
     for (const provider of providersToHeal) {
+      // 方案 1：本机源文件直传补链
       if (item.localPath && fs.existsSync(item.localPath)) {
         const up = await this.pool.uploadLocalFile({
           localPath: item.localPath,
@@ -557,8 +761,8 @@ export class LibraryStore {
         continue;
       }
 
-      // 尝试同盘存活备用链转存换新链
-      const aliveSame = item.links.find((l) => l.provider === provider && (l.status === 'alive' || l.alive === true));
+      // 方案 2：同盘存活备用链秒转存换新链
+      const aliveSame = item.links.find((l) => l.provider === provider && (l.status === 'alive' || l.status === 'needs_pwd' || l.alive === true) && !l.isVoid);
       if (aliveSame) {
         const rel = await this.pool.relayShareUrl({
           shareUrl: aliveSame.shareUrl,
@@ -579,60 +783,302 @@ export class LibraryStore {
           healed.push({ provider, via: 'same_disk_relay', shareUrl: rel.shareUrl, passcode: rel.passcode });
           continue;
         }
-        failed.push({ provider, reason: rel.message || '号池转存补链失败' });
+        failed.push({ provider, reason: rel.message || '号池同盘转存补链失败' });
+        continue;
+      }
+
+      // 方案 3：跨盘流式桥接恢复（从其他存活网盘桥接到当前死链网盘）
+      const aliveOther = item.links.find(
+        (l) => l.provider !== provider && (l.status === 'alive' || l.status === 'needs_pwd' || l.alive === true) && !l.isVoid
+      );
+      if (aliveOther && this.crossDiskBridge) {
+        const bridged = await this.crossDiskBridge.bridgeShareToTargets({
+          shareUrl: aliveOther.shareUrl,
+          passcode: aliveOther.passcode,
+          sourceProvider: aliveOther.provider,
+          targetProviders: [provider],
+          title: item.title,
+          cleanAds: true,
+        });
+        const newLink = (bridged.links || []).find((l) => l.provider === provider);
+        if (bridged.ok && newLink?.shareUrl) {
+          this.db.db.prepare('DELETE FROM library_links WHERE item_id = ? AND provider = ? AND (status = ? OR is_void = 1)').run(item.id, provider, 'dead');
+          this.addLinkToItem(item.id, {
+            provider,
+            shareUrl: newLink.shareUrl,
+            passcode: newLink.passcode || '',
+            accountId: newLink.accountId || '',
+            status: 'alive',
+            alive: true,
+          });
+          healed.push({
+            provider,
+            via: 'cross_disk_bridge',
+            fromProvider: aliveOther.provider,
+            shareUrl: newLink.shareUrl,
+            passcode: newLink.passcode || '',
+          });
+          continue;
+        }
+        failed.push({ provider, reason: bridged.message || '跨盘桥接补链失败' });
       } else {
-        failed.push({ provider, reason: '缺少本地副本或同盘存活源链，请补充本地文件或先从冷备取回后重试' });
+        failed.push({ provider, reason: '缺少本地副本或其他存活网盘源链，请补充本地文件或先从冷备取回后重试' });
+      }
+    }
+
+    if (healed.length > 0) {
+      this.db.db.prepare('UPDATE library_items SET updated_at = ? WHERE id = ?').run(nowIso(), item.id);
+      if (this.eventBus) {
+        this.eventBus.emit('library.update', { action: 'healed', itemId: item.id, healedCount: healed.length });
       }
     }
 
     return {
       ok: healed.length > 0,
       healedCount: healed.length,
+      checkedCount: checkReport?.checkedCount || 0,
       healed,
       failed,
+      message:
+        healed.length > 0
+          ? `已成功补链 ${healed.length} 条（${healed.map((h) => `${h.provider}:${h.via}`).join(', ')}）`
+          : failed.map((f) => `${f.provider}: ${f.reason}`).join('；') || '补链失败',
       item: this.getItem(item.id),
     };
   }
 
-  /** 一键生成多盘推广文案（支持简洁清单 / 公众号排版 / 社群转化） */
-  generatePromoCopy({ itemIds = [], style = 'clean', footer = '' } = {}) {
+  /** 一键生成高转化爆款多盘成品推广文案（支持小红书/QQ群/微信朋友圈/知乎/B站/贴吧/微博 7 平台差异化话术与结构化卖点） */
+  generatePromoCopy({ itemIds = [], style = 'clean', platform = '', tone = '', footer = '', customPrompt = '' } = {}) {
     let items = this.listItems({ limit: 200 }).items;
     if (Array.isArray(itemIds) && itemIds.length > 0) {
       const allow = new Set(itemIds);
       items = items.filter((i) => allow.has(i.id));
     }
 
-    const blocks = items.map((item, idx) => {
-      const activeLinks = item.links.filter((l) => l.status !== 'dead' && !l.isVoid);
-      const linkLines = activeLinks.map((l) => {
-        const pname = getProviderMeta(l.provider)?.name || l.provider;
-        const pwdPart = l.passcode ? `（提取码：${l.passcode}）` : '';
-        return style === 'community' ? `- 【${pname}】${l.shareUrl} ${pwdPart}` : `  · ${pname}：${l.shareUrl}${pwdPart}`;
-      });
+    const rawPlat = String(platform || style || 'community').trim().toLowerCase();
+    const normPlat =
+      rawPlat === 'xhs' || rawPlat === 'xiaohongshu'
+        ? 'xiaohongshu'
+        : rawPlat === 'qq' || rawPlat === 'qq_group' || rawPlat === 'community'
+          ? 'qq_group'
+          : rawPlat === 'wechat' || rawPlat === 'moments' || rawPlat === 'wx'
+            ? 'wechat'
+            : rawPlat === 'zhihu'
+              ? 'zhihu'
+              : rawPlat === 'bilibili' || rawPlat === 'bili'
+                ? 'bilibili'
+                : rawPlat === 'tieba'
+                  ? 'tieba'
+                  : rawPlat === 'weibo'
+                    ? 'weibo'
+                    : 'clean';
 
-      if (style === 'wechat') {
-        return [
-          `### ${idx + 1}. ${item.title}`,
-          item.summary ? `> ${item.summary}` : '',
+    const PLATFORM_LABELS = {
+      xiaohongshu: '小红书种草笔记',
+      qq_group: 'QQ群 / 社群转化公告',
+      wechat: '微信朋友圈 / 公众号排版',
+      zhihu: '知乎深度推荐',
+      bilibili: 'B站简介 / 置顶评论',
+      tieba: '百度贴吧防吞楼版',
+      weibo: '微博话题分发',
+      clean: '精致通用推广文案',
+    };
+
+    const CATEGORY_META = {
+      courseware: { label: '系统实战课件', hook: '别再东拼西凑找零散教程了！这套系统化整理好的全套干货直接省下你 90% 的踩坑时间', tags: ['学习干货', '效率提升', '实用教程'] },
+      ppt: { label: '高颜值 PPT 模板合集', hook: '汇报答辩/商业计划书还在熬夜改排版？直接套这套精选模板，10 分钟搞定高级感呈现', tags: ['PPT模板', '职场办公', '汇报神器'] },
+      document: { label: '精选文档与电子资料', hook: '全网高口碑精华文档一次性打包归档，结构清晰、即下即用，建议先存再慢慢消化', tags: ['知识库', '精选文档', '效率资料'] },
+      toolkit: { label: '效率工具与实战源码包', hook: '真正能把日常重复活压成一键搞定的效率利器，已核验目录干净无捆绑广告', tags: ['效率工具', '生产力神器', '实用软件'] },
+      video_series: { label: '高清完结视频合集', hook: '一口气刷完才过瘾！已按集数高清整理归档、去除杂乱广告，随时随地畅快追更', tags: ['高清合集', '精选推荐', '一口气看完'] },
+      archive: { label: '全套精华合集归档', hook: '把最值得反复回看的核心内容整整齐齐归成一包，省去到处找失效链接的烦恼', tags: ['宝藏合集', '网盘干货', '建议收藏'] },
+      other: { label: '精选多盘共享资料', hook: '刚整理完的一份高质量精选资料，目录清爽、多网盘同步备份防走丢', tags: ['宝藏资料', '网盘分享', '建议先转存'] },
+    };
+
+    const fmtSize = (bytes) => {
+      const n = Number(bytes || 0);
+      if (n <= 0) return '';
+      if (n >= 1024 ** 3) return `${(n / 1024 ** 3).toFixed(2)} GB`;
+      if (n >= 1024 ** 2) return `${(n / 1024 ** 2).toFixed(1)} MB`;
+      if (n >= 1024) return `${(n / 1024).toFixed(1)} KB`;
+      return `${n} B`;
+    };
+
+    const detectQualityBadges = (item) => {
+      const text = `${item.title || ''} ${item.summary || ''} ${(item.tags || []).join(' ')}`;
+      const badges = [];
+      if (/4K|2160P|HDR|蓝光/i.test(text)) badges.push('4K 超清画质');
+      else if (/1080P|超清|高清/i.test(text)) badges.push('1080P 高清原画');
+      if (/完结|全集|合集|全套/i.test(text)) badges.push('全套完整无删减');
+      if (/源码|课件|PPT|笔记|讲义/i.test(text)) badges.push('配套课件与实操素材齐全');
+      return badges;
+    };
+
+    const copyBlocks = items.map((item, idx) => {
+      const catInfo = CATEGORY_META[item.category] || CATEGORY_META.other;
+      const activeLinks = (item.links || []).filter(
+        (l) => l.status !== 'dead' && !l.isVoid && l.status !== 'saved_no_share' && Boolean(String(l.shareUrl || '').trim())
+      );
+      const sizeStr = fmtSize(item.sizeBytes);
+      const qualityBadges = detectQualityBadges(item);
+      const providerNames = activeLinks.map((l) => getProviderMeta(l.provider)?.name || l.provider);
+
+      // 构造 3~4 条结构化核心卖点
+      const highlights = [];
+      if (item.summary) highlights.push(item.summary);
+      if (qualityBadges.length > 0) highlights.push(`内容规格：${qualityBadges.join(' · ')}`);
+      const specParts = [];
+      if (item.fileCount > 0) specParts.push(`共 ${item.fileCount} 项精选文件`);
+      if (sizeStr) specParts.push(`总容量 ${sizeStr}`);
+      specParts.push('已去广告清洗、保留清晰原目录结构');
+      highlights.push(`归档整理：${specParts.join('，')}`);
+      if (providerNames.length >= 2) {
+        highlights.push(`多盘容灾：同步提供 ${providerNames.join(' / ')} ${providerNames.length} 大高速通道，按需任选不限速`);
+      } else if (providerNames.length === 1) {
+        highlights.push(`高速直达：已入驻 ${providerNames[0]} 专属高速通道，一键转存永久留档`);
+      }
+      if (customPrompt) highlights.push(`特别说明：${String(customPrompt).trim()}`);
+
+      const linkLines = activeLinks.length > 0
+        ? activeLinks.map((l) => {
+            const pname = getProviderMeta(l.provider)?.name || l.provider;
+            const cleanPwd = String(l.passcode || '').trim();
+            const pwdPart = cleanPwd ? `（提取码：${cleanPwd}）` : '';
+            if (normPlat === 'tieba') return `[${pname}]\n${l.shareUrl}${cleanPwd ? `\n提取码：${cleanPwd}` : ''}`;
+            if (normPlat === 'zhihu' || normPlat === 'wechat') return `- **${pname}**：${l.shareUrl}${pwdPart}`;
+            return `▸ ${pname}：${l.shareUrl}${pwdPart}`;
+          })
+        : ['▸ 暂无可用分享链接（请在资料库先补充或修复链接）'];
+
+      const tagList = [...new Set([...(item.tags || []), ...catInfo.tags])].filter(Boolean).slice(0, 6);
+      const hashtags =
+        normPlat === 'weibo'
+          ? tagList.map((t) => `#${t}#`).join(' ')
+          : tagList.map((t) => `#${t}`).join(' ');
+
+      let bodyText = '';
+      if (normPlat === 'xiaohongshu') {
+        bodyText = [
+          `强烈建议先收藏！终于把《${item.title}》整套高清归档整理好了`,
+          '',
+          catInfo.hook,
+          '',
+          '【为什么强烈推荐这一版】',
+          ...highlights.slice(0, 4).map((h, hi) => `${hi + 1}. ${h}`),
+          '',
+          '【多网盘领取通道】',
           ...linkLines,
-        ]
-          .filter(Boolean)
-          .join('\n');
+          '',
+          '小贴士：建议先点转存到自己网盘再在线看或下载，防止后续和谐失效！需要其他合集欢迎评论区留言~',
+          hashtags,
+        ].join('\n');
+      } else if (normPlat === 'qq_group') {
+        bodyText = [
+          `【群内精选上新】${item.title}`,
+          `${catInfo.hook}`,
+          '',
+          '核心亮点：',
+          ...highlights.slice(0, 4).map((h) => `· ${h}`),
+          '',
+          '领取入口（任选其一，建议先转存防失效）：',
+          ...linkLines,
+          '',
+          footer ? String(footer).trim() : '温馨提示：链接若遇失效请随时在群里 @管理 极速补链，觉得好用记得帮转发支持！',
+          hashtags,
+        ].join('\n');
+      } else if (normPlat === 'wechat') {
+        bodyText = [
+          `### ${items.length > 1 ? `${idx + 1}. ` : ''}${item.title}`,
+          '',
+          `> ${catInfo.hook}`,
+          '',
+          '**精选卖点一览**',
+          ...highlights.slice(0, 4).map((h) => `- ${h}`),
+          '',
+          '**网盘领取通道**',
+          ...linkLines,
+          '',
+          footer ? String(footer).trim() : '建议先保存至个人网盘再打开，方便随时查阅不走丢。',
+        ].join('\n');
+      } else if (normPlat === 'zhihu') {
+        bodyText = [
+          `### 实测整理推荐：${item.title}（${catInfo.label}）`,
+          '',
+          catInfo.hook,
+          '',
+          '**整理说明与核心亮点：**',
+          ...highlights.slice(0, 4).map((h) => `- ${h}`),
+          '',
+          '**多网盘备份获取：**',
+          ...linkLines,
+          '',
+          footer ? String(footer).trim() : '以上内容均已核验目录完整性与链接存活状态，欢迎点赞收藏防迷路。',
+          hashtags,
+        ].join('\n');
+      } else if (normPlat === 'bilibili') {
+        bodyText = [
+          `【本期配套/精选合集】${item.title}`,
+          catInfo.hook,
+          '',
+          ...highlights.slice(0, 3).map((h) => `✔ ${h}`),
+          '',
+          '网盘直达通道（建议先一键转存）：',
+          ...linkLines,
+          '',
+          footer ? String(footer).trim() : '整理不易，觉得有帮助请一键三连支持持续更新！',
+          hashtags,
+        ].join('\n');
+      } else if (normPlat === 'tieba') {
+        bodyText = [
+          `【资源分享】${item.title}`,
+          catInfo.hook,
+          '',
+          ...highlights.slice(0, 3).map((h) => `- ${h}`),
+          '',
+          '多盘备用链接（防吞楼分层整理）：',
+          ...linkLines,
+          '',
+          footer ? String(footer).trim() : '先转存再看防失效，挂了楼中楼踢我秒补！',
+        ].join('\n');
+      } else if (normPlat === 'weibo') {
+        bodyText = [
+          `${hashtags} 【${item.title}】`,
+          `${catInfo.hook}。${highlights[0] || ''}`,
+          ...linkLines,
+          footer ? String(footer).trim() : '先转评赞收藏防走丢，建议立刻转存到个人网盘慢慢看！',
+        ].join('\n');
+      } else {
+        bodyText = [
+          `【${items.length > 1 ? `${idx + 1}. ` : ''}${item.title}】`,
+          catInfo.hook,
+          '',
+          ...highlights.slice(0, 4).map((h) => `· ${h}`),
+          '',
+          '多网盘领取通道：',
+          ...linkLines,
+          '',
+          footer ? String(footer).trim() : '提示：建议先转存到个人网盘再打开，防原链失效。',
+          hashtags,
+        ].join('\n');
       }
 
-      if (style === 'community') {
-        return [`【${item.title}】`, ...linkLines, '提示：建议先转存到个人网盘再查看，防止原链失效。'].join('\n');
-      }
-
-      return [`${idx + 1}. ${item.title}`, ...(linkLines.length ? linkLines : ['  · 暂无可用分享链接'])].join('\n');
+      return {
+        itemId: item.id,
+        title: item.title,
+        platform: normPlat,
+        platformName: PLATFORM_LABELS[normPlat] || '推广文案',
+        tone: tone || '',
+        text: bodyText.trim(),
+      };
     });
 
-    const tail = footer ? `\n\n${String(footer).trim()}` : '';
     return {
       ok: true,
-      style,
+      style: style || normPlat,
+      platform: normPlat,
+      platformName: PLATFORM_LABELS[normPlat] || '推广文案',
       itemCount: items.length,
-      text: blocks.join('\n\n') + tail,
+      copyBlocks,
+      text: copyBlocks.map((b) => b.text).join('\n\n════════════════\n\n'),
     };
   }
 

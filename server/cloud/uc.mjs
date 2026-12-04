@@ -5,20 +5,28 @@
  * 【UC 网盘纯 HTTP 适配器 (server/cloud/uc.mjs)】
  * 协议参考 MIT 开源项目 ucmao/pan-relay（详见 NOTICE.md），纯 Node >=22.13 原生 fetch 实现。
  */
+import crypto from 'node:crypto';
+import fs from 'node:fs';
 import path from 'node:path';
 import {
   BaseNetdiskProvider,
   DEFAULT_BROWSER_UA,
   cleanResourceTitle,
+  computeFileHashes,
   delay,
+  guessMimeType,
   isCloudAdFileName,
+  readFileSlice,
   readHttpResponse,
   sanitizeDiagnosticMessage,
+  streamDownloadToLocal,
   trimTrailingSlash,
   unconfiguredResult,
 } from './base.mjs';
 
 export const UC_DEFAULT_BASE_URL = 'https://pc-api.uc.cn/1/clouddrive';
+export const UC_CLIENT_DOWNLOAD_UA =
+  'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) quark-cloud-drive/2.5.20 Chrome/100.0.4896.160 Electron/18.3.5.4-b478491100 Safari/537.36 Channel/pckk_other_ch';
 
 export function parseUcShareUrl(shareUrl) {
   const raw = String(shareUrl || '').trim();
@@ -34,8 +42,8 @@ export class UcPanHttpProvider extends BaseNetdiskProvider {
     getCookie = null,
     baseUrl = UC_DEFAULT_BASE_URL,
     httpClient = null,
-    pollIntervalMs = 200,
-    maxPollAttempts = 30,
+    pollIntervalMs = 300,
+    maxPollAttempts = 120,
     timeoutMs = 15000,
     onCredentialRotated = null,
   } = {}) {
@@ -43,8 +51,16 @@ export class UcPanHttpProvider extends BaseNetdiskProvider {
     this._staticCookie = String(cookie || '').trim();
     this._getCookie = typeof getCookie === 'function' ? getCookie : null;
     this.baseUrl = trimTrailingSlash(baseUrl || UC_DEFAULT_BASE_URL);
-    this.pollIntervalMs = Math.max(0, Number(pollIntervalMs ?? 200));
-    this.maxPollAttempts = Math.max(1, Number(maxPollAttempts || 30));
+    this.pollIntervalMs = Math.max(0, Number(pollIntervalMs ?? 300));
+    this.maxPollAttempts = Math.max(1, Number(maxPollAttempts || 120));
+  }
+
+  getCapabilities() {
+    return {
+      ...super.getCapabilities(),
+      uploadLocal: true,
+      downloadDirect: true,
+    };
   }
 
   _resolveCookie() {
@@ -101,11 +117,34 @@ export class UcPanHttpProvider extends BaseNetdiskProvider {
         return { ok: false, code: 'RATE_LIMITED', mode: 'live_http', provider: 'uc', http_status: 429, message: 'UC 触发频控 HTTP 429' };
       }
       if (!parsed.ok || !payload || typeof payload !== 'object') {
+        const rawMsg = String(payload?.message || parsed.text || '');
+        if (/not\s+real\s+name/i.test(rawMsg)) {
+          return {
+            ok: false,
+            code: 'UC_REAL_NAME_REQUIRED',
+            mode: 'live_http',
+            provider: 'uc',
+            http_status: parsed.status,
+            message: '该 UC 网盘账号尚未完成实名认证，UC 官方禁止创建公开分享链（请在 UC 网盘 App/官网完成实名认证后重试）',
+          };
+        }
         return { ok: false, code: 'UPSTREAM_ERROR', mode: 'live_http', provider: 'uc', http_status: parsed.status, message: sanitizeDiagnosticMessage(payload?.message || `UC 返回异常 HTTP ${parsed.status}`) };
       }
       const bizCode = Number(payload.code ?? 0);
       if (bizCode !== 0) {
-        const isAuth = bizCode === 31001 || bizCode === 41001 || /login|auth|cookie/i.test(String(payload.message || ''));
+        const rawMsg = String(payload.message || '');
+        if (/not\s+real\s+name/i.test(rawMsg)) {
+          return {
+            ok: false,
+            code: 'UC_REAL_NAME_REQUIRED',
+            mode: 'live_http',
+            provider: 'uc',
+            api_code: bizCode,
+            http_status: parsed.status,
+            message: '该 UC 网盘账号尚未完成实名认证，UC 官方禁止创建公开分享链（请在 UC 网盘 App/官网完成实名认证后重试）',
+          };
+        }
+        const isAuth = bizCode === 31001 || bizCode === 41001 || /login|auth|cookie/i.test(rawMsg);
         return { ok: false, code: isAuth ? 'AUTH_EXPIRED' : 'UC_API_ERROR', mode: 'live_http', provider: 'uc', api_code: bizCode, http_status: parsed.status, message: sanitizeDiagnosticMessage(payload.message || `UC 错误 code=${bizCode}`) };
       }
       return { ok: true, code: 'OK', mode: 'live_http', provider: 'uc', http_status: parsed.status, data: payload.data ?? {}, metadata: payload.metadata ?? {} };
@@ -137,7 +176,16 @@ export class UcPanHttpProvider extends BaseNetdiskProvider {
       mode: 'live_http',
       provider: 'uc',
       pdir_fid: String(pdirFid || '0'),
-      files: files.map((f) => ({ fid: String(f.fid || ''), file_name: String(f.file_name || ''), pdir_fid: String(f.pdir_fid || pdirFid || '0'), dir: Boolean(f.dir || f.file_type === 0), size: Number(f.size || 0) })),
+      files: files.map((f) => ({
+        fid: String(f.fid || ''),
+        file_name: String(f.file_name || ''),
+        pdir_fid: String(f.pdir_fid || pdirFid || '0'),
+        dir: Boolean(f.dir || f.file_type === 0),
+        size: Number(f.size || 0),
+        category: Number(f.category || 0),
+        backup_source: Boolean(f.backup_source),
+        dir_init_lock: Boolean(f.dir_init_lock),
+      })),
       total: Number(res.metadata?._total ?? files.length),
     };
   }
@@ -152,9 +200,12 @@ export class UcPanHttpProvider extends BaseNetdiskProvider {
       const status = Number(td.status ?? (td.finish ? 2 : 0));
       if (status === 2 || td.finish === true) return { ok: true, code: 'OK', mode: 'live_http', provider: 'uc', task_id: tid, attempts: retryIndex + 1, data: td };
       if (status === 3 || status < 0) return { ok: false, code: 'UC_TASK_FAILED', mode: 'live_http', provider: 'uc', task_id: tid, message: sanitizeDiagnosticMessage(td.message || `UC 任务失败`) };
-      if (retryIndex + 1 < maxAttempts) await delay(intervalMs);
+      if (retryIndex + 1 < maxAttempts) {
+        const stepMs = intervalMs > 0 && retryIndex >= 10 ? Math.max(intervalMs, 1000) : intervalMs;
+        if (stepMs > 0) await delay(stepMs);
+      }
     }
-    return { ok: false, code: 'TASK_TIMEOUT', mode: 'live_http', provider: 'uc', task_id: tid, message: 'UC 异步任务超时' };
+    return { ok: false, code: 'TASK_TIMEOUT', mode: 'live_http', provider: 'uc', task_id: tid, message: `UC 异步任务超时（已轮询 ${maxAttempts} 次）` };
   }
 
   async ensureDir({ pdirFid = '0', dirName } = {}) {
@@ -203,7 +254,25 @@ export class UcPanHttpProvider extends BaseNetdiskProvider {
     return { ok: true, code: 'OK', mode: 'live_http', provider: 'uc', fid: safeFid, file_name: safeName };
   }
 
-  async transferShareUrl({ shareUrl, passcode = '', toPdirFid = '0', cleanAds = true, autoRename = false } = {}) {
+  async moveFiles({ fids = [], fileIds = [], toPdirFid = '0', targetDirId = '' } = {}) {
+    if (!this.hasCredential()) return unconfiguredResult('uc');
+    const rawList = Array.isArray(fids) && fids.length > 0 ? fids : fileIds;
+    const list = (Array.isArray(rawList) ? rawList : [rawList]).map((x) => String(x || '').trim()).filter(Boolean);
+    if (list.length === 0) return { ok: true, code: 'OK', mode: 'live_http', provider: 'uc', moved_fids: [], skipped: true };
+    const destFid = String(targetDirId || toPdirFid || '0').trim() || '0';
+    const res = await this._requestJson('POST', '/file/move', {
+      body: { action_type: 1, filelist: list, to_pdir_fid: destFid, exclude_fids: [] },
+    });
+    if (!res.ok) return res;
+    const taskId = String(res.data?.task_id || '').trim();
+    if (taskId && !res.data?.finish) {
+      const pollRes = await this.pollTask(taskId);
+      if (!pollRes.ok) return pollRes;
+    }
+    return { ok: true, code: 'OK', mode: 'live_http', provider: 'uc', moved_fids: list, to_pdir_fid: destFid, task_id: taskId };
+  }
+
+  async transferShareUrl({ shareUrl, passcode = '', toPdirFid = '0', cleanAds = true, autoRename = false, selectedFids = [] } = {}) {
     if (!this.hasCredential()) return unconfiguredResult('uc');
     const parsed = parseUcShareUrl(shareUrl);
     if (!parsed.ok) return { ok: false, code: 'INVALID_SHARE_URL', mode: 'live_http', provider: 'uc', message: '无效的 UC 网盘分享链接' };
@@ -215,14 +284,28 @@ export class UcPanHttpProvider extends BaseNetdiskProvider {
     if (!normalizedStoken) return { ok: false, code: 'UC_STOKEN_MISSING', mode: 'live_http', provider: 'uc', message: 'UC 分享校验未返回 stoken' };
 
     const detailRes = await this._requestJson('GET', '/share/sharepage/v2/detail', {
-      query: { pwd_id: parsed.pwdId, stoken: normalizedStoken, pdir_fid: '0', force: 0, _page: 1, _size: 50, _fetch_banner: 0, _fetch_share: 1, _fetch_total: 1, _sort: 'file_type:asc,updated_at:desc' },
+      query: { pwd_id: parsed.pwdId, stoken: normalizedStoken, pdir_fid: '0', force: 0, _page: 1, _size: 100, _fetch_banner: 0, _fetch_share: 1, _fetch_total: 1, _sort: 'file_type:asc,updated_at:desc' },
     });
     if (!detailRes.ok) return detailRes;
     const shareFiles = Array.isArray(detailRes.data?.list) ? detailRes.data.list : [];
-    if (shareFiles.length === 0) return { ok: false, code: 'EMPTY_SHARE', mode: 'live_http', provider: 'uc', message: 'UC 分享列表为空或已失效' };
 
-    const fidList = shareFiles.map((f) => String(f.fid || '')).filter(Boolean);
-    const fidTokenList = shareFiles.map((f) => String(f.share_fid_token || ''));
+    const selList = Array.isArray(selectedFids) ? selectedFids.filter(Boolean) : [];
+    let fidList = [];
+    let fidTokenList = [];
+    if (selList.length > 0) {
+      const rootByFid = new Map(shareFiles.map((f) => [String(f.fid || ''), f]));
+      for (const s of selList) {
+        const fid = typeof s === 'object' ? String(s.fid || s.fileId || '').trim() : String(s || '').trim();
+        if (!fid) continue;
+        const tok = (typeof s === 'object' ? String(s.fidToken || s.share_fid_token || '').trim() : '') || String(rootByFid.get(fid)?.share_fid_token || '');
+        fidList.push(fid);
+        fidTokenList.push(tok);
+      }
+    } else {
+      fidList = shareFiles.map((f) => String(f.fid || '')).filter(Boolean);
+      fidTokenList = shareFiles.map((f) => String(f.share_fid_token || ''));
+    }
+    if (fidList.length === 0) return { ok: false, code: 'EMPTY_SHARE', mode: 'live_http', provider: 'uc', message: 'UC 分享列表为空或所选文件不存在' };
 
     const saveRes = await this._requestJson('POST', '/share/sharepage/save', {
       body: { fid_list: fidList, fid_token_list: fidTokenList, to_pdir_fid: String(toPdirFid || '0'), pwd_id: parsed.pwdId, stoken: normalizedStoken, pdir_fid: '0', scene: 'link' },
@@ -314,7 +397,479 @@ export class UcPanHttpProvider extends BaseNetdiskProvider {
     return { ok: true, code: 'OK', mode: 'live_http', provider: 'uc', share_id: shareId, pwd_id: String(d.pwd_id || ''), share_url: shareUrl, passcode: String(d.passcode ?? cleanPass ?? ''), title: String(d.title || title || '') };
   }
 
-  async uploadLocalFile() {
-    return { ok: false, code: 'CAPABILITY_UNSUPPORTED', mode: 'live_http', provider: 'uc', message: 'UC 适配器支持云端同盘转存、分享链生成与容量探活，暂不直传本地文件' };
+  async uploadLocalFile({ localPath, toPdirFid = '0', fileName = '', mimeType = '', onProgress = null } = {}) {
+    if (!this.hasCredential()) return unconfiguredResult('uc');
+    const targetPath = String(localPath || '').trim();
+    if (!targetPath || !fs.existsSync(targetPath)) {
+      return { ok: false, code: 'FILE_NOT_FOUND', mode: 'live_http', provider: 'uc', message: `待上传本地文件不存在: ${targetPath}` };
+    }
+    const finalFileName = String(fileName || path.basename(targetPath)).trim();
+    const finalMime = String(mimeType || guessMimeType(finalFileName));
+    const { size, md5, sha1 } = await computeFileHashes(targetPath);
+    const nowMs = Date.now();
+
+    const preRes = await this._requestJson('POST', '/file/upload/pre', {
+      body: {
+        ccp_hash_update: true,
+        dir_name: '',
+        file_name: finalFileName,
+        format_type: finalMime,
+        l_created_at: nowMs,
+        l_updated_at: nowMs,
+        pdir_fid: String(toPdirFid || '0'),
+        size,
+        md5,
+        sha1,
+      },
+    });
+    if (!preRes.ok) return preRes;
+
+    const preData = preRes.data || {};
+    if (preData.finish === true) {
+      if (onProgress) onProgress({ uploadedBytes: size, totalBytes: size, percent: 100 });
+      return { ok: true, code: 'OK', mode: 'live_http', provider: 'uc', rapid_upload: true, fid: String(preData.fid || ''), task_id: String(preData.task_id || ''), file_name: finalFileName, size, md5, sha1 };
+    }
+
+    const taskId = String(preData.task_id || '').trim();
+    const uploadId = String(preData.upload_id || '').trim();
+    const objKey = String(preData.obj_key || '').trim();
+    const authInfo = String(preData.auth_info || '');
+    const bucket = String(preData.bucket || '');
+    const rawUploadUrl = String(preData.upload_url || '').trim();
+    const ossCallback = preData.callback || null;
+    const partSize = Math.max(64 * 1024, Number(preRes.metadata?.part_size || preData.part_size || 4 * 1024 * 1024));
+
+    if (taskId) {
+      const hashRes = await this._requestJson('POST', '/file/update/hash', { body: { md5, sha1, task_id: taskId } });
+      if (hashRes.ok && hashRes.data?.finish === true) {
+        if (onProgress) onProgress({ uploadedBytes: size, totalBytes: size, percent: 100 });
+        return { ok: true, code: 'OK', mode: 'live_http', provider: 'uc', rapid_upload: true, fid: String(hashRes.data?.fid || preData.fid || ''), task_id: taskId, file_name: finalFileName, size, md5, sha1 };
+      }
+    }
+
+    if (!taskId || (!rawUploadUrl && !bucket)) {
+      return { ok: false, code: 'UPLOAD_PRE_INCOMPLETE', mode: 'live_http', provider: 'uc', message: 'UC 预上传未返回完整分片参数' };
+    }
+
+    const buildOssObjectUrl = (overrideUrl = '') => {
+      if (overrideUrl) return new URL(overrideUrl);
+      if (/^https?:\/\//i.test(rawUploadUrl)) {
+        const parsedRaw = new URL(rawUploadUrl);
+        if (/^(127\.0\.0\.1|localhost)$/i.test(parsedRaw.hostname)) return parsedRaw;
+        const targetHost = bucket && !parsedRaw.hostname.startsWith(`${bucket}.`) ? `${bucket}.${parsedRaw.hostname}` : parsedRaw.hostname;
+        return new URL(`https://${targetHost}/${objKey.replace(/^\/+/, '')}`);
+      }
+      const host = bucket && !rawUploadUrl.includes(bucket) ? `${bucket}.${rawUploadUrl}` : rawUploadUrl;
+      return new URL(`https://${host}/${objKey.replace(/^\/+/, '')}`);
+    };
+
+    const totalParts = Math.max(1, Math.ceil(size / partSize));
+    const uploadedParts = [];
+    let uploadedBytes = 0;
+
+    for (let i = 0; i < totalParts; i++) {
+      const partNumber = i + 1;
+      const offset = i * partSize;
+      const sliceLen = Math.min(partSize, Math.max(0, size - offset));
+      const chunkBuf = sliceLen > 0 ? readFileSlice(targetPath, offset, sliceLen) : Buffer.alloc(0);
+      const ossDate = new Date().toUTCString();
+      const canonicalResource = `/${bucket || 'uc'}/${objKey}?partNumber=${partNumber}&uploadId=${uploadId}`;
+      const authMeta = ['PUT', '', finalMime, ossDate, `x-oss-date:${ossDate}`, 'x-oss-user-agent:aliyun-sdk-js/6.6.1', canonicalResource].join('\n');
+
+      const authRes = await this._requestJson('POST', '/file/upload/auth', {
+        body: { auth_info: authInfo, auth_meta: authMeta, task_id: taskId, part_number: partNumber },
+      });
+      if (!authRes.ok) return authRes;
+
+      const u = buildOssObjectUrl(String(authRes.data?.upload_url || '').trim());
+      if (!u.searchParams.has('partNumber')) u.searchParams.set('partNumber', String(partNumber));
+      if (uploadId && !u.searchParams.has('uploadId')) u.searchParams.set('uploadId', uploadId);
+      const authKey = String(authRes.data?.auth_key || '').trim();
+
+      const putRaw = await this.httpClient(u.toString(), {
+        method: 'PUT',
+        headers: {
+          'Content-Type': finalMime,
+          'x-oss-date': ossDate,
+          'x-oss-user-agent': 'aliyun-sdk-js/6.6.1',
+          ...(authKey ? { Authorization: authKey } : {}),
+        },
+        body: chunkBuf,
+        timeoutMs: Math.max(this.timeoutMs, 60000),
+      });
+      const putParsed = await readHttpResponse(putRaw);
+      if (!putParsed.ok) {
+        return { ok: false, code: 'UPLOAD_PART_FAILED', mode: 'live_http', provider: 'uc', part_number: partNumber, http_status: putParsed.status, message: `UC 分片 ${partNumber}/${totalParts} 上传失败 HTTP ${putParsed.status}` };
+      }
+      const etag = String(putParsed.etag || putParsed.json?.etag || '').replace(/^"|"$/g, '');
+      uploadedParts.push({ part_number: partNumber, etag, size: chunkBuf.length });
+      uploadedBytes += chunkBuf.length;
+      if (onProgress) onProgress({ uploadedBytes, totalBytes: size, percent: size > 0 ? Math.min(99, Math.round((uploadedBytes / size) * 100)) : 99 });
+    }
+
+    if (ossCallback && uploadId && objKey) {
+      const partsXml = uploadedParts.map((pt) => `<Part><PartNumber>${pt.part_number}</PartNumber><ETag>"${pt.etag}"</ETag></Part>`).join('');
+      const xmlBody = `<?xml version="1.0" encoding="UTF-8"?>\n<CompleteMultipartUpload>${partsXml}</CompleteMultipartUpload>`;
+      const contentMd5 = crypto.createHash('md5').update(xmlBody, 'utf8').digest('base64');
+      const callbackB64 = Buffer.from(JSON.stringify(ossCallback), 'utf8').toString('base64');
+      const ossDate = new Date().toUTCString();
+      const canonicalResource = `/${bucket || 'uc'}/${objKey}?uploadId=${uploadId}`;
+      const commitMeta = ['POST', contentMd5, 'application/xml', ossDate, `x-oss-callback:${callbackB64}`, `x-oss-date:${ossDate}`, 'x-oss-user-agent:aliyun-sdk-js/6.6.1', canonicalResource].join('\n');
+
+      const commitAuth = await this._requestJson('POST', '/file/upload/auth', {
+        body: { auth_info: authInfo, auth_meta: commitMeta, task_id: taskId },
+      });
+      if (!commitAuth.ok) return commitAuth;
+
+      const commitUrlObj = buildOssObjectUrl(String(commitAuth.data?.upload_url || '').trim());
+      commitUrlObj.searchParams.set('uploadId', uploadId);
+      const commitKey = String(commitAuth.data?.auth_key || '').trim();
+      const commitRaw = await this.httpClient(commitUrlObj.toString(), {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/xml',
+          'Content-MD5': contentMd5,
+          'x-oss-callback': callbackB64,
+          'x-oss-date': ossDate,
+          'x-oss-user-agent': 'aliyun-sdk-js/6.6.1',
+          ...(commitKey ? { Authorization: commitKey } : {}),
+        },
+        body: xmlBody,
+        timeoutMs: Math.max(this.timeoutMs, 60000),
+      });
+      const commitParsed = await readHttpResponse(commitRaw);
+      if (!commitParsed.ok) {
+        return { ok: false, code: 'UPLOAD_COMMIT_FAILED', mode: 'live_http', provider: 'uc', http_status: commitParsed.status, message: `UC 分片合并失败 HTTP ${commitParsed.status}` };
+      }
+    }
+
+    const finishRes = await this._requestJson('POST', '/file/upload/finish', {
+      body: { obj_key: objKey, task_id: taskId, md5, sha1, parts: uploadedParts },
+    });
+    if (!finishRes.ok) return finishRes;
+    if (onProgress) onProgress({ uploadedBytes: size, totalBytes: size, percent: 100 });
+    return {
+      ok: true,
+      code: 'OK',
+      mode: 'live_http',
+      provider: 'uc',
+      rapid_upload: false,
+      fid: String(finishRes.data?.fid || preData.fid || ''),
+      task_id: taskId,
+      file_name: finalFileName,
+      size,
+      md5,
+      sha1,
+      parts_count: uploadedParts.length,
+    };
+  }
+
+  /** UC 零落盘纯内存分片直传（与夸克同系协议，含秒传探测 + OSS 滑动分片 + XML 合并） */
+  async uploadFromStreamSource({
+    fileName = '',
+    size = 0,
+    md5 = '',
+    sha1 = '',
+    mimeType = '',
+    toPdirFid = '0',
+    readChunk = null,
+    onProgress = null,
+  } = {}) {
+    if (!this.hasCredential()) return unconfiguredResult('uc');
+    const finalFileName = String(fileName || '').trim();
+    if (!finalFileName || !md5 || !sha1 || typeof readChunk !== 'function') {
+      return { ok: false, code: 'BAD_REQUEST', mode: 'live_http', provider: 'uc', message: 'UC 零落盘上传缺少 fileName/md5/sha1 或 readChunk' };
+    }
+    const totalSize = Math.max(0, Number(size || 0));
+    const finalMime = String(mimeType || guessMimeType(finalFileName));
+    const nowMs = Date.now();
+
+    const preRes = await this._requestJson('POST', '/file/upload/pre', {
+      body: {
+        ccp_hash_update: true,
+        dir_name: '',
+        file_name: finalFileName,
+        format_type: finalMime,
+        l_created_at: nowMs,
+        l_updated_at: nowMs,
+        pdir_fid: String(toPdirFid || '0'),
+        size: totalSize,
+        md5,
+        sha1,
+      },
+    });
+    if (!preRes.ok) return preRes;
+
+    const preData = preRes.data || {};
+    if (preData.finish === true) {
+      if (onProgress) onProgress({ uploadedBytes: totalSize, totalBytes: totalSize, percent: 100 });
+      return {
+        ok: true,
+        code: 'OK',
+        mode: 'live_http',
+        provider: 'uc',
+        rapid_upload: true,
+        transferMode: 'zero_disk_instant',
+        localDiskPeakBytes: 0,
+        fid: String(preData.fid || ''),
+        task_id: String(preData.task_id || ''),
+        file_name: finalFileName,
+        size: totalSize,
+        md5,
+        sha1,
+      };
+    }
+
+    const taskId = String(preData.task_id || '').trim();
+    const uploadId = String(preData.upload_id || '').trim();
+    const objKey = String(preData.obj_key || '').trim();
+    const authInfo = String(preData.auth_info || '');
+    const bucket = String(preData.bucket || '');
+    const rawUploadUrl = String(preData.upload_url || '').trim();
+    const ossCallback = preData.callback && typeof preData.callback === 'object' ? preData.callback : null;
+    const partSize = Math.max(64 * 1024, Number(preRes.metadata?.part_size || preData.part_size || 4 * 1024 * 1024));
+
+    if (taskId) {
+      const hashRes = await this._requestJson('POST', '/file/update/hash', { body: { md5, sha1, task_id: taskId } });
+      if (hashRes.ok && hashRes.data?.finish === true) {
+        if (onProgress) onProgress({ uploadedBytes: totalSize, totalBytes: totalSize, percent: 100 });
+        return {
+          ok: true,
+          code: 'OK',
+          mode: 'live_http',
+          provider: 'uc',
+          rapid_upload: true,
+          transferMode: 'zero_disk_instant',
+          localDiskPeakBytes: 0,
+          fid: String(hashRes.data?.fid || preData.fid || ''),
+          task_id: taskId,
+          file_name: finalFileName,
+          size: totalSize,
+          md5,
+          sha1,
+        };
+      }
+    }
+
+    if (!taskId || (!rawUploadUrl && !bucket)) {
+      return { ok: false, code: 'UPLOAD_PRE_INCOMPLETE', mode: 'live_http', provider: 'uc', message: 'UC 预上传未返回完整分片参数' };
+    }
+
+    const buildOssObjectUrl = (overrideUrl = '') => {
+      if (overrideUrl) return new URL(overrideUrl);
+      if (/^https?:\/\//i.test(rawUploadUrl)) {
+        const parsedRaw = new URL(rawUploadUrl);
+        if (/^(127\.0\.0\.1|localhost)$/i.test(parsedRaw.hostname)) return parsedRaw;
+        const targetHost = bucket && !parsedRaw.hostname.startsWith(`${bucket}.`) ? `${bucket}.${parsedRaw.hostname}` : parsedRaw.hostname;
+        return new URL(`https://${targetHost}/${objKey.replace(/^\/+/, '')}`);
+      }
+      const host = bucket && !rawUploadUrl.includes(bucket) ? `${bucket}.${rawUploadUrl}` : rawUploadUrl;
+      return new URL(`https://${host}/${objKey.replace(/^\/+/, '')}`);
+    };
+
+    const totalParts = Math.max(1, Math.ceil(totalSize / partSize));
+    const uploadedParts = [];
+    let uploadedBytes = 0;
+
+    for (let i = 0; i < totalParts; i++) {
+      const partNumber = i + 1;
+      const offset = i * partSize;
+      const sliceLen = Math.min(partSize, Math.max(0, totalSize - offset));
+      let chunkBuf;
+      try {
+        const rawChunk = sliceLen > 0 ? await readChunk(offset, sliceLen) : Buffer.alloc(0);
+        chunkBuf = Buffer.isBuffer(rawChunk) ? rawChunk : Buffer.from(rawChunk || []);
+      } catch (err) {
+        return {
+          ok: false,
+          code: 'STREAM_CHUNK_READ_FAILED',
+          mode: 'live_http',
+          provider: 'uc',
+          part_number: partNumber,
+          message: sanitizeDiagnosticMessage(err?.message || err || `读取 UC 零落盘分片 ${partNumber} 失败`),
+        };
+      }
+
+      const ossDate = new Date().toUTCString();
+      const canonicalResource = `/${bucket || 'uc'}/${objKey}?partNumber=${partNumber}&uploadId=${uploadId}`;
+      const authMeta = ['PUT', '', finalMime, ossDate, `x-oss-date:${ossDate}`, 'x-oss-user-agent:aliyun-sdk-js/6.6.1', canonicalResource].join('\n');
+
+      const authRes = await this._requestJson('POST', '/file/upload/auth', {
+        body: { auth_info: authInfo, auth_meta: authMeta, task_id: taskId, part_number: partNumber },
+      });
+      if (!authRes.ok) return authRes;
+
+      const u = buildOssObjectUrl(String(authRes.data?.upload_url || '').trim());
+      if (!u.searchParams.has('partNumber')) u.searchParams.set('partNumber', String(partNumber));
+      if (uploadId && !u.searchParams.has('uploadId')) u.searchParams.set('uploadId', uploadId);
+      const authKey = String(authRes.data?.auth_key || '').trim();
+
+      const putRaw = await this.httpClient(u.toString(), {
+        method: 'PUT',
+        headers: {
+          'Content-Type': finalMime,
+          'x-oss-date': ossDate,
+          'x-oss-user-agent': 'aliyun-sdk-js/6.6.1',
+          ...(authKey ? { Authorization: authKey } : {}),
+        },
+        body: chunkBuf,
+        timeoutMs: Math.max(this.timeoutMs, 120000),
+      });
+      const putParsed = await readHttpResponse(putRaw);
+      if (!putParsed.ok) {
+        return { ok: false, code: 'UPLOAD_PART_FAILED', mode: 'live_http', provider: 'uc', part_number: partNumber, http_status: putParsed.status, message: `UC 零落盘分片 ${partNumber}/${totalParts} 上传失败 HTTP ${putParsed.status}` };
+      }
+      const etag = String(putParsed.etag || putParsed.json?.etag || '').replace(/^"|"$/g, '');
+      uploadedParts.push({ part_number: partNumber, etag, size: chunkBuf.length });
+      uploadedBytes += chunkBuf.length;
+      if (onProgress) onProgress({ uploadedBytes, totalBytes: totalSize, percent: totalSize > 0 ? Math.min(99, Math.round((uploadedBytes / totalSize) * 100)) : 99 });
+    }
+
+    if (ossCallback && uploadId && objKey) {
+      const partsXml = uploadedParts.map((pt) => `<Part><PartNumber>${pt.part_number}</PartNumber><ETag>"${pt.etag}"</ETag></Part>`).join('');
+      const xmlBody = `<?xml version="1.0" encoding="UTF-8"?>\n<CompleteMultipartUpload>${partsXml}</CompleteMultipartUpload>`;
+      const contentMd5 = crypto.createHash('md5').update(xmlBody, 'utf8').digest('base64');
+      const callbackB64 = Buffer.from(JSON.stringify(ossCallback), 'utf8').toString('base64');
+      const ossDate = new Date().toUTCString();
+      const canonicalResource = `/${bucket || 'uc'}/${objKey}?uploadId=${uploadId}`;
+      const commitMeta = ['POST', contentMd5, 'application/xml', ossDate, `x-oss-callback:${callbackB64}`, `x-oss-date:${ossDate}`, 'x-oss-user-agent:aliyun-sdk-js/6.6.1', canonicalResource].join('\n');
+
+      const commitAuth = await this._requestJson('POST', '/file/upload/auth', {
+        body: { auth_info: authInfo, auth_meta: commitMeta, task_id: taskId },
+      });
+      if (!commitAuth.ok) return commitAuth;
+
+      const commitUrlObj = buildOssObjectUrl(String(commitAuth.data?.upload_url || '').trim());
+      commitUrlObj.searchParams.set('uploadId', uploadId);
+      const commitKey = String(commitAuth.data?.auth_key || '').trim();
+      const commitRaw = await this.httpClient(commitUrlObj.toString(), {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/xml',
+          'Content-MD5': contentMd5,
+          'x-oss-callback': callbackB64,
+          'x-oss-date': ossDate,
+          'x-oss-user-agent': 'aliyun-sdk-js/6.6.1',
+          ...(commitKey ? { Authorization: commitKey } : {}),
+        },
+        body: xmlBody,
+        timeoutMs: Math.max(this.timeoutMs, 120000),
+      });
+      const commitParsed = await readHttpResponse(commitRaw);
+      if (!commitParsed.ok) {
+        return { ok: false, code: 'UPLOAD_COMMIT_FAILED', mode: 'live_http', provider: 'uc', http_status: commitParsed.status, message: `UC 分片合并失败 HTTP ${commitParsed.status}` };
+      }
+    }
+
+    const finishRes = await this._requestJson('POST', '/file/upload/finish', {
+      body: { obj_key: objKey, task_id: taskId, md5, sha1, parts: uploadedParts },
+    });
+    if (!finishRes.ok) return finishRes;
+    if (onProgress) onProgress({ uploadedBytes: totalSize, totalBytes: totalSize, percent: 100 });
+    return {
+      ok: true,
+      code: 'OK',
+      mode: 'live_http',
+      provider: 'uc',
+      rapid_upload: false,
+      transferMode: 'zero_disk_stream',
+      localDiskPeakBytes: 0,
+      fid: String(finishRes.data?.fid || preData.fid || ''),
+      task_id: taskId,
+      file_name: finalFileName,
+      size: totalSize,
+      md5,
+      sha1,
+      parts_count: uploadedParts.length,
+    };
+  }
+
+  async listSavedFiles({ pdirFid = '0', savedFids = [], cleanAds = true, maxDepth = 4 } = {}) {
+    if (!this.hasCredential()) return unconfiguredResult('uc');
+    const files = [];
+    const allowedSet = Array.isArray(savedFids) && savedFids.length > 0 ? new Set(savedFids.map(String)) : null;
+
+    const walk = async (dirFid, prefix, depth, filterSet) => {
+      if (depth > maxDepth) return { ok: true };
+      let page = 1;
+      while (page <= 10) {
+        const listed = await this.listDir({ pdirFid: dirFid, page, size: 100 });
+        if (!listed.ok) return listed;
+        for (const f of listed.files || []) {
+          if (filterSet && !filterSet.has(String(f.fid))) continue;
+          if (cleanAds && !f.dir && isCloudAdFileName(f.file_name)) continue;
+          const relPath = prefix ? `${prefix}/${f.file_name}` : f.file_name;
+          if (f.dir) {
+            const sub = await walk(f.fid, relPath, depth + 1, null);
+            if (!sub.ok) return sub;
+          } else {
+            files.push({ fid: String(f.fid), file_name: String(f.file_name), relPath, size: Number(f.size || 0), pdir_fid: String(f.pdir_fid || dirFid) });
+          }
+        }
+        if ((listed.files || []).length < 100) break;
+        page += 1;
+      }
+      return { ok: true };
+    };
+
+    const walked = await walk(String(pdirFid || '0'), '', 0, allowedSet);
+    if (!walked.ok) return walked;
+    return { ok: true, code: 'OK', mode: 'live_http', provider: 'uc', files, totalBytes: files.reduce((s, f) => s + Number(f.size || 0), 0) };
+  }
+
+  async getDownloadUrl(fid) {
+    if (!this.hasCredential()) return unconfiguredResult('uc');
+    const targetFid = typeof fid === 'object' && fid !== null ? String(fid.fid || fid.file_id || '').trim() : String(fid || '').trim();
+    if (!targetFid) return { ok: false, code: 'BAD_REQUEST', mode: 'live_http', provider: 'uc', message: 'fid 不能为空' };
+    const res = await this._requestJson('POST', '/file/download', {
+      query: { pr: 'UCBrowser', fr: 'pc' },
+      headers: { 'User-Agent': UC_CLIENT_DOWNLOAD_UA },
+      body: { fids: [targetFid] },
+    });
+    if (!res.ok) {
+      if (/download\s*file\s*size\s*limit|size\s*limit/i.test(String(res.message || ''))) {
+        return {
+          ...res,
+          code: 'UC_DOWNLOAD_SIZE_LIMIT',
+          message: 'UC 官方对当前超大单文件直链导出有体积限制，建议缩小单文件体积、使用「选文件」勾选子文件或仅做 UC 同盘转存',
+        };
+      }
+      return res;
+    }
+    const list = Array.isArray(res.data) ? res.data : Array.isArray(res.data?.list) ? res.data.list : res.data?.download_url ? [res.data] : [];
+    const entry = list.find((item) => item && (item.download_url || item.url)) || list[0];
+    const downloadUrl = String(entry?.download_url || entry?.url || '').trim();
+    if (!downloadUrl) return { ok: false, code: 'UC_DOWNLOAD_URL_MISSING', mode: 'live_http', provider: 'uc', message: 'UC 网盘未返回有效文件下载直链' };
+    return {
+      ok: true,
+      code: 'OK',
+      mode: 'live_http',
+      provider: 'uc',
+      fid: targetFid,
+      file_name: String(entry?.file_name || ''),
+      size: Number(entry?.size || 0),
+      download_url: downloadUrl,
+      headers: {
+        Cookie: this._resolveCookie(),
+        Referer: 'https://drive.uc.cn/',
+        Origin: 'https://drive.uc.cn',
+        'User-Agent': UC_CLIENT_DOWNLOAD_UA,
+      },
+    };
+  }
+
+  async downloadFileToLocal(fid, localPath, onProgress = null, opts = {}) {
+    const dlInfo = await this.getDownloadUrl(fid);
+    if (!dlInfo.ok) return dlInfo;
+    return streamDownloadToLocal({
+      url: dlInfo.download_url,
+      localPath,
+      headers: dlInfo.headers,
+      httpClient: this.httpClient,
+      timeoutMs: Math.max(this.timeoutMs, Number(opts.timeoutMs || 300000)),
+      onProgress,
+      signal: opts.signal || null,
+      provider: 'uc',
+    });
   }
 }

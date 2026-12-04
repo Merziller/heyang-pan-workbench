@@ -1,11 +1,54 @@
 {
   "name": "heyang-pan-workbench",
-  "version": "1.0.0",
+  "version": "1.0.1",
   "description": "禾杨云盘工坊 (Heyang CloudDrive Studio) — 全品类多网盘聚合搜源、洗白加工、8+1 号池转存换链、SyncPan 资料库、四重私密隔离舱与真 AI Agent 工作台",
   "license": "MIT",
   "author": "绍兴市柯桥区禾杨智绘软件开发工作室（禾杨智绘） & Merziller（子墨） <k26789228@gmail.com>",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/Merziller/heyang-pan-workbench.git"
+  },
+  "homepage": "https://github.com/Merziller/heyang-pan-workbench#readme",
+  "bugs": {
+    "url": "https://github.com/Merziller/heyang-pan-workbench/issues"
+  },
   "type": "module",
   "main": "./index.js",
+  "exports": {
+    ".": "./index.js",
+    "./client": "./hosts/dsh/client.js",
+    "./mcp": "./bin/heyang-pan-mcp.mjs",
+    "./cli": "./bin/heyang-pan-cli.mjs",
+    "./cordis.patch.yml": "./cordis.patch.yml",
+    "./package.json": "./package.json",
+    "./*": "./*"
+  },
+  "files": [
+    "index.js",
+    "cordis.patch.yml",
+    "plugin.json",
+    "mcp_config.json",
+    ".mcp.json",
+    ".claude-plugin",
+    "SKILL.md",
+    "AGENTS.md",
+    "skills",
+    "assets",
+    "bin",
+    "hosts",
+    "scripts",
+    "server",
+    "web",
+    "deploy",
+    "docs",
+    ".env.example",
+    "README.md",
+    "LICENSE",
+    "NOTICE.md",
+    "一键启动禾杨云盘工坊.bat",
+    "空闲笔记本启动.bat",
+    "start-workbench.vbs"
+  ],
   "engines": {
     "node": ">=22.13.0"
   },

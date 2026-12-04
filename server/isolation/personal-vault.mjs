@@ -157,6 +157,7 @@ export class PersonalIsolationVault {
         commercialPoolForbidden: true,
         libraryAndOpcForbidden: true,
         agentAccessForbidden: true,
+        brandKitForbidden: true,
       },
     };
   }
@@ -240,13 +241,19 @@ export class PersonalIsolationVault {
     const lockCheck = this._requireUnlocked();
     if (!lockCheck.ok) return lockCheck;
 
-    // 代码级硬拦截：严禁试图打开分享或商业同步
-    if (input.createShare === true || input.publishToLibrary === true || input.privateOnly === false || input.private_only === 0) {
+    // 代码级硬拦截：严禁试图打开分享、商业同步或附带任何品牌推广配套件
+    if (
+      input.createShare === true ||
+      input.publishToLibrary === true ||
+      input.privateOnly === false ||
+      input.private_only === 0 ||
+      input.attachBrandKit === true
+    ) {
       return {
         ok: false,
         status: 403,
         code: 'ISOLATION_POLICY_VIOLATION',
-        message: '代码级硬红线：私密隔离舱数据强制 private_only=1，严禁生成公开分享链或同步至商业资料库/号池',
+        message: '代码级硬红线：私密隔离舱数据强制 private_only=1，严禁生成公开分享链、附带品牌推广配套件或同步至商业资料库/号池',
       };
     }
 
@@ -347,6 +354,7 @@ export class PersonalIsolationVault {
       ok: true,
       privateOnly: true,
       shareForbidden: true,
+      brandKitAttached: [],
       backup: uploadRes,
     };
   }

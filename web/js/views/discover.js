@@ -3,9 +3,11 @@
  */
 import { get, post, asList } from '../api.js';
 import { icon } from '../icons.js';
-import { esc, delegate, toast, toastError, busy, panTag, statusBadge, checkbox, empty, copyText, openModal, $$, readChecks, targetPicker, badge } from '../ui.js';
-import { CATEGORIES, FILTER_PANS, RELAY_PANS, PANS, catInfo, normResult, apiPanId, panInfo, pick, linkStatus, safeHttpUrl, sanitizeText } from '../domain.js';
+import { esc, delegate, toast, toastError, busy, panTag, statusBadge, checkbox, empty, copyText, openModal, $$, readChecks, readyTargetPicker, accountScheduleHtml, badge } from '../ui.js';
+import { CATEGORIES, FILTER_PANS, PANS, catInfo, normResult, apiPanId, panInfo, pick, linkStatus, safeHttpUrl, sanitizeText, getReadyTargetGroups, buildTargetAccountIds, fmtBytes, transferModeInfo } from '../domain.js';
 import { openSourcesModal } from '../sources.js';
+import { getBrandKitSummary } from '../brand-kit.js';
+import { openShareInspectorModal, summarizeSelectedFiles, LARGE_SHARE_BYTES } from '../share-inspector.js';
 
 const QUICK_TEST_QUERIES = [
   'Python 自动化课件',
@@ -20,14 +22,70 @@ const mem = {
   category: 'all',
   pans: [],
   autoCheck: true,
+  prioritizeLibrary: true,
   results: [],
   meta: null,
   selected: new Set(),
+  selectedFilesMap: new Map(), // resultId -> Array<{fid, fidToken, name, isDir, sizeBytes, sizeText}>
   onlyAlive: false,
   sources: null,
-  targets: ['quark', 'baidu'],
+  targets: [],
+  targetsTouched: false,
+  targetAccountIds: {},
   cold: true,
+  attachBrandKitOverride: null,
+  lastRelayNotice: null,
 };
+
+/** 实时计算源链接网盘列表与目标网盘列表的智能双轨路由方案 */
+function analyzeDualTrack(pickedItems, targets, cold) {
+  const sourcePans = [...new Set(pickedItems.map((r) => r.provider).filter(Boolean))];
+  const targetList = Array.isArray(targets) ? targets.filter(Boolean) : [];
+  const samePans = [];
+  const crossPans = [];
+
+  for (const tid of targetList) {
+    const hasSame = sourcePans.includes(tid);
+    const hasCross = pickedItems.some((r) => r.provider && r.provider !== tid) || (!sourcePans.length && pickedItems.length > 0);
+    if (hasSame) samePans.push(tid);
+    if (hasCross) crossPans.push(tid);
+  }
+  if (cold) {
+    crossPans.push('google');
+  }
+
+  const labelOf = (id) => (id === 'google' ? 'Google Drive' : panInfo(id).short);
+  const sameNames = [...new Set(samePans)].map(labelOf);
+  const crossNames = [...new Set(crossPans)].map(labelOf);
+
+  return {
+    sourcePans,
+    samePans: [...new Set(samePans)],
+    crossPans: [...new Set(crossPans)],
+    sameNames,
+    crossNames,
+    hasSame: sameNames.length > 0,
+    hasCross: crossNames.length > 0,
+    valid: targetList.length > 0 || Boolean(cold),
+  };
+}
+
+function dualTrackHtml(plan) {
+  if (!plan.valid) {
+    return `<div class="dual-track-bar warn">
+      ${icon('alert', 'sm')}
+      <span>请至少勾选 1 个目标号池网盘或「顺手冷备 GDrive」</span>
+    </div>`;
+  }
+  const parts = [];
+  if (plan.hasSame) {
+    parts.push(`<span class="dt-seg same">${icon('zap', 'sm')}<b>同盘云端秒转：</b>${esc(plan.sameNames.join('、'))}（0 流量）</span>`);
+  }
+  if (plan.hasCross) {
+    parts.push(`<span class="dt-seg cross">${icon('route', 'sm')}<b>跨盘零落盘内存流式：</b>${esc(plan.crossNames.join('、'))}（0 B 本地硬盘占用 · 优先跨盘秒传 · 保原目录结构）</span>`);
+  }
+  return `<div class="dual-track-bar ${plan.hasCross ? 'hybrid' : 'fast'}">${parts.join('<span class="dt-sep" aria-hidden="true">｜</span>')}</div>`;
+}
 
 export default {
   id: 'discover',
@@ -43,10 +101,10 @@ export default {
     el.innerHTML = `
       <div class="view-head">
         <div>
-          <div class="eyebrow">${icon('radar', 'sm')}Bay 01 · Discover &amp; Relay</div>
-          <h1 class="view-title">全网搜盘进货 · 一键换链</h1>
-          <div class="channel-badge cloud">${icon('cloud', 'sm')}云端直转存通道 · 零占用本地硬盘</div>
-          <p class="view-desc">多源并发聚合检索课件、PPT、技术文档、软件工具包与合规视频，免登录实时测活，选中后一键批量转存到推广号池并生成新分享链。</p>
+          <div class="eyebrow">${icon('radar', 'sm')}Bay 01 · Discover &amp; Cross-Disk Sync</div>
+          <h1 class="view-title">全网搜盘进货 · 智能双轨跨盘</h1>
+          <div class="channel-badge cloud">${icon('route', 'sm')}同盘云端秒转（0流量）｜ 跨盘零落盘内存流式（0 B 本地硬盘占用 · 优先跨盘秒传 · 保原目录结构）</div>
+          <p class="view-desc">多源并发聚合检索并实时回显分享体积与超大提醒；支持展开分享目录树精准只选目标文件，同盘 0 流量秒转，异构网盘优先跨盘秒传与零落盘纯内存流式直传。</p>
         </div>
         <div class="view-actions">
           <button class="btn" data-act="sources">${icon('globe', 'sm')}聚合源管理 <span class="badge plain accent" data-src-count>—</span></button>
@@ -65,7 +123,10 @@ export default {
           <div class="chips" data-cats role="group" aria-label="资源品类">
             ${CATEGORIES.map((c) => `<button type="button" class="chip" data-act="cat" data-cat="${c.id}" aria-pressed="${mem.category === c.id}">${icon(c.icon)}${esc(c.name)}</button>`).join('')}
           </div>
-          <label class="switch inline small" title="检索完成后自动执行免登录测活"><input type="checkbox" data-auto-check ${mem.autoCheck ? 'checked' : ''}/><span class="track"></span><span class="sw-title">检索后自动测活</span></label>
+          <div class="row" style="gap:14px">
+            <label class="switch inline small" title="优先展示本机合规资料库中已铺设收益链的命中结果"><input type="checkbox" data-prioritize-lib ${mem.prioritizeLibrary ? 'checked' : ''}/><span class="track"></span><span class="sw-title">私有收益库置顶</span></label>
+            <label class="switch inline small" title="检索完成后自动执行免登录测活"><input type="checkbox" data-auto-check ${mem.autoCheck ? 'checked' : ''}/><span class="track"></span><span class="sw-title">检索后自动测活</span></label>
+          </div>
         </div>
         <div class="chips" data-pans role="group" aria-label="网盘筛选">
           <span class="muted small" style="align-self:center;margin-right:2px">网盘</span>
@@ -74,13 +135,33 @@ export default {
       </div>
 
       <div data-strip class="mt"></div>
+      <div data-relay-banner class="mt"></div>
       <div data-results class="mt"></div>
       <div data-dock></div>`;
 
     const resultsEl = el.querySelector('[data-results]');
     const stripEl = el.querySelector('[data-strip]');
+    const bannerEl = el.querySelector('[data-relay-banner]');
     const dockEl = el.querySelector('[data-dock]');
     const input = el.querySelector('input[name=q]');
+
+    function renderRelayBanner() {
+      const n = mem.lastRelayNotice;
+      if (!n) { bannerEl.innerHTML = ''; return; }
+      bannerEl.innerHTML = `
+        <div class="notice relay-banner">
+          ${icon('route')}
+          <div style="flex:1;min-width:0">
+            <div><b>${esc(n.title)}</b>${n.taskId ? ` <span class="badge plain accent mono">${esc(n.taskId)}</span>` : ''}</div>
+            <div class="small mt-s">${esc(n.detail)}</div>
+          </div>
+          <div class="row">
+            <button type="button" class="btn sm primary" data-act="go-queue">${icon('activity', 'sm')}打开实时任务中心看进度</button>
+            <button type="button" class="btn sm ghost" data-act="go-lib">${icon('library', 'sm')}资料库</button>
+            <button type="button" class="icon-btn sm bare" data-act="dismiss-banner" aria-label="关闭提示" title="关闭提示">${icon('close', 'sm')}</button>
+          </div>
+        </div>`;
+    }
 
     /* ---------- 搜索源计数 ---------- */
     async function loadSources() {
@@ -114,25 +195,46 @@ export default {
           <div class="stat"><div class="stat-k">${icon('globe', 'sm')}响应源</div><div class="stat-v">${stats.filter((s) => s.ok).length}<small>/ ${stats.length}</small></div><div class="stat-foot ellipsis">${stats.map((s) => `${esc(s.sourceName || s.sourceId)} ${s.ok ? `${s.count}条` : '失败'}`).join(' · ') || '—'}</div></div>
         </div>
         ${m.blockedByCompliance ? `<div class="notice warn mt">${icon('shieldOff')}<div><b>关键词已被商用合规规则拦截。</b>工坊仅服务于合规资料的整理与分发，请更换关键词。</div></div>` : ''}
+        ${!m.blockedByCompliance && stats.some((s) => !s.ok && s.error) ? `<div class="notice warn mt">${icon('alert')}<div><b>部分搜索源返回异常：</b>${stats.filter((s) => !s.ok && s.error).map((s) => `${esc(s.sourceName || s.sourceId)}（${esc(s.error)}）`).join('；')}</div></div>` : ''}
         ${!m.blockedByCompliance && m.message && !mem.results.length ? `<div class="notice mt">${icon('info')}<div>${esc(m.message)}</div></div>` : ''}`;
+    }
+
+    function sizeBadgeHtml(r) {
+      const bytes = Number(r.sizeBytes || 0);
+      const count = Number(r.fileCount || r.rootItemsCount || 0);
+      const sizeStr = r.sizeText || (bytes > 0 ? fmtBytes(bytes) : '');
+      if (!sizeStr && !count) return '';
+      const core = [sizeStr, count > 0 ? `${count} 项` : ''].filter(Boolean).join(' · ');
+      const isLarge = bytes > LARGE_SHARE_BYTES;
+      if (isLarge) {
+        return `<span class="badge warn share-size-badge large mono" title="该分享合集超过 20 GB，建议点击「选文件」只挑选目标文件，避免搬运整个超大合集">${icon('alert', 'sm')}${esc(core)} · 合集较大，建议点选目标文件</span>`;
+      }
+      return `<span class="badge plain muted share-size-badge mono" title="分享实际体积与项目数">${esc(core)}</span>`;
     }
 
     function rowHtml(r) {
       const c = catInfo(r.category);
       const sel = mem.selected.has(r.id);
       const href = safeHttpUrl(r.url);
+      const isLarge = Number(r.sizeBytes || 0) > LARGE_SHARE_BYTES;
+      const pickedFiles = mem.selectedFilesMap.get(r.id) || [];
+      const pickedSum = pickedFiles.length ? summarizeSelectedFiles(pickedFiles) : null;
       return `
-        <div class="list-row ${sel ? 'selected' : ''}" data-rid="${esc(r.id)}">
+        <div class="list-row ${sel ? 'selected' : ''} ${r.fromPrivateLibrary ? 'is-private-hit' : ''}" data-rid="${esc(r.id)}">
           <div class="row nowrap" style="gap:12px">
             ${checkbox({ checked: sel, attrs: `data-act="pick" data-rid="${esc(r.id)}"`, label: `选择 ${r.title}` })}
-            <div class="file-ico c-${esc(c.id)}">${icon(c.icon)}</div>
+            <div class="file-ico c-${esc(c.id)}">${icon(r.fromPrivateLibrary ? 'library' : c.icon)}</div>
           </div>
           <div style="min-width:0">
-            <div class="row-title" title="${esc(r.title)}">${esc(r.title)}</div>
+            <div class="row" style="gap:7px;flex-wrap:wrap">
+              <span class="row-title" title="${esc(r.title)}">${esc(r.title)}</span>
+              ${r.fromPrivateLibrary ? `<span class="badge ok plain">${esc(r.badge || '私有收益库')}</span>` : ''}
+              ${sizeBadgeHtml(r)}
+              ${pickedSum ? `<span class="badge accent plain" title="已精准选定待转存子项">${icon('folderScan', 'sm')}${esc(pickedSum.text)}<button type="button" class="bare" data-act="clear-picked-files" data-rid="${esc(r.id)}" title="清除精准选择，恢复整链" aria-label="清除精准选择" style="color:inherit;margin-left:3px;cursor:pointer">×</button></span>` : ''}
+            </div>
             <div class="row-meta">
               ${r.provider ? panTag(r.provider) : ''}
               <span>${esc(c.name)}</span>
-              ${r.sizeText ? `<span class="mono">${esc(r.sizeText)}</span>` : ''}
               ${r.password ? `<span class="mono">提取码 ${esc(r.password)}</span>` : ''}
               ${r.source ? `<span>来源 ${esc(r.source)}</span>` : ''}
               ${r.time ? `<span>${esc(String(r.time).slice(0, 10))}</span>` : ''}
@@ -141,6 +243,9 @@ export default {
           </div>
           <div class="row-side">
             ${statusBadge(r.status)}
+            ${href ? `<button type="button" class="btn xs ${isLarge && !pickedSum ? 'warn' : 'ghost'}" data-act="inspect-share" data-rid="${esc(r.id)}" title="展开分享目录树，精准挑选要转存的文件">${icon('folderScan', 'sm')}${pickedSum ? `已选 ${pickedSum.count} 项` : '选文件'}</button>` : ''}
+            ${r.fromPrivateLibrary ? `<button type="button" class="btn xs" data-act="go-lib" title="在资料库查看并生成推广文案">${icon('library', 'sm')}资料库</button>` : ''}
+            <button type="button" class="btn xs secondary" data-act="relay-one" data-rid="${esc(r.id)}" title="单条智能双轨转存 / 零落盘跨盘同步">${icon('route', 'sm')}转存</button>
             <button type="button" class="icon-btn sm bare" data-act="copy" data-rid="${esc(r.id)}" title="复制链接" aria-label="复制链接">${icon('copy', 'sm')}</button>
             ${href ? `<a class="icon-btn sm bare" href="${esc(href)}" target="_blank" rel="noopener noreferrer" title="打开分享页" aria-label="打开分享页">${icon('link', 'sm')}</a>` : ''}
           </div>
@@ -163,12 +268,29 @@ export default {
       if (!mem.meta) {
         const noSources = mem.sources && mem.sources.length === 0;
         resultsEl.innerHTML = `<div class="panel"><div class="panel-body">${noSources
-          ? empty({ ic: 'globe', title: '先接入一个聚合搜索源', desc: '工坊不内置任何第三方搜盘站。添加你自建或已授权的 Pan-Relay / PanSou / 自定义 REST / 本地清单源后即可多源并发检索。', action: `<div class="row" style="justify-content:center"><button type="button" class="btn primary" data-act="sources">${icon('plus', 'sm')}配置聚合源</button><button type="button" class="btn ghost" data-act="go-pool">${icon('database', 'sm')}加载演示数据体验</button></div>` })
+          ? empty({ ic: 'globe', title: '先接入一个聚合搜索源', desc: '工坊不内置任何第三方搜盘站。添加你自建或已授权的 Pan-Relay / PanSou / 自定义 REST / 本地清单源后即可多源并发检索。', action: `<div class="row" style="justify-content:center"><button type="button" class="btn primary" data-act="sources">${icon('plus', 'sm')}配置聚合源</button><button type="button" class="btn ghost" data-act="go-demo">${icon('database', 'sm')}加载演示数据体验</button></div>` })
           : empty({ ic: 'radar', title: '雷达待命', desc: '输入关键词并回车，工坊会并发扫频全部已启用的搜索源，自动去重、识别品类、合规过滤违规词条并纯文本安全呈现。', action: quickTestChipsHtml() })}</div></div>`;
         renderDock();
         return;
       }
       const list = visibleResults();
+      const privateHits = list.filter((r) => r.fromPrivateLibrary);
+      const externalHits = list.filter((r) => !r.fromPrivateLibrary);
+      const groupedHtml = privateHits.length
+        ? `<div class="result-group-head private">
+            ${icon('library', 'sm')}
+            <b>私有收益库优先命中</b>
+            <span class="badge ok plain">${privateHits.length} 条自有已铺链</span>
+            <span class="muted tiny">已优先置顶，可直接复制复用或追加同步到其他目标网盘</span>
+          </div>
+          <div class="list">${privateHits.map(rowHtml).join('')}</div>
+          ${externalHits.length ? `<div class="result-group-head external">
+            ${icon('globe', 'sm')}
+            <b>外部聚合源 / Telegram 公开频道新进货</b>
+            <span class="badge muted plain">${externalHits.length} 条</span>
+          </div>
+          <div class="list">${externalHits.map(rowHtml).join('')}</div>` : ''}`
+        : `<div class="list">${list.map(rowHtml).join('')}</div>`;
       const filtered = Number(mem.meta.filteredOutCount || 0);
       const allSel = list.length > 0 && list.every((r) => mem.selected.has(r.id));
       const someSel = list.some((r) => mem.selected.has(r.id));
@@ -178,15 +300,16 @@ export default {
             ${checkbox({ checked: allSel, attrs: `data-act="pick-all" ${!allSel && someSel ? 'data-indeterminate="1"' : ''}`, label: '全选' })}
             <h3>检索结果</h3>
             <span class="panel-sub">${list.length} 条${mem.onlyAlive ? '（仅有效）' : ''}</span>
+            ${privateHits.length ? badge(`私有库命中 ${privateHits.length}`, 'ok plain') : ''}
             ${filtered > 0 ? badge(`合规拦截 ${filtered} 条`, 'warn plain') : badge('合规过滤 0 拦截', 'ok plain')}
-            <span class="panel-sub hide-mobile">纯文本安全转义 · 勾选即可批量换链</span>
+            <span class="panel-sub hide-mobile">纯文本安全转义 · 勾选即可双轨跨盘同步</span>
             <div class="panel-actions">
               <button type="button" class="chip" data-act="only-alive" aria-pressed="${mem.onlyAlive}">${icon('filter')}仅看有效</button>
               <button type="button" class="btn sm" data-act="check" ${mem.results.length ? '' : 'disabled'}>${icon('activity', 'sm')}${mem.selected.size ? `测活选中 ${mem.selected.size}` : '全部测活'}</button>
             </div>
           </div>
           <div class="panel-body flush">
-            ${list.length ? `<div class="list">${list.map(rowHtml).join('')}</div>` : empty({ ic: 'search', title: '没有匹配的结果', desc: '尝试更换关键词、放宽品类或网盘筛选，或在聚合源管理中启用更多搜索源。', action: quickTestChipsHtml() })}
+            ${list.length ? groupedHtml : empty({ ic: 'search', title: '没有匹配的结果', desc: '尝试更换关键词、放宽品类或网盘筛选，或在聚合源管理中启用更多搜索源或 Telegram 公开频道。', action: quickTestChipsHtml() })}
           </div>
         </div>`;
       const ind = resultsEl.querySelector('[data-indeterminate]');
@@ -194,28 +317,85 @@ export default {
       renderDock();
     }
 
+    function syncReadyTargets() {
+      const ready = getReadyTargetGroups(state.poolOverview);
+      const validIds = new Set(ready.relayGroups.map((g) => g.id));
+      mem.targets = mem.targets.filter((id) => validIds.has(id));
+      if (!mem.targetsTouched && !mem.targets.length && ready.relayGroups.length) {
+        mem.targets = ready.relayGroups.slice(0, 2).map((g) => g.id);
+      }
+      const effectiveCold = Boolean(ready.googleGroup && mem.cold);
+      return { ready, effectiveCold };
+    }
+
     function renderDock() {
       const n = mem.selected.size;
       if (!n) { dockEl.innerHTML = ''; return; }
+      const picked = mem.results.filter((r) => mem.selected.has(r.id));
+      const { ready, effectiveCold } = syncReadyTargets();
+      const plan = analyzeDualTrack(picked, mem.targets, effectiveCold);
       const vaultReady = state.isLoopback && state.vault.unlocked;
-      const relayPans = RELAY_PANS;
-      const google = PANS.find((p) => p.id === 'google');
+      const bk = getBrandKitSummary(state.brandKit);
+      const attachBk = mem.attachBrandKitOverride !== null ? mem.attachBrandKitOverride : bk.relayDefault;
+      const btnText = plan.hasCross && plan.hasSame
+        ? '一键双轨同步换链（同盘+零落盘跨盘）'
+        : plan.hasCross
+          ? '一键零落盘内存跨盘并换链'
+          : '一键云端秒转存并换链';
+      const selectedAllIds = [...mem.targets, ...(effectiveCold ? ['google'] : [])];
+      const scheduleHtml = accountScheduleHtml(ready.allGroups, selectedAllIds, mem.targetAccountIds, { attrName: 'data-dock-acc' });
+      const refinedCnt = picked.filter((r) => (mem.selectedFilesMap.get(r.id) || []).length > 0).length;
       dockEl.innerHTML = `
-        <div class="dock" role="region" aria-label="批量操作">
-          <div class="dock-count"><b>${n}</b>项已选</div>
-          <div style="flex:1;min-width:260px">
-            ${targetPicker(relayPans, { name: 'relay-target', checked: mem.targets })}
+        <div class="dock" role="region" aria-label="智能双轨跨盘同步条">
+          <div class="dock-count"><b>${n}</b>项已选${refinedCnt ? `<span class="badge plain accent" style="margin-left:6px">含 ${refinedCnt} 条已精选文件</span>` : ''}</div>
+          <div style="flex:1;min-width:240px">
+            ${readyTargetPicker(ready.relayGroups, { name: 'relay-target', checked: mem.targets, emptyActionAct: 'go-pool', compact: true })}
           </div>
-          <label class="target" style="--pan-c:${google.color};min-width:140px" title="同时冷备到 Google Drive 大空间">
-            <input type="checkbox" data-cold ${mem.cold ? 'checked' : ''}/><span class="pan-dot">${icon('snow', 'sm')}</span><span>顺手冷备 GDrive</span>${icon('check', 'tick')}
-          </label>
+          ${ready.googleGroup ? `
+            <label class="target target-ready" style="--pan-c:${ready.googleGroup.pan.color};min-width:152px" title="同时流式冷备到 Google Drive 大空间并自动清理临时缓存">
+              <input type="checkbox" data-cold ${mem.cold ? 'checked' : ''}/><span class="pan-dot">${icon('snow', 'sm')}</span>
+              <span class="target-meta"><span class="target-name">冷备 GDrive</span><span class="target-sub mono">${esc(ready.googleGroup.subText)}</span></span>
+              ${icon('check', 'tick')}
+            </label>` : ''}
+          ${ready.totalReadyPans > 0 ? `
+            <label class="target" style="min-width:146px" title="生成公开分享链前自动附带已启用的群二维码 / 海报 / 说明卡（默认跟随全局策略，单次可覆盖）">
+              <input type="checkbox" data-attach-brand-kit ${attachBk ? 'checked' : ''}/><span class="pan-dot" style="--pan-c:var(--accent)">${icon('paperclip', 'sm')}</span><span>附带品牌配套件${bk.enabledAssetsCount ? ` (${bk.enabledAssetsCount})` : ''}</span>${icon('check', 'tick')}
+            </label>` : ''}
           <div class="row">
-            <button class="btn ghost sm" data-act="clear-sel">取消选择</button>
-            ${vaultReady ? `<button class="btn sm" data-act="to-vault" title="仅保存到本机私密隔舱，不生成任何分享链">${icon('lock', 'sm')}仅存私密隔舱（不出链）</button>` : ''}
-            <button class="btn primary" data-act="relay">${icon('route', 'sm')}一键批量转存到推广号池并换链</button>
+            ${ready.unconfiguredCount > 0 && ready.totalReadyPans > 0 ? `<button type="button" class="btn ghost xs" data-act="go-pool" title="前往号池扫码添加更多已授权网盘">${icon('plus', 'sm')}添加网盘</button>` : ''}
+            <button type="button" class="btn ghost sm" data-act="clear-sel">取消选择</button>
+            ${vaultReady ? `<button type="button" class="btn sm" data-act="to-vault" title="仅保存到本机私密隔舱，不生成任何分享链">${icon('lock', 'sm')}仅存私密隔舱（不出链）</button>` : ''}
+            <button type="button" class="btn primary" data-act="relay" data-relay-btn ${plan.valid ? '' : 'disabled'}>${icon('route', 'sm')}<span>${esc(btnText)}</span></button>
           </div>
-          <div class="muted tiny" style="flex-basis:100%">云端直转存为同盘转存（夸克链 → 夸克号池），全程不经过本地硬盘；勾选冷备后资料库会标记待冷备。</div>
+          ${scheduleHtml ? `<div data-dock-schedule style="flex-basis:100%">${scheduleHtml}</div>` : '<div data-dock-schedule style="flex-basis:100%" hidden></div>'}
+          <div data-dual-track style="flex-basis:100%">${ready.totalReadyPans > 0 ? dualTrackHtml(plan) : ''}</div>
         </div>`;
+    }
+
+    function updateDockDualTrack() {
+      const { ready, effectiveCold } = syncReadyTargets();
+      const slot = dockEl.querySelector('[data-dual-track]');
+      const picked = mem.results.filter((r) => mem.selected.has(r.id));
+      const plan = analyzeDualTrack(picked, mem.targets, effectiveCold);
+      if (slot) slot.innerHTML = ready.totalReadyPans > 0 ? dualTrackHtml(plan) : '';
+      const schedSlot = dockEl.querySelector('[data-dock-schedule]');
+      if (schedSlot) {
+        const selectedAllIds = [...mem.targets, ...(effectiveCold ? ['google'] : [])];
+        const html = accountScheduleHtml(ready.allGroups, selectedAllIds, mem.targetAccountIds, { attrName: 'data-dock-acc' });
+        schedSlot.innerHTML = html;
+        schedSlot.hidden = !html;
+      }
+      const relayBtn = dockEl.querySelector('[data-relay-btn]');
+      if (relayBtn) {
+        relayBtn.disabled = !plan.valid;
+        const label = plan.hasCross && plan.hasSame
+          ? '一键双轨同步换链（同盘+零落盘跨盘）'
+          : plan.hasCross
+            ? '一键零落盘内存跨盘并换链'
+            : '一键云端秒转存并换链';
+        const span = relayBtn.querySelector('span');
+        if (span) span.textContent = label;
+      }
     }
 
     /* ---------- 动作 ---------- */
@@ -224,6 +404,7 @@ export default {
       if (!q) { input.focus(); toast('请输入关键词', '例如：Python 自动化课件', 'warn'); return; }
       mem.query = q;
       mem.selected.clear();
+      mem.selectedFilesMap.clear();
       searching = true;
       renderResults();
       ctx.pulse({ kind: 'search', strength: 3 });
@@ -235,6 +416,7 @@ export default {
             category: mem.category,
             providers: mem.pans.map(apiPanId),
             checkLinks: mem.autoCheck,
+            prioritizeLibrary: mem.prioritizeLibrary,
             limit: 120,
           }, { timeout: 90000 });
           mem.meta = res || {};
@@ -274,6 +456,18 @@ export default {
             const x = byUrl.get(r.url);
             if (x) {
               r.status = pick(x, 'status', 'checkStatus') ?? (x.alive === true ? 'alive' : x.alive === false ? 'dead' : 'unknown');
+              const sb = Number(pick(x, 'sizeBytes', 'bytes') ?? 0);
+              if (Number.isFinite(sb) && sb > 0) {
+                r.sizeBytes = sb;
+                r.size = sb;
+              }
+              const st = sanitizeText(pick(x, 'sizeText', 'size_text') || '', 40);
+              if (st) r.sizeText = st;
+              else if (r.sizeBytes > 0) r.sizeText = fmtBytes(r.sizeBytes);
+              const fc = Number(pick(x, 'fileCount', 'rootItemsCount', 'itemCount') ?? 0);
+              if (Number.isFinite(fc) && fc > 0) r.fileCount = fc;
+              const rc = Number(pick(x, 'rootItemsCount') ?? 0);
+              if (Number.isFinite(rc) && rc > 0) r.rootItemsCount = rc;
               if (linkStatus(r.status).cls === 'ok') alive++;
             } else r.status = 'unknown';
           }
@@ -286,69 +480,404 @@ export default {
       renderResults();
     }
 
-    async function doRelay(btn) {
-      const picked = mem.results.filter((r) => mem.selected.has(r.id));
-      mem.targets = readChecks(dockEl, 'relay-target');
-      mem.cold = Boolean(dockEl.querySelector('[data-cold]')?.checked);
-      if (!mem.targets.length) { toast('请选择目标号池', '至少勾选一个推广号池网盘', 'warn'); return; }
-      // 云端直转存走同盘号池：仅转存所属网盘已勾选的资源
-      const items = picked.filter((r) => mem.targets.includes(r.provider));
-      const skipped = picked.length - items.length;
-      if (!items.length) { toast('没有可转存的资源', '所选资源的网盘不在勾选的目标号池中（云端直转存为同盘转存）', 'warn'); return; }
-      if (skipped) toast('部分资源已跳过', `${skipped} 项所属网盘未勾选目标号池`, 'warn');
-      ctx.pulse({ kind: 'relay', strength: 4 });
-      await busy(btn, async () => {
-        try {
-          const res = await post('/discover/relay', {
-            items: items.map((r) => ({ id: r.id, title: r.title, shareUrl: r.url, passcode: r.password, provider: apiPanId(r.provider), category: r.category })),
-            targets: mem.targets.map(apiPanId),
-            coldBackup: mem.cold,
-            saveToLibrary: true,
-            cleanAds: true,
-            async: items.length > 5,
-          }, { timeout: 300000, allowFail: true });
-          showRelayResult(res, items);
-          mem.selected.clear();
+    function openInspectorForResult(r, { mode = 'standalone', onUpdated } = {}) {
+      openShareInspectorModal({
+        item: r,
+        keyword: mem.query,
+        initialSelected: mem.selectedFilesMap.get(r.id) || [],
+        mode,
+        onMetaUpdate: (meta) => {
+          if (meta.sizeBytes > 0) { r.sizeBytes = meta.sizeBytes; r.size = meta.sizeBytes; }
+          if (meta.sizeText) r.sizeText = meta.sizeText;
+          if (meta.fileCount > 0) r.fileCount = meta.fileCount;
           renderResults();
-          ctx.refreshTasks();
-        } catch (err) { toastError(err, '批量转存失败'); }
+        },
+        onSave: (pickedFiles) => {
+          if (pickedFiles.length) {
+            mem.selectedFilesMap.set(r.id, pickedFiles);
+            mem.selected.add(r.id);
+          } else {
+            mem.selectedFilesMap.delete(r.id);
+          }
+          renderResults();
+          onUpdated && onUpdated(pickedFiles);
+        },
+        onRelayNow: (pickedFiles) => {
+          if (pickedFiles.length) mem.selectedFilesMap.set(r.id, pickedFiles);
+          openSingleRelayModal(r);
+        },
       });
     }
 
-    function showRelayResult(res, items) {
-      const list = asList(res, 'results', 'items');
-      const taskId = pick(res, 'taskId', 'task.id', 'jobId');
-      if (res && res.queued) {
-        toast('已加入后台换链队列', `任务 ${taskId || ''} 正在执行，可在「上传加工」任务监控中查看进度`, 'ok');
-        return;
+    async function submitRelay(picked, targets, cold, btn, { clearSelection = true, attachBrandKit = undefined, targetAccountIds = undefined, overrideSelectedFiles = null } = {}) {
+      const plan = analyzeDualTrack(picked, targets, cold);
+      if (!plan.valid) {
+        toast('请选择已就绪的目标网盘', '请先在号池扫码添加至少 1 个就绪网盘并勾选', 'warn');
+        return false;
       }
-      if (!list.length) {
-        toast('已提交批量转存', taskId ? `任务 ${taskId} 已进入队列，可在「上传加工」任务监控中查看进度` : `${items.length} 项已提交`, 'ok');
-        return;
+      const targetProviders = targets.map(apiPanId);
+      const effectiveTargets = [...targetProviders, ...(cold ? ['google_drive'] : [])];
+      const bkSummary = getBrandKitSummary(state.brandKit);
+      const effectiveAttachBk = attachBrandKit !== undefined
+        ? Boolean(attachBrandKit)
+        : (mem.attachBrandKitOverride !== null ? mem.attachBrandKitOverride : bkSummary.relayDefault);
+
+      // 实时触发顶栏画布脉冲（跨盘桥接发射 源盘 → 中枢 → 目标盘 光流）
+      for (const r of picked.slice(0, 3)) {
+        const dsts = [...targets, ...(cold ? ['google'] : [])];
+        for (const dst of dsts.slice(0, 3)) {
+          if (r.provider && dst && r.provider !== dst) {
+            ctx.pulse({ fromProvider: r.provider, toProvider: dst, kind: 'cross_disk_bridge', stage: 4, strength: 3 });
+          } else {
+            ctx.pulse({ pan: dst || r.provider, kind: 'relay', stage: 4, strength: 2 });
+          }
+        }
       }
-      const ok = list.filter((x) => x.ok !== false && !x.error).length;
+
+      let okDone = false;
+      await busy(btn, async () => {
+        try {
+          const reqBody = {
+            items: picked.map((r) => {
+              const selList = (overrideSelectedFiles && picked.length === 1)
+                ? overrideSelectedFiles
+                : (mem.selectedFilesMap.get(r.id) || []);
+              const entry = {
+                id: r.id,
+                title: r.title,
+                shareUrl: r.url,
+                passcode: r.password,
+                provider: apiPanId(r.provider),
+                category: r.category,
+              };
+              if (Array.isArray(selList) && selList.length) {
+                entry.selectedFids = selList.map((f) => ({
+                  fid: f.fid,
+                  ...(f.fidToken ? { fidToken: f.fidToken } : {}),
+                  name: f.name,
+                  isDir: Boolean(f.isDir),
+                  sizeBytes: Number(f.sizeBytes || 0),
+                }));
+              }
+              return entry;
+            }),
+            targetProviders,
+            targets: effectiveTargets,
+            coldBackupGoogle: Boolean(cold),
+            coldBackup: Boolean(cold),
+            crossDiskBridge: true,
+            attachBrandKit: effectiveAttachBk,
+            saveToLibrary: true,
+            cleanAds: true,
+            async: plan.hasCross || picked.length > 3,
+          };
+          if (targetAccountIds && Object.keys(targetAccountIds).length) {
+            reqBody.targetAccountIds = targetAccountIds;
+          }
+          const res = await post('/discover/relay', reqBody, { timeout: 300000, allowFail: true });
+          showRelayResult(res, picked, plan);
+          if (clearSelection) {
+            mem.selected.clear();
+            renderResults();
+          }
+          ctx.refreshTasks();
+          okDone = true;
+        } catch (err) {
+          toastError(err, '智能双轨同步失败');
+        }
+      });
+      return okDone;
+    }
+
+    async function doRelay(btn) {
+      const picked = mem.results.filter((r) => mem.selected.has(r.id));
+      const { ready } = syncReadyTargets();
+      mem.targets = readChecks(dockEl, 'relay-target');
+      const effectiveCold = Boolean(ready.googleGroup && dockEl.querySelector('[data-cold]')?.checked);
+      const bkBox = dockEl.querySelector('[data-attach-brand-kit]');
+      const attachBk = bkBox ? Boolean(bkBox.checked) : undefined;
+      const selectedAllIds = [...mem.targets, ...(effectiveCold ? ['google'] : [])];
+      const targetAccountIds = buildTargetAccountIds(selectedAllIds, mem.targetAccountIds, ready.allGroups);
+      await submitRelay(picked, mem.targets, effectiveCold, btn, { clearSelection: true, attachBrandKit: attachBk, targetAccountIds });
+    }
+
+    function openSingleRelayModal(r) {
+      const { ready, effectiveCold } = syncReadyTargets();
+      let localTargets = [...mem.targets];
+      if (!localTargets.length && ready.relayGroups.length) localTargets = ready.relayGroups.slice(0, 2).map((g) => g.id);
+      let localCold = effectiveCold;
+      let localAccMap = { ...mem.targetAccountIds };
+      let localPickedFiles = [...(mem.selectedFilesMap.get(r.id) || [])];
+      const bk = getBrandKitSummary(state.brandKit);
+      let localAttachBk = mem.attachBrandKitOverride !== null ? mem.attachBrandKitOverride : bk.relayDefault;
+      const initialPlan = analyzeDualTrack([r], localTargets, Boolean(ready.googleGroup && localCold));
+      const initialSelAll = [...localTargets, ...(ready.googleGroup && localCold ? ['google'] : [])];
+      const isLarge = Number(r.sizeBytes || 0) > LARGE_SHARE_BYTES;
+
+      const pickedBoxHtml = () => {
+        if (localPickedFiles.length) {
+          const sum = summarizeSelectedFiles(localPickedFiles);
+          return `<div class="share-scope-bar active">
+            ${icon('folderScan', 'sm')}
+            <div style="flex:1;min-width:0">
+              <b>精准转存模式 · ${esc(sum.text)}</b>
+              <div class="tiny muted ellipsis">${esc(localPickedFiles.map((f) => f.name).join('、'))}</div>
+            </div>
+            <button type="button" class="btn xs" data-single-inspect>${icon('folderScan', 'sm')}调整文件</button>
+            <button type="button" class="btn xs ghost" data-single-clear-files>改回整链</button>
+          </div>`;
+        }
+        return `<div class="share-scope-bar ${isLarge ? 'warn' : ''}">
+          ${icon(isLarge ? 'alert' : 'folderScan', 'sm')}
+          <div style="flex:1;min-width:0">
+            <b>${isLarge ? '整链合集超过 20 GB，强烈建议先精准勾选目标文件' : '当前范围：转存整个分享链接'}</b>
+            <div class="tiny muted">${isLarge ? '避免搬运整个超大合集，点右侧按钮打开目录树只挑所需文件' : '也可展开分享目录树，精准挑选其中的单个或多个文件转存'}</div>
+          </div>
+          ${r.url ? `<button type="button" class="btn xs ${isLarge ? 'warn' : 'secondary'}" data-single-inspect>${icon('folderScan', 'sm')}选文件转存</button>` : ''}
+        </div>`;
+      };
+
       openModal({
-        title: `批量转存换链结果 · 成功 ${ok}/${list.length}`,
+        title: `智能双轨转存 · ${r.title.slice(0, 32)}`,
         icon: 'route',
         wide: true,
-        body: `<div class="list">${list.map((x, i) => {
-          const good = x.ok !== false && !x.error;
-          const url = pick(x, 'shareUrl', 'newShareUrl', 'share.shareUrl', 'link') || '';
-          const pwd = pick(x, 'passcode', 'share.passcode') || '';
-          return `<div class="list-row">
-            <div class="file-ico">${icon(good ? 'okCircle' : 'xCircle')}</div>
+        body: `
+          <div class="list-row" style="padding:10px 12px;border:1px solid var(--line);border-radius:var(--radius)">
+            <div class="file-ico c-${esc(catInfo(r.category).id)}">${icon(catInfo(r.category).icon)}</div>
             <div style="min-width:0">
-              <div class="row-title">${esc(pick(x, 'title') || items[i]?.title || '资源')}</div>
-              <div class="row-meta">${x.provider ? panTag(x.provider) : ''}${url ? `<span class="mono ellipsis" style="max-width:360px">${esc(url)}</span>` : ''}${pwd ? `<span class="mono">提取码 ${esc(pwd)}</span>` : ''}${!good ? `<span style="color:var(--danger)">${esc(x.message || x.error || '失败')}</span>` : ''}</div>
+              <div class="row" style="gap:6px;flex-wrap:wrap"><span class="row-title">${esc(r.title)}</span>${sizeBadgeHtml(r)}</div>
+              <div class="row-meta">${r.provider ? panTag(r.provider) : ''}${r.password ? `<span class="mono">提取码 ${esc(r.password)}</span>` : ''}</div>
             </div>
-            <div class="row-side">${good ? badge('已换链', 'ok') : badge('未完成', 'danger')}${url ? `<button class="icon-btn sm bare" data-copy="${esc(url + (pwd ? ` 提取码：${pwd}` : ''))}" title="复制新链接" aria-label="复制新链接">${icon('copy', 'sm')}</button>` : ''}</div>
-          </div>`;
-        }).join('')}</div>`,
-        foot: `<button class="btn ghost" data-close>关闭</button><button class="btn primary" data-go-lib>${icon('library', 'sm')}前往资料库</button>`,
+          </div>
+          <div class="mt-s" data-single-scope>${pickedBoxHtml()}</div>
+          <div class="row between mt">
+            <div class="section-label" style="margin:0">${icon('route', 'sm')}选择已就绪的目标网盘（同盘秒转 · 异构零落盘内存流式）</div>
+            ${ready.unconfiguredCount > 0 ? `<button type="button" class="btn xs ghost" data-single-go-pool>${icon('plus', 'sm')}前往号池添加更多网盘</button>` : ''}
+          </div>
+          <div class="stack mt-s" data-single-targets>
+            ${readyTargetPicker(ready.relayGroups, { name: 'single-relay-target', checked: localTargets, emptyActionAct: 'single-go-pool' })}
+            ${ready.googleGroup ? `
+              <label class="target target-ready" style="--pan-c:${ready.googleGroup.pan.color}" title="同时冷备到 Google Drive 大空间（保原目录结构 · 自动清理残留）">
+                <input type="checkbox" data-single-cold ${localCold ? 'checked' : ''}/><span class="pan-dot">${icon('snow', 'sm')}</span>
+                <span class="target-meta"><span class="target-name">顺手冷备到 Google Drive 大空间</span><span class="target-sub mono">${esc(ready.googleGroup.subText)}</span></span>
+                ${icon('check', 'tick')}
+              </label>` : ''}
+            <div data-single-schedule>${accountScheduleHtml(ready.allGroups, initialSelAll, localAccMap, { attrName: 'data-single-acc' })}</div>
+            ${ready.totalReadyPans > 0 ? `
+              <label class="target" title="生成公开分享链前自动附带已启用的群二维码 / 海报 / 说明卡">
+                <input type="checkbox" data-single-brand-kit ${localAttachBk ? 'checked' : ''}/><span class="pan-dot" style="--pan-c:var(--accent)">${icon('paperclip', 'sm')}</span><span>附带品牌配套件（二维码 / 海报${bk.enabledAssetsCount ? ` · 已配 ${bk.enabledAssetsCount} 件` : ''}）</span>${icon('check', 'tick')}
+              </label>` : ''}
+          </div>
+          <div class="mt" data-single-plan>${ready.totalReadyPans > 0 ? dualTrackHtml(initialPlan) : ''}</div>`,
+        foot: `<button type="button" class="btn ghost" data-close>取消</button><button type="button" class="btn primary" data-go-relay ${initialPlan.valid ? '' : 'disabled'}>${icon('route', 'sm')}立即开始双轨同步</button>`,
+        onMount: (m, close) => {
+          const goPool = () => { close(); ctx.navigate('pool', { section: 'pool-accounts-section' }); };
+          const scopeSlot = m.querySelector('[data-single-scope]');
+          const refreshScope = () => { if (scopeSlot) scopeSlot.innerHTML = pickedBoxHtml(); };
+          m.addEventListener('click', (e) => {
+            if (e.target.closest('[data-single-go-pool], [data-act="single-go-pool"]')) goPool();
+            else if (e.target.closest('[data-single-inspect]')) {
+              openInspectorForResult(r, {
+                mode: 'picker',
+                onUpdated: (files) => {
+                  localPickedFiles = [...files];
+                  refreshScope();
+                },
+              });
+            } else if (e.target.closest('[data-single-clear-files]')) {
+              localPickedFiles = [];
+              mem.selectedFilesMap.delete(r.id);
+              renderResults();
+              refreshScope();
+            }
+          });
+          const syncSinglePlan = (e) => {
+            if (e?.target?.matches?.('[data-single-acc]')) {
+              localAccMap[e.target.dataset.singleAcc] = e.target.value;
+            }
+            localTargets = readChecks(m, 'single-relay-target');
+            localCold = Boolean(ready.googleGroup && m.querySelector('[data-single-cold]')?.checked);
+            localAttachBk = Boolean(m.querySelector('[data-single-brand-kit]')?.checked);
+            const plan = analyzeDualTrack([r], localTargets, localCold);
+            const planSlot = m.querySelector('[data-single-plan]');
+            if (planSlot) planSlot.innerHTML = ready.totalReadyPans > 0 ? dualTrackHtml(plan) : '';
+            const schedSlot = m.querySelector('[data-single-schedule]');
+            if (schedSlot && !e?.target?.matches?.('[data-single-acc]')) {
+              const selAll = [...localTargets, ...(localCold ? ['google'] : [])];
+              schedSlot.innerHTML = accountScheduleHtml(ready.allGroups, selAll, localAccMap, { attrName: 'data-single-acc' });
+            }
+            const goBtn = m.querySelector('[data-go-relay]');
+            if (goBtn) goBtn.disabled = !plan.valid;
+          };
+          m.addEventListener('change', syncSinglePlan);
+          m.querySelector('[data-go-relay]').addEventListener('click', async (e) => {
+            mem.targets = [...localTargets];
+            mem.targetsTouched = true;
+            mem.cold = localCold;
+            mem.targetAccountIds = { ...localAccMap };
+            const selAll = [...localTargets, ...(localCold ? ['google'] : [])];
+            const targetAccountIds = buildTargetAccountIds(selAll, localAccMap, ready.allGroups);
+            const ok = await submitRelay([r], localTargets, localCold, e.currentTarget, {
+              clearSelection: false,
+              attachBrandKit: localAttachBk,
+              targetAccountIds,
+              overrideSelectedFiles: localPickedFiles,
+            });
+            if (ok) close();
+          });
+        },
+      });
+    }
+
+    function showRelayResult(res, items, plan) {
+      const list = asList(res, 'results', 'items');
+      const taskId = pick(res, 'taskId', 'task.id', 'jobId');
+      const trackSummary = [
+        plan?.hasSame ? `同盘秒转：${plan.sameNames.join('、')}` : '',
+        plan?.hasCross ? `跨盘零落盘内存流式：${plan.crossNames.join('、')}` : '',
+      ].filter(Boolean).join(' ｜ ');
+
+      if (res && (res.queued || (taskId && !list.length))) {
+        mem.lastRelayNotice = {
+          title: `已提交 ${items.length} 项智能双轨同步任务`,
+          taskId: taskId ? String(taskId) : '',
+          detail: trackSummary ? `${trackSummary}；可前往「上传加工」实时查看 源盘秒转 → 内存哈希/流式拉取 → 异构目标盘直传 → 释放内存/零残留 → 产出多盘链接 全程进度与落盘峰值。` : '任务已进入队列执行，可前往「上传加工」实时追踪跨盘进度。',
+        };
+        renderRelayBanner();
+        toast('已加入智能双轨同步队列', trackSummary || `任务 ${taskId || ''} 正在后台执行`, 'ok', 4800);
+        return;
+      }
+
+      if (!list.length) {
+        const msg = pick(res, 'message', 'error') || `${items.length} 项已提交`;
+        if (res && res.ok === false) {
+          toast('同步未完成', msg, 'warn', 5200);
+          return;
+        }
+        mem.lastRelayNotice = {
+          title: `已提交 ${items.length} 项同步任务`,
+          taskId: taskId ? String(taskId) : '',
+          detail: trackSummary || msg,
+        };
+        renderRelayBanner();
+        toast('已提交批量同步', msg, 'ok', 5200, {
+          action: { label: '查看实时进度', onClick: () => ctx.openTasksDrawer && ctx.openTasksDrawer({ filter: 'active', highlightTaskId: taskId ? String(taskId) : '' }) },
+        });
+        ctx.openTasksDrawer && ctx.openTasksDrawer({ filter: 'active', highlightTaskId: taskId ? String(taskId) : '' });
+        return;
+      }
+
+      const normalizeSubOutcomes = (entry) => {
+        const out = [];
+        const pushOne = (provKey, sl) => {
+          if (!sl || typeof sl !== 'object') return;
+          const pid = sl.provider || sl.targetProvider || provKey;
+          if (!pid) return;
+          const sOk = sl.ok !== undefined ? Boolean(sl.ok) : (!sl.error && !['failed', 'error'].includes(String(sl.status || '').toLowerCase()));
+          const rawPeak = sl.localDiskPeakBytes ?? sl.diskPeakBytes;
+          out.push({
+            provider: pid,
+            ok: sOk,
+            mode: sl.mode || sl.track || (sl.bridged ? 'bridge' : ''),
+            transferMode: String(sl.transferMode || ''),
+            localDiskPeakBytes: rawPeak !== undefined && rawPeak !== null && Number.isFinite(Number(rawPeak)) ? Number(rawPeak) : null,
+            shareUrl: pick(sl, 'shareUrl', 'newShareUrl', 'share.shareUrl', 'remotePath', 'url') || '',
+            passcode: pick(sl, 'passcode', 'share.passcode') || '',
+            message: pick(sl, 'message', 'error', 'code') || '',
+          });
+        };
+        if (entry?.perProvider && typeof entry.perProvider === 'object') {
+          if (Array.isArray(entry.perProvider)) entry.perProvider.forEach((sl) => pushOne('', sl));
+          else Object.entries(entry.perProvider).forEach(([k, v]) => pushOne(k, v));
+        }
+        if (!out.length) {
+          asList(entry, 'links', 'targetResults', 'outputs', 'results').forEach((sl) => pushOne('', sl));
+        }
+        return out;
+      };
+
+      const itemStates = list.map((x) => {
+        const subs = normalizeSubOutcomes(x);
+        const subOk = subs.filter((s) => s.ok).length;
+        const subFail = subs.filter((s) => !s.ok).length;
+        const partial = Boolean(x.partial || x.status === 'partial' || (subOk > 0 && subFail > 0));
+        const allOk = !partial && subFail === 0 && x.ok !== false && !x.error;
+        const tm = transferModeInfo(x.transferMode || subs.find((s) => s.transferMode)?.transferMode || '');
+        const rawPeak = x.localDiskPeakBytes ?? subs.find((s) => s.localDiskPeakBytes !== null)?.localDiskPeakBytes;
+        const peakBytes = rawPeak !== undefined && rawPeak !== null && Number.isFinite(Number(rawPeak)) ? Number(rawPeak) : null;
+        return { x, subs, subOk, subFail, partial, allOk, tm, peakBytes };
+      });
+      const fullOkCount = itemStates.filter((s) => s.allOk).length;
+      const partialCount = itemStates.filter((s) => s.partial).length;
+      const failCount = itemStates.length - fullOkCount - partialCount;
+      const hasAnyIssue = partialCount > 0 || failCount > 0 || res?.status === 'partial' || res?.partial === true;
+      const summaryHeadline = hasAnyIssue
+        ? `智能双轨同步完成（部分网盘失败 · 全成功 ${fullOkCount} / 部分 ${partialCount} / 失败 ${failCount}）`
+        : `智能双轨同步完成 · 全部成功 ${fullOkCount}/${list.length}`;
+
+      mem.lastRelayNotice = {
+        title: summaryHeadline,
+        taskId: taskId ? String(taskId) : '',
+        detail: hasAnyIssue
+          ? '部分目标网盘同步失败，请查看弹窗内逐网盘失败原因或前往「上传加工」队列重试。'
+          : (trackSummary || '已自动聚合多盘链接至资料库，可前往资料库复制多盘推广文案。'),
+      };
+      renderRelayBanner();
+      openModal({
+        title: summaryHeadline,
+        icon: hasAnyIssue ? 'alert' : 'route',
+        wide: true,
+        body: `
+          ${hasAnyIssue ? `<div class="notice warn mb-s">${icon('alert')}<div><b>部分目标网盘同步未成功：</b>下方已逐网盘列出真实状态与失败原因，绝不掩盖失败目标盘。</div></div>` : ''}
+          ${plan ? `<div class="mb-s">${dualTrackHtml(plan)}</div>` : ''}
+          <div class="list mt-s">${itemStates.map(({ x, subs, subOk, subFail, partial, allOk, tm, peakBytes }, i) => {
+            const bkAttached = asList(x, 'brandKitAttached', 'attachedBrandKit');
+            const url = pick(x, 'shareUrl', 'newShareUrl', 'share.shareUrl', 'link') || '';
+            const pwd = pick(x, 'passcode', 'share.passcode') || '';
+            const multiHtml = subs.length
+              ? `<div class="provider-outcomes mt-s">${subs.map((sl) => {
+                  const pName = panInfo(sl.provider).short;
+                  const copyVal = sl.shareUrl && /^https?:\/\//i.test(sl.shareUrl) ? (sl.shareUrl + (sl.passcode ? ` 提取码：${sl.passcode}` : '')) : '';
+                  const reason = sl.message || (sl.ok ? '已同步' : '同步失败');
+                  const stm = transferModeInfo(sl.transferMode);
+                  const modeTag = stm ? stm.short : (sl.mode === 'bridge' ? '跨盘' : '');
+                  return `<span class="prov-outcome ${sl.ok ? 'ok' : 'bad'}" title="${esc(`${pName}：${sl.ok ? '成功' : '失败'} - ${reason}`)}">
+                    <i class="po-dot" aria-hidden="true"></i>
+                    <b>${esc(pName)}：${sl.ok ? '成功' : '失败'}</b>
+                    ${sl.ok && modeTag ? `<span class="po-mode">${esc(modeTag)}</span>` : ''}
+                    ${!sl.ok ? `<span class="po-reason">${esc(reason.slice(0, 64))}${reason.length > 64 ? '…' : ''}</span>` : ''}
+                    ${sl.ok && copyVal ? `<button type="button" class="po-copy" data-copy="${esc(copyVal)}" title="复制 ${esc(pName)} 链接" aria-label="复制链接">${icon('copy', 'sm')}</button>` : ''}
+                  </span>`;
+                }).join('')}</div>`
+              : '';
+            const itemBadge = allOk
+              ? badge(subs.length > 1 ? `全部成功 ${subs.length} 盘` : '已换链', 'ok')
+              : partial
+                ? badge(`部分成功 ${subOk}/${subs.length}`, 'warn')
+                : badge('同步失败', 'danger');
+            return `<div class="list-row">
+              <div class="file-ico">${icon(allOk ? 'okCircle' : partial ? 'alert' : 'xCircle')}</div>
+              <div style="min-width:0">
+                <div class="row" style="gap:6px;flex-wrap:wrap">
+                  <span class="row-title">${esc(pick(x, 'title') || items[i]?.title || '资源')}</span>
+                  ${tm ? badge(tm.label, `${tm.cls} plain`) : ''}
+                  ${peakBytes !== null ? `<span class="badge plain muted mono">本机落盘峰值 ${esc(fmtBytes(peakBytes))}</span>` : ''}
+                </div>
+                <div class="row-meta">${x.provider ? panTag(x.provider) : ''}${url ? `<span class="mono ellipsis" style="max-width:360px">${esc(url)}</span>` : ''}${pwd ? `<span class="mono">提取码 ${esc(pwd)}</span>` : ''}${bkAttached.length ? `<span class="badge accent plain">${icon('paperclip', 'sm')}已附带 ${bkAttached.length} 件品牌件</span>` : ''}${!allOk && !subs.length ? `<span style="color:var(--danger)">${esc(x.message || x.error || '未完成')}</span>` : ''}</div>
+                ${multiHtml}
+              </div>
+              <div class="row-side">${itemBadge}${url ? `<button type="button" class="icon-btn sm bare" data-copy="${esc(url + (pwd ? ` 提取码：${pwd}` : ''))}" title="复制新链接" aria-label="复制新链接">${icon('copy', 'sm')}</button>` : ''}</div>
+            </div>`;
+          }).join('')}</div>`,
+        foot: `<button type="button" class="btn ghost" data-close>关闭</button><button type="button" class="btn secondary" data-go-queue>${icon('activity', 'sm')}打开实时任务中心</button><button type="button" class="btn primary" data-go-lib>${icon('library', 'sm')}前往资料库</button>`,
         onMount: (m, close) => {
           m.addEventListener('click', async (e) => {
             const c = e.target.closest('[data-copy]');
             if (c) { await copyText(c.dataset.copy); toast('已复制', '', 'ok', 1600); }
+          });
+          m.querySelector('[data-go-queue]').addEventListener('click', () => {
+            close();
+            ctx.openTasksDrawer && ctx.openTasksDrawer({ filter: 'all', highlightTaskId: mem.lastRelayNotice?.taskId || '' });
           });
           m.querySelector('[data-go-lib]').addEventListener('click', () => { close(); ctx.navigate('library'); });
         },
@@ -374,10 +903,15 @@ export default {
     /* ---------- 事件 ---------- */
     el.querySelector('[data-form="search"]').addEventListener('submit', (e) => { e.preventDefault(); doSearch(); });
     el.querySelector('[data-auto-check]').addEventListener('change', (e) => { mem.autoCheck = e.target.checked; });
+    el.querySelector('[data-prioritize-lib]').addEventListener('change', (e) => { mem.prioritizeLibrary = e.target.checked; });
 
     const off = delegate(el, {
       sources: () => openSourcesModal({ onChange: loadSources }),
       'go-pool': () => ctx.navigate('pool'),
+      'go-demo': () => ctx.navigate('settings', { drawer: 'engine', toastTitle: '已打开演示数据与引擎设置' }),
+      'go-queue': () => ctx.openTasksDrawer && ctx.openTasksDrawer({ filter: 'active', highlightTaskId: mem.lastRelayNotice?.taskId || '' }),
+      'go-lib': () => ctx.navigate('library'),
+      'dismiss-banner': () => { mem.lastRelayNotice = null; renderRelayBanner(); },
       'quick-kw': (b) => {
         const kw = sanitizeText(b.dataset.kw || '', 80);
         if (!kw) return;
@@ -398,6 +932,22 @@ export default {
       'only-alive': () => { mem.onlyAlive = !mem.onlyAlive; renderResults(); },
       check: (b) => doCheck(b),
       relay: (b) => doRelay(b),
+      'inspect-share': (b) => {
+        const r = mem.results.find((x) => x.id === b.dataset.rid);
+        if (r) openInspectorForResult(r, { mode: 'standalone' });
+      },
+      'clear-picked-files': (b) => {
+        const id = b.dataset.rid;
+        if (id && mem.selectedFilesMap.has(id)) {
+          mem.selectedFilesMap.delete(id);
+          renderResults();
+          toast('已恢复整链转存', '', 'ok', 1600);
+        }
+      },
+      'relay-one': (b) => {
+        const r = mem.results.find((x) => x.id === b.dataset.rid);
+        if (r) openSingleRelayModal(r);
+      },
       'to-vault': (b) => toVault(b),
       'clear-sel': () => { mem.selected.clear(); renderResults(); },
       copy: async (b) => {
@@ -431,8 +981,15 @@ export default {
         renderResults();
       } else if (t.name === 'relay-target') {
         mem.targets = readChecks(dockEl, 'relay-target');
+        mem.targetsTouched = true;
+        updateDockDualTrack();
       } else if (t.matches('[data-cold]')) {
         mem.cold = t.checked;
+        updateDockDualTrack();
+      } else if (t.matches('[data-dock-acc]')) {
+        mem.targetAccountIds[t.dataset.dockAcc] = t.value;
+      } else if (t.matches('[data-attach-brand-kit]')) {
+        mem.attachBrandKitOverride = t.checked;
       }
     });
 
@@ -441,13 +998,16 @@ export default {
     };
     document.addEventListener('keydown', onKey);
     const offVault = ctx.bus.on('vault', () => renderDock());
+    const offBk = ctx.bus.on('brandkit', () => renderDock());
+    const offPool = ctx.bus.on('pool', () => renderDock());
 
+    renderRelayBanner();
     renderResults();
     loadSources();
     if (!mem.query && window.innerWidth > 900) setTimeout(() => input.focus({ preventScroll: true }), 80);
 
     return {
-      unmount() { off(); offVault(); document.removeEventListener('keydown', onKey); },
+      unmount() { off(); offVault(); offBk(); offPool(); document.removeEventListener('keydown', onKey); },
       refresh() { loadSources(); },
     };
   },
