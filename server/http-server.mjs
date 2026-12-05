@@ -74,6 +74,7 @@ const MIME_TYPES = Object.freeze({
 
 const SSE_EVENTS = [
   'topology.pulse',
+  'discover.progress',
   'task.update',
   'agent.event',
   'hotfolder.detected',
@@ -1770,8 +1771,18 @@ export function createPanWorkbenchRuntime(options = {}) {
 
       // 4. 发现搜索、测活与换链
       if (method === 'POST' && apiPath === '/discover/search') {
-        const res = await searchGateway.search(body || {});
+        const payload = body || {};
+        const searchId = String(payload.searchId || '').trim();
+        const res = await searchGateway.search({ ...payload, searchId });
         return makeJsonResponse(res);
+      }
+      if (method === 'POST' && apiPath === '/discover/resolve-detail') {
+        const res = await searchGateway.resolveCustomHtmlDetail(body || {});
+        return makeJsonResponse(res, res.status || (res.ok ? 200 : 400));
+      }
+      if (method === 'POST' && apiPath === '/discover/next-page') {
+        const res = await searchGateway.searchSourceNextPage(body || {});
+        return makeJsonResponse(res, res.status || (res.ok ? 200 : 400));
       }
       if (method === 'POST' && apiPath === '/discover/check-links') {
         const links = Array.isArray(body?.links) ? body.links : body?.url ? [{ url: body.url, passcode: body.passcode || '' }] : [];

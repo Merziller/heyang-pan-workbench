@@ -4,7 +4,7 @@
 import { get, post, asList } from '../api.js';
 import { icon } from '../icons.js';
 import { esc, delegate, toast, toastError, busy, panTag, statusBadge, checkbox, empty, copyText, openModal, $$, readChecks, readyTargetPicker, accountScheduleHtml, badge } from '../ui.js';
-import { CATEGORIES, FILTER_PANS, PANS, catInfo, normResult, apiPanId, panInfo, pick, linkStatus, safeHttpUrl, sanitizeText, getReadyTargetGroups, buildTargetAccountIds, fmtBytes, transferModeInfo } from '../domain.js';
+import { CATEGORIES, FILTER_PANS, PANS, catInfo, normResult, apiPanId, panInfo, pick, linkStatus, safeHttpUrl, sanitizeText, getReadyTargetGroups, buildTargetAccountIds, fmtBytes, fmtDateShort, transferModeInfo } from '../domain.js';
 import { openSourcesModal } from '../sources.js';
 import { getBrandKitSummary } from '../brand-kit.js';
 import { openShareInspectorModal, summarizeSelectedFiles, LARGE_SHARE_BYTES } from '../share-inspector.js';
@@ -25,6 +25,7 @@ const mem = {
   prioritizeLibrary: true,
   results: [],
   meta: null,
+  pagination: [],
   selected: new Set(),
   selectedFilesMap: new Map(), // resultId -> Array<{fid, fidToken, name, isDir, sizeBytes, sizeText}>
   onlyAlive: false,
@@ -97,6 +98,360 @@ export default {
   mount(el, ctx) {
     const { state } = ctx;
     let searching = false;
+    let scanState = null;
+    let elapsedTimer = null;
+    let radarDom = null;
+
+    // 12 个错落分布的雷达目标回波点（百分比坐标，避开圆心与外圈文字）
+    const RADAR_BLIP_POS = [
+      [66, 26], [30, 34], [74, 58], [38, 70], [58, 76], [24, 54],
+      [78, 38], [46, 22], [62, 62], [32, 46], [52, 34], [70, 72],
+    ];
+
+    function stopRadarTimer() {
+      if (elapsedTimer) {
+        clearInterval(elapsedTimer);
+        elapsedTimer = null;
+      }
+    }
+
+    function radarPhaseText(phase) {
+      switch (phase) {
+        case 'init': return '初始化多源通道';
+        case 'source_start': return '多源并发扫频中';
+        case 'source_detail_progress': return '深度追踪详情链';
+        case 'source_done': return '汇总回传结果';
+        case 'checking': return '免登链路测活中';
+        case 'done': return '整理呈现结果';
+        default: return '雷达实时扫频中';
+      }
+    }
+
+    function buildInitialScanState(searchId, query) {
+      const enabledSources = Array.isArray(mem.sources)
+        ? mem.sources.filter((s) => s && s.enabled !== false)
+        : [];
+      const sources = new Map();
+      for (const s of enabledSources) {
+        const key = String(s.id || s.name || '').trim();
+        if (!key) continue;
+        sources.set(key, {
+          sourceId: String(s.id || key),
+          sourceName: String(s.name || s.id || '聚合源'),
+          sourceType: String(s.type || ''),
+          status: 'waiting',
+          count: 0,
+          detailDone: 0,
+          detailTotal: 0,
+          latencyMs: 0,
+          error: '',
+        });
+      }
+      return {
+        searchId,
+        query,
+        phase: 'init',
+        percent: 0,
+        hasBackendPercent: false,
+        message: enabledSources.length
+          ? `正在并发连接 ${enabledSources.length} 个已启用聚合源...`
+          : '正在并发连接聚合搜索源...',
+        foundCount: 0,
+        lastLitFound: 0,
+        aliveCount: 0,
+        totalSources: enabledSources.length,
+        completedSources: 0,
+        detailDone: 0,
+        detailTotal: 0,
+        checkedCount: 0,
+        totalToCheck: 0,
+        lastTitle: '',
+        startedAt: Date.now(),
+        elapsedMs: 0,
+        sources,
+      };
+    }
+
+    function mountRadarPanel() {
+      // 纯静态线性 SVG + 结构骨架（绝不拼接外部动态文本，全部动态值由 patchRadarPanel 通过 textContent 写入）
+      const blipsHtml = RADAR_BLIP_POS.map(([x, y], i) =>
+        `<span class="radar-blip" data-radar-blip="${i}" style="left:${x}%;top:${y}%"></span>`
+      ).join('');
+      const ticksSvg = Array.from({ length: 12 }, (_, i) => {
+        const deg = i * 30;
+        const major = i % 3 === 0;
+        return `<line x1="100" y1="${major ? 8 : 11}" x2="100" y2="${major ? 18 : 16}" transform="rotate(${deg} 100 100)" class="${major ? 'radar-tick major' : 'radar-tick'}"/>`;
+      }).join('');
+
+      resultsEl.innerHTML = `
+        <div class="panel discover-radar-panel" role="status" aria-live="polite" data-radar-root>
+          <div class="discover-radar-grid">
+            <div class="radar-scope-col">
+              <div class="radar-scope" aria-hidden="true">
+                <svg class="radar-grid-svg" viewBox="0 0 200 200" fill="none">
+                  <circle cx="100" cy="100" r="92" class="radar-ring outer"/>
+                  <circle cx="100" cy="100" r="64" class="radar-ring mid"/>
+                  <circle cx="100" cy="100" r="36" class="radar-ring inner"/>
+                  <line x1="100" y1="8" x2="100" y2="192" class="radar-axis"/>
+                  <line x1="8" y1="100" x2="192" y2="100" class="radar-axis"/>
+                  <line x1="35" y1="35" x2="165" y2="165" class="radar-axis diag"/>
+                  <line x1="165" y1="35" x2="35" y2="165" class="radar-axis diag"/>
+                  ${ticksSvg}
+                </svg>
+                <div class="radar-wave"></div>
+                <div class="radar-wave radar-wave-2"></div>
+                <div class="radar-sweep"></div>
+                <div class="radar-blips">${blipsHtml}</div>
+                <div class="radar-core"></div>
+              </div>
+              <div class="radar-scope-caption mono">
+                <span class="radar-live-dot"></span>
+                <span>SCAN · LIVE</span>
+              </div>
+            </div>
+
+            <div class="radar-telemetry">
+              <div class="radar-head">
+                <div class="radar-head-left">
+                  <span class="radar-phase-pill" data-radar-phase></span>
+                  <span class="radar-query-tag" data-radar-query></span>
+                </div>
+                <div class="radar-timer mono" title="本次扫频已耗时">
+                  <span class="radar-timer-lbl">耗时</span>
+                  <b data-radar-elapsed>0.0s</b>
+                </div>
+              </div>
+
+              <div class="radar-hero-row">
+                <div class="radar-found-box">
+                  <span class="radar-found-prefix">已发现</span>
+                  <strong class="radar-found-num mono" data-radar-found>0</strong>
+                  <span class="radar-found-unit">条</span>
+                </div>
+                <div class="radar-sub-metrics">
+                  <span class="radar-metric-pill mono" data-radar-src-stat hidden></span>
+                  <span class="radar-metric-pill mono" data-radar-detail-stat hidden></span>
+                  <span class="radar-metric-pill ok mono" data-radar-check-stat hidden></span>
+                </div>
+              </div>
+
+              <div class="radar-progress-block">
+                <div class="radar-progress-head">
+                  <span class="radar-msg" data-radar-msg></span>
+                  <span class="radar-pct mono" data-radar-pct>0%</span>
+                </div>
+                <div class="radar-progress-track" role="progressbar" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0" data-radar-bar-wrap>
+                  <div class="radar-progress-fill" data-radar-bar style="width:6%">
+                    <span class="radar-progress-glow"></span>
+                  </div>
+                </div>
+              </div>
+
+              <div class="radar-latest" data-radar-latest hidden>
+                <span class="radar-latest-tag">最新捕获</span>
+                <span class="radar-latest-title" data-radar-latest-title></span>
+              </div>
+
+              <div class="radar-sources" data-radar-sources></div>
+            </div>
+          </div>
+        </div>`;
+
+      const root = resultsEl.querySelector('[data-radar-root]');
+      radarDom = {
+        root,
+        phase: root.querySelector('[data-radar-phase]'),
+        query: root.querySelector('[data-radar-query]'),
+        elapsed: root.querySelector('[data-radar-elapsed]'),
+        foundNum: root.querySelector('[data-radar-found]'),
+        srcStat: root.querySelector('[data-radar-src-stat]'),
+        detailStat: root.querySelector('[data-radar-detail-stat]'),
+        checkStat: root.querySelector('[data-radar-check-stat]'),
+        msg: root.querySelector('[data-radar-msg]'),
+        pct: root.querySelector('[data-radar-pct]'),
+        barWrap: root.querySelector('[data-radar-bar-wrap]'),
+        bar: root.querySelector('[data-radar-bar]'),
+        latestWrap: root.querySelector('[data-radar-latest]'),
+        latestTitle: root.querySelector('[data-radar-latest-title]'),
+        sourcesWrap: root.querySelector('[data-radar-sources]'),
+        blips: Array.from(root.querySelectorAll('[data-radar-blip]')),
+      };
+      patchRadarPanel();
+    }
+
+    function patchRadarElapsed() {
+      if (!scanState || !radarDom || !radarDom.elapsed) return;
+      const ms = Math.max(0, Date.now() - scanState.startedAt);
+      radarDom.elapsed.textContent = `${(ms / 1000).toFixed(1)}s`;
+      // 尚未收到后端 SSE 百分比时，缓慢给进度条一个柔和视觉推进（上限 18%），避免假死感
+      if (!scanState.hasBackendPercent && radarDom.bar) {
+        const soft = Math.min(18, Math.max(6, Math.round(6 + (ms / 1000) * 2.4)));
+        radarDom.bar.style.width = `${soft}%`;
+      }
+    }
+
+    function patchRadarPanel() {
+      if (!scanState || !radarDom || !resultsEl.contains(radarDom.root)) return;
+      const s = scanState;
+
+      radarDom.phase.textContent = radarPhaseText(s.phase);
+      radarDom.query.textContent = `关键词「${s.query}」`;
+
+      const found = Math.max(0, Number(s.foundCount) || 0);
+      if (radarDom.foundNum.textContent !== String(found)) {
+        radarDom.foundNum.textContent = String(found);
+        if (found > s.lastLitFound) {
+          radarDom.foundNum.classList.remove('is-bump');
+          void radarDom.foundNum.offsetWidth;
+          radarDom.foundNum.classList.add('is-bump');
+        }
+        s.lastLitFound = found;
+      }
+
+      // 点亮对应数量的雷达目标回波光点
+      const litCount = Math.min(radarDom.blips.length, found);
+      for (let i = 0; i < radarDom.blips.length; i++) {
+        radarDom.blips[i].classList.toggle('is-lit', i < litCount);
+      }
+
+      // 副指标：源完成数 / 详情链追踪 / 免登测活
+      if (s.totalSources > 0) {
+        radarDom.srcStat.hidden = false;
+        radarDom.srcStat.textContent = `聚合源 ${Math.min(s.completedSources, s.totalSources)} / ${s.totalSources}`;
+      } else {
+        radarDom.srcStat.hidden = true;
+      }
+
+      if (s.detailTotal > 0) {
+        radarDom.detailStat.hidden = false;
+        radarDom.detailStat.textContent = `详情链 ${Math.min(s.detailDone, s.detailTotal)} / ${s.detailTotal}`;
+      } else {
+        radarDom.detailStat.hidden = true;
+      }
+
+      if (s.phase === 'checking' || s.totalToCheck > 0) {
+        radarDom.checkStat.hidden = false;
+        const alivePart = s.aliveCount > 0 ? ` · 有效 ${s.aliveCount}` : '';
+        radarDom.checkStat.textContent = `测活 ${s.checkedCount} / ${s.totalToCheck}${alivePart}`;
+      } else {
+        radarDom.checkStat.hidden = true;
+      }
+
+      // 主播报 + 进度读数 + 进度条
+      radarDom.msg.textContent = s.message || '正在并发连接聚合搜索源...';
+      const pct = Math.max(0, Math.min(100, Math.round(Number(s.percent) || 0)));
+      radarDom.pct.textContent = `${pct}%`;
+      radarDom.barWrap.setAttribute('aria-valuenow', String(pct));
+      if (s.hasBackendPercent) {
+        radarDom.bar.style.width = `${Math.max(4, pct)}%`;
+      }
+
+      // 最新捕获条（纯 textContent 严格防 XSS）
+      if (s.lastTitle) {
+        radarDom.latestWrap.hidden = false;
+        radarDom.latestTitle.textContent = s.lastTitle;
+      } else {
+        radarDom.latestWrap.hidden = true;
+        radarDom.latestTitle.textContent = '';
+      }
+
+      // 底部聚合源实时状态芯片列（纯 DOM API + textContent，彻底零 XSS）
+      const frag = document.createDocumentFragment();
+      for (const src of s.sources.values()) {
+        const chip = document.createElement('span');
+        const st = src.status === 'running' || src.status === 'done' || src.status === 'error' ? src.status : 'waiting';
+        chip.className = `radar-src-chip is-${st}`;
+        if (src.error) chip.title = String(src.error);
+
+        const dot = document.createElement('i');
+        dot.className = 'radar-src-dot';
+        chip.appendChild(dot);
+
+        const nameEl = document.createElement('span');
+        nameEl.className = 'radar-src-name';
+        nameEl.textContent = src.sourceName || src.sourceId || '聚合源';
+        chip.appendChild(nameEl);
+
+        const statEl = document.createElement('span');
+        statEl.className = 'radar-src-stat mono';
+        if (st === 'waiting') {
+          statEl.textContent = '等待中';
+        } else if (st === 'running') {
+          statEl.textContent = src.detailTotal > 0
+            ? `扫频中 ${src.detailDone}/${src.detailTotal}`
+            : (src.count > 0 ? `扫频中 · ${src.count}条` : '扫频中');
+        } else if (st === 'done') {
+          statEl.textContent = `命中 ${src.count} 条`;
+        } else {
+          statEl.textContent = '异常';
+        }
+        chip.appendChild(statEl);
+        frag.appendChild(chip);
+      }
+      radarDom.sourcesWrap.replaceChildren(frag);
+      patchRadarElapsed();
+    }
+
+    function startRadarTimer() {
+      stopRadarTimer();
+      elapsedTimer = setInterval(patchRadarElapsed, 100);
+    }
+
+    function handleDiscoverProgress(d) {
+      if (!searching || !scanState || !d || typeof d !== 'object') return;
+      if (d.searchId && d.searchId !== scanState.searchId) return;
+
+      const s = scanState;
+      if (typeof d.phase === 'string' && d.phase) s.phase = d.phase;
+      if (Number.isFinite(Number(d.percent))) {
+        const nextPct = Math.max(0, Math.min(100, Math.round(Number(d.percent))));
+        s.percent = Math.max(s.percent, nextPct);
+        s.hasBackendPercent = true;
+      }
+      if (typeof d.message === 'string' && d.message.trim()) s.message = d.message.trim();
+      if (Number.isFinite(Number(d.foundCount))) s.foundCount = Math.max(s.foundCount, Number(d.foundCount));
+      if (Number.isFinite(Number(d.aliveCount))) s.aliveCount = Math.max(0, Number(d.aliveCount));
+      if (Number.isFinite(Number(d.totalSources)) && Number(d.totalSources) > 0) s.totalSources = Number(d.totalSources);
+      if (Number.isFinite(Number(d.completedSources))) s.completedSources = Math.max(0, Number(d.completedSources));
+      if (Number.isFinite(Number(d.detailDone))) s.detailDone = Math.max(0, Number(d.detailDone));
+      if (Number.isFinite(Number(d.detailTotal))) s.detailTotal = Math.max(0, Number(d.detailTotal));
+      if (Number.isFinite(Number(d.checkedCount))) s.checkedCount = Math.max(0, Number(d.checkedCount));
+      if (Number.isFinite(Number(d.totalToCheck))) s.totalToCheck = Math.max(0, Number(d.totalToCheck));
+      if (typeof d.lastTitle === 'string' && d.lastTitle.trim()) s.lastTitle = d.lastTitle.trim();
+      if (Number.isFinite(Number(d.elapsedMs))) s.elapsedMs = Number(d.elapsedMs);
+
+      if (d.source && typeof d.source === 'object') {
+        const src = d.source;
+        const key = String(src.sourceId || src.sourceName || '').trim();
+        if (key) {
+          const prev = s.sources.get(key) || {
+            sourceId: String(src.sourceId || key),
+            sourceName: String(src.sourceName || key),
+            sourceType: String(src.sourceType || ''),
+            status: 'waiting',
+            count: 0,
+            detailDone: 0,
+            detailTotal: 0,
+            latencyMs: 0,
+            error: '',
+          };
+          s.sources.set(key, {
+            ...prev,
+            sourceId: String(src.sourceId || prev.sourceId),
+            sourceName: String(src.sourceName || prev.sourceName),
+            sourceType: String(src.sourceType || prev.sourceType),
+            status: String(src.status || prev.status),
+            count: Number.isFinite(Number(src.count)) ? Number(src.count) : prev.count,
+            detailDone: Number.isFinite(Number(src.detailDone)) ? Number(src.detailDone) : prev.detailDone,
+            detailTotal: Number.isFinite(Number(src.detailTotal)) ? Number(src.detailTotal) : prev.detailTotal,
+            latencyMs: Number.isFinite(Number(src.latencyMs)) ? Number(src.latencyMs) : prev.latencyMs,
+            error: typeof src.error === 'string' ? src.error : prev.error,
+          });
+        }
+      }
+
+      patchRadarPanel();
+    }
 
     el.innerHTML = `
       <div class="view-head">
@@ -181,6 +536,7 @@ export default {
     }
 
     function renderStrip() {
+      if (searching) { stripEl.innerHTML = ''; return; }
       const m = mem.meta;
       if (!m) { stripEl.innerHTML = ''; return; }
       const stats = asList(m, 'sourceStats');
@@ -195,7 +551,7 @@ export default {
           <div class="stat"><div class="stat-k">${icon('globe', 'sm')}响应源</div><div class="stat-v">${stats.filter((s) => s.ok).length}<small>/ ${stats.length}</small></div><div class="stat-foot ellipsis">${stats.map((s) => `${esc(s.sourceName || s.sourceId)} ${s.ok ? `${s.count}条` : '失败'}`).join(' · ') || '—'}</div></div>
         </div>
         ${m.blockedByCompliance ? `<div class="notice warn mt">${icon('shieldOff')}<div><b>关键词已被商用合规规则拦截。</b>工坊仅服务于合规资料的整理与分发，请更换关键词。</div></div>` : ''}
-        ${!m.blockedByCompliance && stats.some((s) => !s.ok && s.error) ? `<div class="notice warn mt">${icon('alert')}<div><b>部分搜索源返回异常：</b>${stats.filter((s) => !s.ok && s.error).map((s) => `${esc(s.sourceName || s.sourceId)}（${esc(s.error)}）`).join('；')}</div></div>` : ''}
+        ${!m.blockedByCompliance && stats.some((s) => (!s.ok && s.error) || s.warning) ? `<div class="notice warn mt">${icon('alert')}<div><b>搜索源状态提醒：</b>${stats.filter((s) => (!s.ok && s.error) || s.warning).map((s) => `${esc(s.sourceName || s.sourceId)}（${esc(s.error || s.warning)}）`).join('；')}</div></div>` : ''}
         ${!m.blockedByCompliance && m.message && !mem.results.length ? `<div class="notice mt">${icon('info')}<div>${esc(m.message)}</div></div>` : ''}`;
     }
 
@@ -209,12 +565,20 @@ export default {
       if (isLarge) {
         return `<span class="badge warn share-size-badge large mono" title="该分享合集超过 20 GB，建议点击「选文件」只挑选目标文件，避免搬运整个超大合集">${icon('alert', 'sm')}${esc(core)} · 合集较大，建议点选目标文件</span>`;
       }
-      return `<span class="badge plain muted share-size-badge mono" title="分享实际体积与项目数">${esc(core)}</span>`;
+      return `<span class="badge plain share-size-badge is-size mono" title="资料体积与项目数">${icon('drive', 'sm')}${esc(core)}</span>`;
+    }
+
+    function dateMetaHtml(r) {
+      const dateStr = r.displayDate || fmtDateShort(r.publishedAt || r.updatedAt || r.time);
+      if (!dateStr) return '';
+      const rawHint = r.publishedAt || r.updatedAt || dateStr;
+      return `<span class="result-date-tag mono" title="${esc(`发布/更新时间：${rawHint}`)}">${icon('clock', 'sm')}${esc(dateStr)}</span>`;
     }
 
     function rowHtml(r) {
       const c = catInfo(r.category);
       const sel = mem.selected.has(r.id);
+      const isLazy = Boolean(r.needsResolve && !r.url);
       const href = safeHttpUrl(r.url);
       const isLarge = Number(r.sizeBytes || 0) > LARGE_SHARE_BYTES;
       const pickedFiles = mem.selectedFilesMap.get(r.id) || [];
@@ -229,27 +593,50 @@ export default {
             <div class="row" style="gap:7px;flex-wrap:wrap">
               <span class="row-title" title="${esc(r.title)}">${esc(r.title)}</span>
               ${r.fromPrivateLibrary ? `<span class="badge ok plain">${esc(r.badge || '私有收益库')}</span>` : ''}
+              ${isLazy ? `<span class="badge accent plain" title="护号按需提取模式：搜索时不预扫下载页，点击提取或转存时再定向获取真实网盘链接，避免触发安全狗/WAF频控拦截">${icon('shield', 'sm')}按需提取 · 防拦截</span>` : ''}
               ${sizeBadgeHtml(r)}
               ${pickedSum ? `<span class="badge accent plain" title="已精准选定待转存子项">${icon('folderScan', 'sm')}${esc(pickedSum.text)}<button type="button" class="bare" data-act="clear-picked-files" data-rid="${esc(r.id)}" title="清除精准选择，恢复整链" aria-label="清除精准选择" style="color:inherit;margin-left:3px;cursor:pointer">×</button></span>` : ''}
             </div>
             <div class="row-meta">
-              ${r.provider ? panTag(r.provider) : ''}
+              ${!isLazy && r.provider ? panTag(r.provider) : ''}
               <span>${esc(c.name)}</span>
               ${r.password ? `<span class="mono">提取码 ${esc(r.password)}</span>` : ''}
               ${r.source ? `<span>来源 ${esc(r.source)}</span>` : ''}
-              ${r.time ? `<span>${esc(String(r.time).slice(0, 10))}</span>` : ''}
+              ${dateMetaHtml(r)}
+              ${isLazy ? `<span class="muted">点击右侧「提取网盘链」或直接「转存」即可自动解析网盘链接</span>` : ''}
               ${href ? `<span class="mono ellipsis" style="max-width:220px" title="${esc(href)}">${esc(href.replace(/^https?:\/\//i, ''))}</span>` : ''}
             </div>
           </div>
           <div class="row-side">
-            ${statusBadge(r.status)}
-            ${href ? `<button type="button" class="btn xs ${isLarge && !pickedSum ? 'warn' : 'ghost'}" data-act="inspect-share" data-rid="${esc(r.id)}" title="展开分享目录树，精准挑选要转存的文件">${icon('folderScan', 'sm')}${pickedSum ? `已选 ${pickedSum.count} 项` : '选文件'}</button>` : ''}
+            ${isLazy
+              ? `<button type="button" class="btn xs primary" data-act="resolve-one" data-rid="${esc(r.id)}" title="定向提取该条资源的真实网盘链接与提取码（单条提取不触发防爬虫频控）">${icon('zap', 'sm')}提取网盘链</button>`
+              : statusBadge(r.status)}
+            ${href || isLazy ? `<button type="button" class="btn xs ${isLarge && !pickedSum ? 'warn' : 'ghost'}" data-act="inspect-share" data-rid="${esc(r.id)}" title="${isLazy ? '自动提取网盘链接后展开分享目录树' : '展开分享目录树，精准挑选要转存的文件'}">${icon('folderScan', 'sm')}${pickedSum ? `已选 ${pickedSum.count} 项` : '选文件'}</button>` : ''}
             ${r.fromPrivateLibrary ? `<button type="button" class="btn xs" data-act="go-lib" title="在资料库查看并生成推广文案">${icon('library', 'sm')}资料库</button>` : ''}
-            <button type="button" class="btn xs secondary" data-act="relay-one" data-rid="${esc(r.id)}" title="单条智能双轨转存 / 零落盘跨盘同步">${icon('route', 'sm')}转存</button>
-            <button type="button" class="icon-btn sm bare" data-act="copy" data-rid="${esc(r.id)}" title="复制链接" aria-label="复制链接">${icon('copy', 'sm')}</button>
+            <button type="button" class="btn xs secondary" data-act="relay-one" data-rid="${esc(r.id)}" title="${isLazy ? '自动提取真实网盘链并智能双轨转存' : '单条智能双轨转存 / 零落盘跨盘同步'}">${icon('route', 'sm')}转存</button>
+            <button type="button" class="icon-btn sm bare" data-act="copy" data-rid="${esc(r.id)}" title="${isLazy ? '自动提取并复制网盘链接' : '复制链接'}" aria-label="复制链接">${icon('copy', 'sm')}</button>
             ${href ? `<a class="icon-btn sm bare" href="${esc(href)}" target="_blank" rel="noopener noreferrer" title="打开分享页" aria-label="打开分享页">${icon('link', 'sm')}</a>` : ''}
           </div>
         </div>`;
+    }
+
+    function paginationBarHtml() {
+      const pages = Array.isArray(mem.pagination) ? mem.pagination.filter((p) => p && p.sourceId) : [];
+      if (!pages.length) return '';
+      const activePages = pages.filter((p) => p.hasNextPage && p.nextPageUrl);
+      const finishedHint = pages.filter((p) => !p.hasNextPage && Number(p.totalHint || 0) > 0);
+      if (!activePages.length && !finishedHint.length) return '';
+      return `<div class="panel-foot row between" style="padding:12px 16px;border-top:1px solid var(--line);gap:10px;flex-wrap:wrap">
+        ${activePages.map((p) => {
+          const cur = Number(p.currentPage || 1);
+          const totalTxt = p.totalHint > 0 ? `原站共约 <b>${esc(String(p.totalHint))}</b> 条 · ` : '';
+          return `<div class="row" style="gap:10px;flex:1;min-width:260px;justify-content:space-between">
+            <span class="small muted">${icon('shield', 'sm')}<b>${esc(p.sourceName || '个人资源站')}</b>：${totalTxt}已加载第 <b>${cur}</b> 页（当前列表 ${mem.results.length} 条）· 按页浏览每次仅发 1 次请求，防触发站点拦截</span>
+            <button type="button" class="btn sm primary" data-act="load-next-page" data-source-id="${esc(p.sourceId)}">${icon('plus', 'sm')}加载第 ${cur + 1} 页</button>
+          </div>`;
+        }).join('')}
+        ${!activePages.length && finishedHint.length ? `<div class="small muted" style="width:100%;text-align:center">${icon('okCircle', 'sm')}已加载全部搜索分页（${finishedHint.map((p) => `${esc(p.sourceName || '个人资源站')} 共 ${p.currentPage} 页`).join(' · ')}）</div>` : ''}
+      </div>`;
     }
 
     function quickTestChipsHtml() {
@@ -262,7 +649,12 @@ export default {
     function renderResults() {
       renderStrip();
       if (searching) {
-        resultsEl.innerHTML = `<div class="panel"><div class="panel-body stack">${Array.from({ length: 5 }, () => '<div class="row nowrap"><div class="skeleton" style="width:38px;height:38px"></div><div class="stack" style="flex:1;gap:8px"><div class="skeleton" style="width:60%"></div><div class="skeleton" style="width:35%;height:10px"></div></div></div>').join('')}</div></div>`;
+        dockEl.innerHTML = '';
+        if (radarDom && radarDom.root && resultsEl.contains(radarDom.root)) {
+          patchRadarPanel();
+        } else {
+          mountRadarPanel();
+        }
         return;
       }
       if (!mem.meta) {
@@ -311,6 +703,7 @@ export default {
           <div class="panel-body flush">
             ${list.length ? groupedHtml : empty({ ic: 'search', title: '没有匹配的结果', desc: '尝试更换关键词、放宽品类或网盘筛选，或在聚合源管理中启用更多搜索源或 Telegram 公开频道。', action: quickTestChipsHtml() })}
           </div>
+          ${paginationBarHtml()}
         </div>`;
       const ind = resultsEl.querySelector('[data-indeterminate]');
       if (ind) ind.indeterminate = true;
@@ -345,9 +738,10 @@ export default {
       const selectedAllIds = [...mem.targets, ...(effectiveCold ? ['google'] : [])];
       const scheduleHtml = accountScheduleHtml(ready.allGroups, selectedAllIds, mem.targetAccountIds, { attrName: 'data-dock-acc' });
       const refinedCnt = picked.filter((r) => (mem.selectedFilesMap.get(r.id) || []).length > 0).length;
+      const pendingResolveCnt = picked.filter((r) => r.needsResolve && !r.url).length;
       dockEl.innerHTML = `
         <div class="dock" role="region" aria-label="智能双轨跨盘同步条">
-          <div class="dock-count"><b>${n}</b>项已选${refinedCnt ? `<span class="badge plain accent" style="margin-left:6px">含 ${refinedCnt} 条已精选文件</span>` : ''}</div>
+          <div class="dock-count"><b>${n}</b>项已选${refinedCnt ? `<span class="badge plain accent" style="margin-left:6px">含 ${refinedCnt} 条已精选文件</span>` : ''}${pendingResolveCnt ? `<span class="badge plain ok" style="margin-left:6px" title="同步前将按低速节流逐条自动提取网盘链，遇站点频控自动急停">含 ${pendingResolveCnt} 条按需提取</span>` : ''}</div>
           <div style="flex:1;min-width:240px">
             ${readyTargetPicker(ready.relayGroups, { name: 'relay-target', checked: mem.targets, emptyActionAct: 'go-pool', compact: true })}
           </div>
@@ -402,40 +796,200 @@ export default {
     async function doSearch() {
       const q = input.value.trim();
       if (!q) { input.focus(); toast('请输入关键词', '例如：Python 自动化课件', 'warn'); return; }
+      const searchId = `srch_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
       mem.query = q;
       mem.selected.clear();
       mem.selectedFilesMap.clear();
+      mem.pagination = [];
+      scanState = buildInitialScanState(searchId, q);
+      radarDom = null;
       searching = true;
       renderResults();
+      startRadarTimer();
       ctx.pulse({ kind: 'search', strength: 3 });
       const btn = el.querySelector('[data-form="search"] [type=submit]');
       await busy(btn, async () => {
         try {
           const res = await post('/discover/search', {
+            searchId,
             query: q,
             category: mem.category,
             providers: mem.pans.map(apiPanId),
             checkLinks: mem.autoCheck,
             prioritizeLibrary: mem.prioritizeLibrary,
+            lazyDetail: true,
             limit: 120,
           }, { timeout: 90000 });
           mem.meta = res || {};
+          mem.pagination = Array.isArray(res?.pagination) ? res.pagination : [];
           mem.results = asList(res, 'items', 'results', 'hits').map(normResult);
           if (!mem.results.length && !mem.meta.message && !mem.meta.blockedByCompliance) mem.meta.message = '没有检索到结果';
         } catch (err) {
           mem.meta = { query: q, message: `检索失败：${err.message}` };
+          mem.pagination = [];
           mem.results = [];
           toastError(err, '检索失败');
         } finally {
+          stopRadarTimer();
           searching = false;
+          scanState = null;
+          radarDom = null;
+        }
+      });
+      renderResults();
+    }
+
+    /** 方案 A：按需定向提取单条个人资源站的真实网盘链接（内置 30 分钟后端缓存与安全狗急停保护） */
+    async function resolveOneItem(r, btn, { silent = false } = {}) {
+      if (!r || (!r.needsResolve && r.url)) return { ok: true, item: r };
+      let outcome = { ok: false, item: r, wafTripped: false };
+      const runner = async () => {
+        try {
+          const res = await post('/discover/resolve-detail', {
+            sourceId: r.sourceId,
+            detailUrl: r.detailUrl,
+            listPageUrl: r.listPageUrl,
+            title: r.title,
+            keyword: mem.query,
+            checkLink: mem.autoCheck,
+          }, { timeout: 30000, allowFail: true });
+          if (res && res.ok && res.item) {
+            const resolved = normResult(res.item, 0);
+            resolved.id = r.id;
+            resolved.needsResolve = false;
+            resolved.detailUrl = r.detailUrl;
+            resolved.listPageUrl = r.listPageUrl;
+            resolved.sourceId = r.sourceId || resolved.sourceId;
+            if (!resolved.title || resolved.title === '未命名资源') resolved.title = r.title;
+            if (!resolved.sizeBytes && r.sizeBytes) {
+              resolved.sizeBytes = r.sizeBytes;
+              resolved.size = r.sizeBytes;
+            }
+            if (!resolved.sizeText && r.sizeText) resolved.sizeText = r.sizeText;
+            if (!resolved.fileCount && r.fileCount) resolved.fileCount = r.fileCount;
+            if (!resolved.displayDate && r.displayDate) {
+              resolved.displayDate = r.displayDate;
+              resolved.time = r.displayDate;
+            }
+            if (!resolved.publishedAt && r.publishedAt) resolved.publishedAt = r.publishedAt;
+            if (!resolved.updatedAt && r.updatedAt) resolved.updatedAt = r.updatedAt;
+            const idx = mem.results.findIndex((x) => x.id === r.id);
+            if (idx >= 0) mem.results[idx] = resolved;
+            renderResults();
+            if (!silent) {
+              toast(
+                res.cached ? '已命中缓存网盘链接' : '网盘链接提取成功',
+                `${panInfo(resolved.provider).short}${resolved.password ? ` · 提取码 ${resolved.password}` : ''}`,
+                'ok',
+                2400
+              );
+            }
+            outcome = { ok: true, item: resolved, wafTripped: false };
+          } else {
+            const code = res?.code || '';
+            const msg = res?.message || '未能提取到网盘链接';
+            const isWaf = code === 'WAF_RATE_LIMITED';
+            toast(isWaf ? '触发站点频控保护（已急停）' : '提取网盘链接失败', msg, isWaf ? 'warn' : 'danger', isWaf ? 6500 : 4200);
+            outcome = { ok: false, item: r, wafTripped: isWaf, message: msg };
+          }
+        } catch (err) {
+          toastError(err, '提取网盘链接失败');
+          outcome = { ok: false, item: r, wafTripped: false };
+        }
+      };
+      if (btn) await busy(btn, runner);
+      else await runner();
+      return outcome;
+    }
+
+    /** 方案 A：护号串行温和批量提取多条待提取条目（每条间隔 850ms，遇安全狗/WAF 立即急停保护 IP） */
+    async function resolveBatchItems(items, btn) {
+      const pending = items.filter((r) => r && r.needsResolve && !r.url);
+      if (!pending.length) return { resolvedItems: items, wafTripped: false };
+      let wafTripped = false;
+      let okCount = 0;
+      const runner = async () => {
+        for (let i = 0; i < pending.length; i += 1) {
+          if (i > 0) await new Promise((resolve) => setTimeout(resolve, 850));
+          const res = await resolveOneItem(pending[i], null, { silent: true });
+          if (res.ok) okCount += 1;
+          if (res.wafTripped) {
+            wafTripped = true;
+            break;
+          }
+        }
+      };
+      if (btn) await busy(btn, runner);
+      else await runner();
+      if (okCount > 0 && !wafTripped) {
+        toast('批量提取完成', `成功解析 ${okCount}/${pending.length} 条真实网盘链接`, 'ok', 2800);
+      }
+      const idSet = new Set(items.map((x) => x.id));
+      const updated = mem.results.filter((x) => idSet.has(x.id) && x.url);
+      return { resolvedItems: updated, wafTripped };
+    }
+
+    /** 方案 A：加载个人资源站下一页（仅发 1 次列表页请求，无缝追加不重复条目） */
+    async function loadNextPage(sourceId, btn) {
+      const pIdx = (mem.pagination || []).findIndex((p) => p.sourceId === sourceId);
+      if (pIdx < 0) return;
+      const pg = mem.pagination[pIdx];
+      if (!pg || !pg.hasNextPage || !pg.nextPageUrl) return;
+      await busy(btn, async () => {
+        try {
+          const res = await post('/discover/next-page', {
+            sourceId: pg.sourceId,
+            query: mem.query,
+            pageUrl: pg.nextPageUrl,
+            category: mem.category,
+            providers: mem.pans.map(apiPanId),
+            checkLinks: mem.autoCheck,
+            lazyDetail: true,
+          }, { timeout: 30000, allowFail: true });
+          if (!res || !res.ok) {
+            const isWaf = res?.code === 'WAF_RATE_LIMITED';
+            toast(isWaf ? '触发站点频控保护（已急停）' : '加载下一页失败', res?.message || '请稍后重试', isWaf ? 'warn' : 'danger', 5500);
+            return;
+          }
+          const incoming = asList(res, 'items').map(normResult);
+          const existingIds = new Set(mem.results.map((x) => x.id));
+          const existingDetailUrls = new Set(mem.results.map((x) => x.detailUrl).filter(Boolean));
+          const existingUrls = new Set(mem.results.map((x) => x.url).filter(Boolean));
+          let added = 0;
+          for (const it of incoming) {
+            if (existingIds.has(it.id)) continue;
+            if (it.needsResolve && it.detailUrl && existingDetailUrls.has(it.detailUrl)) continue;
+            if (!it.needsResolve && it.url && existingUrls.has(it.url)) continue;
+            existingIds.add(it.id);
+            if (it.detailUrl) existingDetailUrls.add(it.detailUrl);
+            if (it.url) existingUrls.add(it.url);
+            mem.results.push(it);
+            added += 1;
+          }
+          if (res.pagination) {
+            mem.pagination[pIdx] = {
+              ...pg,
+              ...res.pagination,
+              totalHint: res.pagination.totalHint || pg.totalHint || 0,
+            };
+          } else {
+            mem.pagination[pIdx] = { ...pg, hasNextPage: false, nextPageUrl: '' };
+          }
+          toast('已加载下一页', `新增 ${added} 条，当前共 ${mem.results.length} 条`, 'ok', 2200);
+        } catch (err) {
+          toastError(err, '加载下一页失败');
         }
       });
       renderResults();
     }
 
     async function doCheck(btn) {
-      const targets = mem.selected.size ? mem.results.filter((r) => mem.selected.has(r.id)) : mem.results;
-      if (!targets.length) return;
+      const rawTargets = mem.selected.size ? mem.results.filter((r) => mem.selected.has(r.id)) : mem.results;
+      const targets = rawTargets.filter((r) => !r.needsResolve && r.url);
+      if (!targets.length) {
+        toast('暂无已提取的可测活链接', '个人资源站条目采用护号按需提取模式，请先点单条「提取网盘链」后再测活', 'info', 3400);
+        return;
+      }
       targets.forEach((r) => { r.status = 'checking'; });
       renderResults();
       ctx.pulse({ kind: 'check', strength: 3 });
@@ -468,6 +1022,15 @@ export default {
               if (Number.isFinite(fc) && fc > 0) r.fileCount = fc;
               const rc = Number(pick(x, 'rootItemsCount') ?? 0);
               if (Number.isFinite(rc) && rc > 0) r.rootItemsCount = rc;
+              const rawDt = pick(x, 'publishedAt', 'updatedAt', 'shareTime', 'datetime');
+              if (rawDt) {
+                const fmtDt = fmtDateShort(rawDt);
+                if (!r.updatedAt) r.updatedAt = sanitizeText(String(rawDt), 48);
+                if (fmtDt && !r.displayDate) {
+                  r.displayDate = fmtDt;
+                  r.time = fmtDt;
+                }
+              }
               if (linkStatus(r.status).cls === 'ok') alive++;
             } else r.status = 'unknown';
           }
@@ -590,7 +1153,13 @@ export default {
     }
 
     async function doRelay(btn) {
-      const picked = mem.results.filter((r) => mem.selected.has(r.id));
+      let picked = mem.results.filter((r) => mem.selected.has(r.id));
+      if (picked.some((r) => r.needsResolve && !r.url)) {
+        const batchRes = await resolveBatchItems(picked, btn);
+        if (batchRes.wafTripped && !batchRes.resolvedItems.length) return;
+        picked = batchRes.resolvedItems;
+        if (!picked.length) return;
+      }
       const { ready } = syncReadyTargets();
       mem.targets = readChecks(dockEl, 'relay-target');
       const effectiveCold = Boolean(ready.googleGroup && dockEl.querySelector('[data-cold]')?.checked);
@@ -885,7 +1454,8 @@ export default {
     }
 
     async function toVault(btn) {
-      const items = mem.results.filter((r) => mem.selected.has(r.id));
+      const items = mem.results.filter((r) => mem.selected.has(r.id) && r.url);
+      if (!items.length) return;
       await busy(btn, async () => {
         let ok = 0;
         for (const r of items) {
@@ -932,9 +1502,23 @@ export default {
       'only-alive': () => { mem.onlyAlive = !mem.onlyAlive; renderResults(); },
       check: (b) => doCheck(b),
       relay: (b) => doRelay(b),
-      'inspect-share': (b) => {
+      'resolve-one': async (b) => {
         const r = mem.results.find((x) => x.id === b.dataset.rid);
-        if (r) openInspectorForResult(r, { mode: 'standalone' });
+        if (r) await resolveOneItem(r, b);
+      },
+      'load-next-page': async (b) => {
+        const sid = b.dataset.sourceId;
+        if (sid) await loadNextPage(sid, b);
+      },
+      'inspect-share': async (b) => {
+        let r = mem.results.find((x) => x.id === b.dataset.rid);
+        if (!r) return;
+        if (r.needsResolve && !r.url) {
+          const res = await resolveOneItem(r, b);
+          if (!res.ok) return;
+          r = res.item;
+        }
+        openInspectorForResult(r, { mode: 'standalone' });
       },
       'clear-picked-files': (b) => {
         const id = b.dataset.rid;
@@ -944,15 +1528,33 @@ export default {
           toast('已恢复整链转存', '', 'ok', 1600);
         }
       },
-      'relay-one': (b) => {
-        const r = mem.results.find((x) => x.id === b.dataset.rid);
-        if (r) openSingleRelayModal(r);
+      'relay-one': async (b) => {
+        let r = mem.results.find((x) => x.id === b.dataset.rid);
+        if (!r) return;
+        if (r.needsResolve && !r.url) {
+          const res = await resolveOneItem(r, b);
+          if (!res.ok) return;
+          r = res.item;
+        }
+        openSingleRelayModal(r);
       },
-      'to-vault': (b) => toVault(b),
+      'to-vault': async (b) => {
+        const items = mem.results.filter((r) => mem.selected.has(r.id));
+        if (items.some((r) => r.needsResolve && !r.url)) {
+          const batchRes = await resolveBatchItems(items, b);
+          if (batchRes.wafTripped && !batchRes.resolvedItems.length) return;
+        }
+        await toVault(b);
+      },
       'clear-sel': () => { mem.selected.clear(); renderResults(); },
       copy: async (b) => {
-        const r = mem.results.find((x) => x.id === b.dataset.rid);
+        let r = mem.results.find((x) => x.id === b.dataset.rid);
         if (!r) return;
+        if (r.needsResolve && !r.url) {
+          const res = await resolveOneItem(r, b);
+          if (!res.ok) return;
+          r = res.item;
+        }
         await copyText(r.password ? `${r.title}\n${r.url}\n提取码：${r.password}` : `${r.title}\n${r.url}`);
         toast('链接已复制', panInfo(r.provider).name, 'ok', 1800);
       },
@@ -1000,6 +1602,7 @@ export default {
     const offVault = ctx.bus.on('vault', () => renderDock());
     const offBk = ctx.bus.on('brandkit', () => renderDock());
     const offPool = ctx.bus.on('pool', () => renderDock());
+    const offDiscoverProgress = ctx.bus.on('discover:progress', handleDiscoverProgress);
 
     renderRelayBanner();
     renderResults();
@@ -1007,7 +1610,15 @@ export default {
     if (!mem.query && window.innerWidth > 900) setTimeout(() => input.focus({ preventScroll: true }), 80);
 
     return {
-      unmount() { off(); offVault(); offBk(); offPool(); document.removeEventListener('keydown', onKey); },
+      unmount() {
+        stopRadarTimer();
+        off();
+        offVault();
+        offBk();
+        offPool();
+        offDiscoverProgress();
+        document.removeEventListener('keydown', onKey);
+      },
       refresh() { loadSources(); },
     };
   },

@@ -10,13 +10,16 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import {
+  BANNED_AD_OR_EXEC_EXTS,
   BaseNetdiskProvider,
   DEFAULT_BROWSER_UA,
   cleanResourceTitle,
   computeFileHashes,
   delay,
+  extractSetCookiePairs,
   guessMimeType,
   isCloudAdFileName,
+  mergeCookieString,
   readFileSlice,
   readHttpResponse,
   sanitizeDiagnosticMessage,
@@ -28,6 +31,8 @@ import {
 export const QUARK_DEFAULT_BASE_URL = 'https://drive-pc.quark.cn/1/clouddrive';
 export const QUARK_CLIENT_DOWNLOAD_UA =
   'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) quark-cloud-drive/2.5.20 Chrome/100.0.4896.160 Electron/18.3.5.4-b478491100 Safari/537.36 Channel/pckk_other_ch';
+export const QUARK_ALT_CLIENT_DOWNLOAD_UA =
+  'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) quark-cloud-drive/3.14.2 Chrome/112.0.5615.165 Electron/24.1.3.8 Safari/537.36 Channel/pckk_other_ch';
 
 /** 解析夸克分享链接，提取 pwd_id 与内嵌提取码 */
 export function parseQuarkShareUrl(shareUrl) {
@@ -58,6 +63,7 @@ export class QuarkPanHttpProvider extends BaseNetdiskProvider {
     super({ provider: 'quark', httpClient, timeoutMs, onCredentialRotated });
     this._staticCookie = String(cookie || '').trim();
     this._getCookie = typeof getCookie === 'function' ? getCookie : null;
+    this._sessionCookiePairs = {};
     this.baseUrl = trimTrailingSlash(baseUrl || QUARK_DEFAULT_BASE_URL);
     this.pollIntervalMs = Math.max(0, Number(pollIntervalMs ?? 300));
     this.maxPollAttempts = Math.max(1, Number(maxPollAttempts || 120));
@@ -72,15 +78,22 @@ export class QuarkPanHttpProvider extends BaseNetdiskProvider {
   }
 
   _resolveCookie() {
-    if (this._staticCookie) return this._staticCookie;
-    if (this._getCookie) {
+    let base = '';
+    if (this._staticCookie) {
+      base = this._staticCookie;
+    } else if (this._getCookie) {
       const raw = this._getCookie();
       if (raw && typeof raw === 'object') {
-        return String(raw.cookie || raw.quark_cookie || '').trim();
+        base = String(raw.cookie || raw.quark_cookie || '').trim();
+      } else {
+        base = String(raw || '').trim();
       }
-      return String(raw || '').trim();
     }
-    return '';
+    if (!base) return '';
+    if (this._sessionCookiePairs && Object.keys(this._sessionCookiePairs).length > 0) {
+      return mergeCookieString(base, this._sessionCookiePairs);
+    }
+    return base;
   }
 
   hasCredential() {
@@ -131,6 +144,10 @@ export class QuarkPanHttpProvider extends BaseNetdiskProvider {
         timeoutMs: timeoutMs || this.timeoutMs,
       });
       const parsed = await readHttpResponse(raw);
+      const setPairs = extractSetCookiePairs(parsed.setCookies);
+      if (Object.keys(setPairs).length > 0) {
+        this._sessionCookiePairs = { ...(this._sessionCookiePairs || {}), ...setPairs };
+      }
       const payload = parsed.json;
       if (parsed.status === 401 || parsed.status === 403) {
         return {
@@ -183,6 +200,8 @@ export class QuarkPanHttpProvider extends BaseNetdiskProvider {
         http_status: parsed.status,
         data: payload.data ?? {},
         metadata: payload.metadata ?? {},
+        setCookies: parsed.setCookies || [],
+        setCookiePairs: setPairs,
         message: String(payload.message || 'ok'),
       };
     } catch (err) {
@@ -965,10 +984,11 @@ export class QuarkPanHttpProvider extends BaseNetdiskProvider {
     };
   }
 
-  /** 递归列出已转存目录或文件清单（展开子目录、自动排除广告文件、汇总总字节） */
-  async listSavedFiles({ pdirFid = '0', savedFids = [], cleanAds = true, maxDepth = 4 } = {}) {
+  /** 递归列出已转存目录或文件清单（展开深层子目录、自动排除广告文件并防误杀兜底、汇总总字节） */
+  async listSavedFiles({ pdirFid = '0', savedFids = [], cleanAds = true, maxDepth = 8 } = {}) {
     if (!this.hasCredential()) return unconfiguredResult('quark');
-    const files = [];
+    const allNonDangerFiles = [];
+    const filteredFiles = [];
     const allowedSet = Array.isArray(savedFids) && savedFids.length > 0 ? new Set(savedFids.map(String)) : null;
 
     const walk = async (dirFid, prefix, depth, filterSet) => {
@@ -979,19 +999,23 @@ export class QuarkPanHttpProvider extends BaseNetdiskProvider {
         if (!listed.ok) return listed;
         for (const f of listed.files || []) {
           if (filterSet && !filterSet.has(String(f.fid))) continue;
-          if (cleanAds && !f.dir && isCloudAdFileName(f.file_name)) continue;
           const relPath = prefix ? `${prefix}/${f.file_name}` : f.file_name;
           if (f.dir) {
             const sub = await walk(f.fid, relPath, depth + 1, null);
             if (!sub.ok) return sub;
           } else {
-            files.push({
+            const ext = path.extname(String(f.file_name || '')).toLowerCase();
+            const isDanger = BANNED_AD_OR_EXEC_EXTS.has(ext);
+            const item = {
               fid: String(f.fid),
               file_name: String(f.file_name),
               relPath,
               size: Number(f.size || 0),
               pdir_fid: String(f.pdir_fid || dirFid),
-            });
+            };
+            if (!isDanger) allNonDangerFiles.push(item);
+            if (cleanAds && isCloudAdFileName(f.file_name)) continue;
+            filteredFiles.push(item);
           }
         }
         if ((listed.files || []).length < 100) break;
@@ -1000,8 +1024,16 @@ export class QuarkPanHttpProvider extends BaseNetdiskProvider {
       return { ok: true };
     };
 
-    const walked = await walk(String(pdirFid || '0'), '', 0, allowedSet);
+    let walked = await walk(String(pdirFid || '0'), '', 0, allowedSet);
     if (!walked.ok) return walked;
+    // 若严格按 savedFids 过滤未命中任何文件，回退扫描该独占临时目录全部文件
+    if (filteredFiles.length === 0 && allNonDangerFiles.length === 0 && allowedSet) {
+      walked = await walk(String(pdirFid || '0'), '', 0, null);
+      if (!walked.ok) return walked;
+    }
+
+    const adFilterRelaxed = Boolean(cleanAds && filteredFiles.length === 0 && allNonDangerFiles.length > 0);
+    const files = adFilterRelaxed ? allNonDangerFiles : filteredFiles;
     const totalBytes = files.reduce((sum, f) => sum + Number(f.size || 0), 0);
     return {
       ok: true,
@@ -1010,19 +1042,39 @@ export class QuarkPanHttpProvider extends BaseNetdiskProvider {
       provider: 'quark',
       files,
       totalBytes,
+      ...(adFilterRelaxed ? { adFilterRelaxed: true } : {}),
     };
   }
 
-  /** 调用夸克 /file/download 获取带 Cookie 与桌面客户端 UA 鉴权的真实直链 */
-  async getDownloadUrl(fid) {
+  /** 调用夸克 /file/download 获取带最新 Set-Cookie（含 __puus）与一致桌面客户端 UA 鉴权的真实直链 */
+  async getDownloadUrl(fid, { userAgent = '', retryAttempt = 0, refreshSession = false } = {}) {
     if (!this.hasCredential()) return unconfiguredResult('quark');
     const targetFid = typeof fid === 'object' && fid !== null ? String(fid.fid || fid.file_id || '').trim() : String(fid || '').trim();
     if (!targetFid) {
       return { ok: false, code: 'BAD_REQUEST', mode: 'live_http', provider: 'quark', message: 'fid 不能为空' };
     }
+    const effectiveUa =
+      String(userAgent || '').trim() ||
+      (retryAttempt === 0
+        ? QUARK_CLIENT_DOWNLOAD_UA
+        : retryAttempt === 1
+          ? QUARK_ALT_CLIENT_DOWNLOAD_UA
+          : DEFAULT_BROWSER_UA);
+
+    // 412 重试时顺带触发一次轻探活，吸收服务端最新下发的 Set-Cookie
+    if (refreshSession || retryAttempt > 0) {
+      await this._requestJson('GET', '/config', {
+        headers: { 'User-Agent': effectiveUa },
+      }).catch(() => {});
+    }
+
     const res = await this._requestJson('POST', '/file/download', {
       query: { pr: 'ucpro', fr: 'pc' },
-      headers: { 'User-Agent': QUARK_CLIENT_DOWNLOAD_UA },
+      headers: {
+        'User-Agent': effectiveUa,
+        Referer: 'https://pan.quark.cn/',
+        Origin: 'https://pan.quark.cn',
+      },
       body: { fids: [targetFid] },
     });
     if (!res.ok) {
@@ -1041,7 +1093,8 @@ export class QuarkPanHttpProvider extends BaseNetdiskProvider {
     if (!downloadUrl) {
       return { ok: false, code: 'QUARK_DOWNLOAD_URL_MISSING', mode: 'live_http', provider: 'quark', message: '夸克未返回有效文件下载直链' };
     }
-    const cookie = this._resolveCookie();
+    // 严格合并 /file/download HTTP 响应返回的 Set-Cookie（含夸克临时下载签名 __puus），避免下载返回 412
+    const mergedCookie = mergeCookieString(this._resolveCookie(), res.setCookiePairs || {});
     return {
       ok: true,
       code: 'OK',
@@ -1052,27 +1105,45 @@ export class QuarkPanHttpProvider extends BaseNetdiskProvider {
       size: Number(entry?.size || 0),
       download_url: downloadUrl,
       headers: {
-        Cookie: cookie,
+        Cookie: mergedCookie,
         Referer: 'https://pan.quark.cn/',
         Origin: 'https://pan.quark.cn',
-        'User-Agent': QUARK_CLIENT_DOWNLOAD_UA,
+        'User-Agent': effectiveUa,
       },
     };
   }
 
-  /** 将夸克云端文件流式下载到本地并实时回调字节进度与速率 */
+  /** 将夸克云端文件流式下载到本地并实时回调字节进度与速率（支持 412 自动刷新 Cookie + 切换官方 UA 重试） */
   async downloadFileToLocal(fid, localPath, onProgress = null, opts = {}) {
-    const dlInfo = await this.getDownloadUrl(fid);
-    if (!dlInfo.ok) return dlInfo;
-    return streamDownloadToLocal({
-      url: dlInfo.download_url,
-      localPath,
-      headers: dlInfo.headers,
-      httpClient: this.httpClient,
-      timeoutMs: Math.max(this.timeoutMs, Number(opts.timeoutMs || 300000)),
-      onProgress,
-      signal: opts.signal || null,
-      provider: 'quark',
-    });
+    const uaAttempts = [QUARK_CLIENT_DOWNLOAD_UA, QUARK_ALT_CLIENT_DOWNLOAD_UA];
+    let lastRes = null;
+    for (let attempt = 0; attempt < uaAttempts.length; attempt++) {
+      const dlInfo = await this.getDownloadUrl(fid, {
+        userAgent: uaAttempts[attempt],
+        retryAttempt: attempt,
+        refreshSession: attempt > 0,
+      });
+      if (!dlInfo.ok) return dlInfo;
+      const dlRes = await streamDownloadToLocal({
+        url: dlInfo.download_url,
+        localPath,
+        headers: dlInfo.headers,
+        httpClient: this.httpClient,
+        timeoutMs: Math.max(this.timeoutMs, Number(opts.timeoutMs || 300000)),
+        onProgress,
+        signal: opts.signal || null,
+        provider: 'quark',
+      });
+      if (dlRes.ok) return dlRes;
+      lastRes = dlRes;
+      // 命中 HTTP 412（前置条件/临时签名 Cookie 失效）或 403 时，刷新 Cookie 并切换官方客户端 UA 自动重试一次
+      if ((dlRes.http_status === 412 || dlRes.http_status === 403) && attempt + 1 < uaAttempts.length) {
+        const retryWait = opts.retryDelayMs !== undefined ? Math.max(0, Number(opts.retryDelayMs)) : 600;
+        if (retryWait > 0) await delay(retryWait);
+        continue;
+      }
+      return dlRes;
+    }
+    return lastRes || { ok: false, code: 'DOWNLOAD_HTTP_ERROR', provider: 'quark', message: '夸克文件直链下载失败' };
   }
 }

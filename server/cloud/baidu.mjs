@@ -12,8 +12,10 @@ import path from 'node:path';
 import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
 import {
+  BANNED_AD_OR_EXEC_EXTS,
   BaseNetdiskProvider,
   DEFAULT_BROWSER_UA,
+  delay,
   generatePasscode4,
   isCloudAdFileName,
   mergeCookieString,
@@ -27,6 +29,7 @@ import {
 } from './base.mjs';
 
 export const BAIDU_NETDISK_DOWNLOAD_UA = 'netdisk;P2SP;3.0.0.8;netdisk;11.12.3;PC;PC-Windows;10.0.19045';
+export const BAIDU_DLINK_OFFICIAL_UA = 'pan.baidu.com';
 
 const execFileAsync = promisify(execFile);
 
@@ -556,7 +559,9 @@ export class BaiduPanHttpProvider extends BaseNetdiskProvider {
 
     const transferredList = Array.isArray(transferRes.data?.extra?.list) ? transferRes.data.extra.list : [];
     const savedFsIds = transferredList.map((it) => it.to_fs_id ?? it.fs_id).filter((id) => id !== undefined && id !== null);
-    const savedPaths = transferredList.map((it) => String(it.to || '')).filter(Boolean);
+    const savedPaths = transferredList
+      .map((it) => String(it.to || '').trim().replace(/\/+$/, ''))
+      .filter(Boolean);
 
     return {
       ok: true,
@@ -570,6 +575,7 @@ export class BaiduPanHttpProvider extends BaseNetdiskProvider {
       source_fs_ids: fsIds,
       saved_fids: savedFsIds.length > 0 ? savedFsIds : fsIds,
       saved_fs_ids: savedFsIds.length > 0 ? savedFsIds : fsIds,
+      saved_fids_inferred: savedFsIds.length === 0,
       saved_paths: savedPaths,
     };
   }
@@ -888,46 +894,143 @@ export class BaiduPanHttpProvider extends BaseNetdiskProvider {
     };
   }
 
-  /** 递归列出百度临时转存目录下的全部文件 */
-  async listSavedFiles({ dir = '/', savedPaths = [], savedFids = [], cleanAds = true, maxDepth = 4 } = {}) {
+  /**
+   * 递归列出百度临时转存目录下的全部文件：
+   * 1. 支持异步落盘短轮询重试（百度 /share/transfer?async=1 大文件夹/多文件异步入盘延迟）；
+   * 2. 支持 saved_paths / target_dir 深层子目录递归遍历（默认 maxDepth=8）；
+   * 3. 若 savedPaths/savedFids 过滤错配（如 async 未返回新 to_fs_id 或重名加后缀）自动放宽扫全临时目录；
+   * 4. 广告过滤防误杀兜底：若过滤前存在非高危真实文件但全被广告规则滤空，自动放宽返回非高危文件。
+   */
+  async listSavedFiles({
+    dir = '/',
+    savedPaths = [],
+    savedFids = [],
+    savedFidsInferred = false,
+    cleanAds = true,
+    maxDepth = 8,
+    retryDelaysMs = [800, 1500, 2500],
+  } = {}) {
     if (!this.hasCredential()) return unconfiguredResult('baidu');
-    const files = [];
-    const allowPathSet = Array.isArray(savedPaths) && savedPaths.length > 0 ? new Set(savedPaths.map(String)) : null;
-    const allowFidSet = !allowPathSet && Array.isArray(savedFids) && savedFids.length > 0 ? new Set(savedFids.map(String)) : null;
+    const cleanRootDir = `/${String(dir || '/').replace(/^\/+|\/+$/g, '')}`;
+    const normalizedSavedPaths = (Array.isArray(savedPaths) ? savedPaths : [])
+      .map((p) => String(p || '').trim().replace(/\/+$/, ''))
+      .filter(Boolean);
+    const allowPathSet = normalizedSavedPaths.length > 0 ? new Set(normalizedSavedPaths) : null;
+    const allowFidSet =
+      !allowPathSet && !savedFidsInferred && Array.isArray(savedFids) && savedFids.length > 0
+        ? new Set(savedFids.map(String))
+        : null;
 
-    const walk = async (curDir, prefix, depth, useFilter) => {
-      if (depth > maxDepth) return { ok: true };
-      let page = 1;
-      while (page <= 10) {
-        const listed = await this.listDir({ dir: curDir, page, num: 100 });
-        if (!listed.ok) return listed;
-        for (const f of listed.files || []) {
-          if (useFilter && allowPathSet && !allowPathSet.has(f.path)) continue;
-          if (useFilter && allowFidSet && !allowFidSet.has(String(f.fs_id)) && !allowFidSet.has(String(f.fid))) continue;
-          if (cleanAds && !f.dir && isCloudAdFileName(f.file_name)) continue;
-          const relPath = prefix ? `${prefix}/${f.file_name}` : f.file_name;
-          if (f.dir) {
-            const sub = await walk(f.path, relPath, depth + 1, false);
-            if (!sub.ok) return sub;
-          } else {
-            files.push({
-              fid: String(f.fs_id || f.path),
-              fs_id: f.fs_id,
-              path: String(f.path || ''),
-              file_name: String(f.file_name || ''),
-              relPath,
-              size: Number(f.size || 0),
-            });
+    const scanOnce = async (useFilter) => {
+      const filteredFiles = [];
+      const nonDangerFiles = [];
+      const seenPaths = new Set();
+      let rawEntryCount = 0;
+
+      const walk = async (curDir, prefix, depth, applyFilter) => {
+        if (depth > maxDepth) return { ok: true };
+        let page = 1;
+        while (page <= 10) {
+          const listed = await this.listDir({ dir: curDir, page, num: 100 });
+          if (!listed.ok) return listed;
+          const entries = Array.isArray(listed.files) ? listed.files : [];
+          rawEntryCount += entries.length;
+          for (const f of entries) {
+            const normPath = String(f.path || '').replace(/\/+$/, '');
+            if (applyFilter && allowPathSet) {
+              const matchedPath =
+                allowPathSet.has(normPath) ||
+                normalizedSavedPaths.some((sp) => normPath.startsWith(`${sp}/`) || sp.startsWith(`${normPath}/`));
+              if (!matchedPath) continue;
+            }
+            if (applyFilter && allowFidSet && !allowFidSet.has(String(f.fs_id)) && !allowFidSet.has(String(f.fid))) {
+              continue;
+            }
+            const relPath = prefix ? `${prefix}/${f.file_name}` : f.file_name;
+            if (f.dir) {
+              const sub = await walk(f.path, relPath, depth + 1, false);
+              if (!sub.ok) return sub;
+            } else {
+              const dedupKey = normPath || String(f.fs_id || relPath);
+              if (seenPaths.has(dedupKey)) continue;
+              seenPaths.add(dedupKey);
+              const ext = path.extname(String(f.file_name || '')).toLowerCase();
+              const isDanger = BANNED_AD_OR_EXEC_EXTS.has(ext);
+              const item = {
+                fid: String(f.fs_id || f.path),
+                fs_id: f.fs_id,
+                path: String(f.path || ''),
+                file_name: String(f.file_name || ''),
+                relPath,
+                size: Number(f.size || 0),
+              };
+              if (!isDanger) nonDangerFiles.push(item);
+              if (cleanAds && isCloudAdFileName(f.file_name)) continue;
+              filteredFiles.push(item);
+            }
+          }
+          if (entries.length < 100) break;
+          page += 1;
+        }
+        return { ok: true };
+      };
+
+      const walked = await walk(cleanRootDir, '', 0, useFilter);
+      if (!walked.ok) return walked;
+
+      // 若按 target_dir 扫出为空但 transfer 已明确返回 saved_paths，直接针对 saved_paths 中每个子目录补扫
+      if (filteredFiles.length === 0 && nonDangerFiles.length === 0 && normalizedSavedPaths.length > 0) {
+        for (const sp of normalizedSavedPaths) {
+          if (sp === cleanRootDir) continue;
+          const baseName = path.posix.basename(sp);
+          const subWalk = await walk(sp, baseName, 1, false);
+          if (!subWalk.ok) {
+            // 若该 savedPath 本身是单个文件而非目录，listDir 可能报非目录错误，忽略继续
+            continue;
           }
         }
-        if ((listed.files || []).length < 100) break;
-        page += 1;
       }
-      return { ok: true };
+
+      return { ok: true, filteredFiles, nonDangerFiles, rawEntryCount };
     };
 
-    const walked = await walk(String(dir || '/'), '', 0, Boolean(allowPathSet || allowFidSet));
-    if (!walked.ok) return walked;
+    const schedule = Array.isArray(retryDelaysMs) ? retryDelaysMs : [800, 1500, 2500];
+    const maxAttempts = 1 + schedule.length;
+    let lastScan = null;
+    let pollAttempts = 0;
+
+    for (let attempt = 0; attempt < maxAttempts; attempt++) {
+      pollAttempts = attempt + 1;
+      let scan = await scanOnce(Boolean(allowPathSet || allowFidSet));
+      if (!scan.ok) return scan;
+
+      // 若带过滤扫不到文件但目录本身非空（或独占临时目录存在真实文件），立即放宽过滤全扫该目录
+      if (
+        scan.filteredFiles.length === 0 &&
+        scan.nonDangerFiles.length === 0 &&
+        Boolean(allowPathSet || allowFidSet) &&
+        scan.rawEntryCount > 0
+      ) {
+        scan = await scanOnce(false);
+        if (!scan.ok) return scan;
+      }
+
+      lastScan = scan;
+      if (scan.filteredFiles.length > 0 || scan.nonDangerFiles.length > 0) {
+        break;
+      }
+
+      // 异步落盘尚未完成（目录暂时为空），按退避策略短轮询重试
+      if (attempt < schedule.length) {
+        const waitMs = Math.max(0, Number(schedule[attempt] || 0));
+        if (waitMs > 0) await delay(waitMs);
+      }
+    }
+
+    const filteredFiles = lastScan?.filteredFiles || [];
+    const nonDangerFiles = lastScan?.nonDangerFiles || [];
+    const adFilterRelaxed = Boolean(cleanAds && filteredFiles.length === 0 && nonDangerFiles.length > 0);
+    const files = adFilterRelaxed ? nonDangerFiles : filteredFiles;
     const totalBytes = files.reduce((sum, f) => sum + Number(f.size || 0), 0);
     return {
       ok: true,
@@ -936,12 +1039,30 @@ export class BaiduPanHttpProvider extends BaseNetdiskProvider {
       provider: 'baidu',
       files,
       totalBytes,
+      pollAttempts,
+      ...(adFilterRelaxed ? { adFilterRelaxed: true } : {}),
     };
   }
 
-  /** 获取百度网盘高速直链（优先 locateDownload / filemetas dlink，配合 netdisk UA + Cookie） */
-  async getDownloadUrl(fidOrPath) {
+  _buildPcsDirectDownloadUrl(targetPath) {
+    const cleanPath = String(targetPath || '').trim();
+    if (!cleanPath) return '';
+    const u = new URL(`${this.pcsBaseUrl}/rest/2.0/pcs/file`);
+    u.searchParams.set('method', 'download');
+    u.searchParams.set('app_id', '250528');
+    u.searchParams.set('path', cleanPath);
+    return u.toString();
+  }
+
+  /**
+   * 获取百度网盘高速直链（支持 locateDownload / filemetas dlink / PCS method=download 三重官方候选链，
+   * 并针对 302 跳转与 User-Agent: pan.baidu.com / netdisk 做完整多策略兜底）。
+   */
+  async getDownloadUrl(fidOrPath, { preferDlink = false, refreshSession = false } = {}) {
     if (!this.hasCredential()) return unconfiguredResult('baidu');
+    if (refreshSession) {
+      await this.refreshPanSessionCookies().catch(() => {});
+    }
     const auth = this._resolveAuthMaterial();
     let targetPath = '';
     let targetFsId = '';
@@ -963,9 +1084,31 @@ export class BaiduPanHttpProvider extends BaseNetdiskProvider {
       return { ok: false, code: 'BAD_REQUEST', mode: 'live_http', provider: 'baidu', message: 'fs_id 或 path 不能为空' };
     }
 
-    let dlink = '';
-    // 1. 优先尝试 locateDownload（已知 path 时直接定位高速直链）
-    if (targetPath) {
+    const candidates = [];
+    const seenCandKeys = new Set();
+    const pushCandidate = (url, ua, strategy) => {
+      const cleanU = String(url || '').trim();
+      const cleanUa = String(ua || BAIDU_DLINK_OFFICIAL_UA).trim();
+      if (!cleanU) return;
+      const key = `${cleanU}::${cleanUa}`;
+      if (seenCandKeys.has(key)) return;
+      seenCandKeys.add(key);
+      candidates.push({
+        url: cleanU,
+        strategy,
+        headers: {
+          'User-Agent': cleanUa,
+          Cookie: auth.cookie,
+          Referer: `${this.baseUrl}/disk/main`,
+        },
+      });
+    };
+
+    let locatedUrl = '';
+    let filemetasDlink = '';
+
+    // 1. 若未强制优先 dlink 且已知 path，尝试 locateDownload（保持与既有行为兼容）
+    if (!preferDlink && targetPath) {
       const locateRes = await this._requestJson('GET', '/rest/2.0/pcs/file', {
         base: this.pcsBaseUrl,
         query: { method: 'locatedownload', path: targetPath, ver: '4.0' },
@@ -975,30 +1118,39 @@ export class BaiduPanHttpProvider extends BaseNetdiskProvider {
         const urls = Array.isArray(locateRes.data?.urls) ? locateRes.data.urls : [];
         const firstUrl = String(urls[0]?.url || locateRes.data?.dlink || '').trim();
         if (firstUrl) {
-          dlink = firstUrl;
+          locatedUrl = firstUrl;
           fileName = fileName || path.basename(targetPath);
+          pushCandidate(firstUrl, BAIDU_NETDISK_DOWNLOAD_UA, 'locatedownload_netdisk_ua');
+          pushCandidate(firstUrl, BAIDU_DLINK_OFFICIAL_UA, 'locatedownload_pan_ua');
         }
       }
     }
 
-    // 2. 使用 /api/filemetas?dlink=1 获取 dlink 或反查 path 后再 locateDownload
-    if (!dlink && targetFsId) {
+    // 2. 使用 /api/filemetas?dlink=1 获取官方 dlink（同时可反查 path/size）
+    if (targetFsId && (!locatedUrl || preferDlink)) {
       const metaRes = await this._requestJson('GET', '/api/filemetas', {
         query: { dlink: '1', fsids: JSON.stringify([/^\d+$/.test(targetFsId) ? Number(targetFsId) : targetFsId]) },
       });
-      if (!metaRes.ok) return metaRes;
-      const list = Array.isArray(metaRes.data?.info)
-        ? metaRes.data.info
-        : Array.isArray(metaRes.data?.list)
-          ? metaRes.data.list
-          : [];
-      const info = list[0] || {};
-      dlink = String(info.dlink || '').trim();
-      targetPath = targetPath || String(info.path || '').trim();
-      fileName = fileName || String(info.filename || info.server_filename || path.basename(targetPath || ''));
-      size = size || Number(info.size || 0);
+      if (!metaRes.ok && !locatedUrl && !targetPath) return metaRes;
+      if (metaRes.ok) {
+        const list = Array.isArray(metaRes.data?.info)
+          ? metaRes.data.info
+          : Array.isArray(metaRes.data?.list)
+            ? metaRes.data.list
+            : [];
+        const info = list[0] || {};
+        filemetasDlink = String(info.dlink || '').trim();
+        targetPath = targetPath || String(info.path || '').trim();
+        fileName = fileName || String(info.filename || info.server_filename || path.basename(targetPath || ''));
+        size = size || Number(info.size || 0);
+        if (filemetasDlink) {
+          // 百度 filemetas dlink 官方要求 User-Agent: pan.baidu.com + Cookie + Referer，同时提供 netdisk UA 备选
+          pushCandidate(filemetasDlink, BAIDU_DLINK_OFFICIAL_UA, 'filemetas_dlink_pan_ua');
+          pushCandidate(filemetasDlink, BAIDU_NETDISK_DOWNLOAD_UA, 'filemetas_dlink_netdisk_ua');
+        }
+      }
 
-      if (!dlink && targetPath) {
+      if (!locatedUrl && targetPath) {
         const locateRes = await this._requestJson('GET', '/rest/2.0/pcs/file', {
           base: this.pcsBaseUrl,
           query: { method: 'locatedownload', path: targetPath, ver: '4.0' },
@@ -1006,15 +1158,30 @@ export class BaiduPanHttpProvider extends BaseNetdiskProvider {
         });
         if (locateRes.ok) {
           const urls = Array.isArray(locateRes.data?.urls) ? locateRes.data.urls : [];
-          dlink = String(urls[0]?.url || locateRes.data?.dlink || '').trim();
+          const firstUrl = String(urls[0]?.url || locateRes.data?.dlink || '').trim();
+          if (firstUrl) {
+            locatedUrl = firstUrl;
+            pushCandidate(firstUrl, BAIDU_NETDISK_DOWNLOAD_UA, 'locatedownload_netdisk_ua');
+            pushCandidate(firstUrl, BAIDU_DLINK_OFFICIAL_UA, 'locatedownload_pan_ua');
+          }
         }
       }
     }
 
-    if (!dlink) {
+    // 3. PCS method=download 兜底直链（当 filemetas dlink / locatedownload 返回 403 时自动切换）
+    if (targetPath) {
+      const pcsDirectUrl = this._buildPcsDirectDownloadUrl(targetPath);
+      if (pcsDirectUrl) {
+        pushCandidate(pcsDirectUrl, BAIDU_DLINK_OFFICIAL_UA, 'pcs_download_pan_ua');
+        pushCandidate(pcsDirectUrl, BAIDU_NETDISK_DOWNLOAD_UA, 'pcs_download_netdisk_ua');
+      }
+    }
+
+    if (candidates.length === 0) {
       return { ok: false, code: 'BAIDU_DOWNLOAD_URL_MISSING', mode: 'live_http', provider: 'baidu', message: '百度网盘未返回有效文件下载直链' };
     }
 
+    const primary = candidates[0];
     return {
       ok: true,
       code: 'OK',
@@ -1024,28 +1191,74 @@ export class BaiduPanHttpProvider extends BaseNetdiskProvider {
       path: targetPath,
       file_name: fileName,
       size,
-      download_url: dlink,
-      headers: {
-        'User-Agent': BAIDU_NETDISK_DOWNLOAD_UA,
-        Cookie: auth.cookie,
-        Referer: `${this.baseUrl}/disk/main`,
-      },
+      download_url: primary.url,
+      headers: primary.headers,
+      strategy: primary.strategy,
+      fallback_urls: candidates.slice(1),
     };
   }
 
-  /** 将百度网盘文件带 netdisk UA + Cookie 流式写盘 */
+  /** 将百度网盘文件流式写盘（自动处理 302 重定向保 UA/Cookie、403 自动切 UA + PCS 兜底 + 延迟重试） */
   async downloadFileToLocal(fidOrPath, localPath, onProgress = null, opts = {}) {
     const dlInfo = await this.getDownloadUrl(fidOrPath);
     if (!dlInfo.ok) return dlInfo;
-    return streamDownloadToLocal({
-      url: dlInfo.download_url,
-      localPath,
-      headers: dlInfo.headers,
-      httpClient: this.httpClient,
-      timeoutMs: Math.max(this.timeoutMs, Number(opts.timeoutMs || 300000)),
-      onProgress,
-      signal: opts.signal || null,
-      provider: 'baidu',
-    });
+
+    const attempts = [
+      { url: dlInfo.download_url, headers: dlInfo.headers, strategy: dlInfo.strategy || 'primary' },
+      ...(Array.isArray(dlInfo.fallback_urls) ? dlInfo.fallback_urls : []),
+    ];
+    const retryWaitMs = opts.retryDelayMs !== undefined ? Math.max(0, Number(opts.retryDelayMs)) : 1200;
+    let lastRes = null;
+    let sessionRefreshed = false;
+
+    for (let i = 0; i < attempts.length; i++) {
+      const cand = attempts[i];
+      const res = await streamDownloadToLocal({
+        url: cand.url,
+        localPath,
+        headers: cand.headers,
+        httpClient: this.httpClient,
+        timeoutMs: Math.max(this.timeoutMs, Number(opts.timeoutMs || 300000)),
+        onProgress,
+        signal: opts.signal || null,
+        provider: 'baidu',
+      });
+      if (res.ok) return res;
+      lastRes = res;
+
+      // 仅在 HTTP 403/401/410/412 鉴权或策略拦截时继续切换 UA / PCS 兜底并做延迟重试
+      if ([401, 403, 410, 412].includes(Number(res.http_status || 0))) {
+        if (i + 1 < attempts.length) {
+          if (retryWaitMs > 0) await delay(retryWaitMs);
+          continue;
+        }
+        // 所有初始候选均 403 时，尝试刷新一次百度 pan.baidu.com 子域会话 Cookie 并重新走 PCS 兜底
+        if (!sessionRefreshed) {
+          sessionRefreshed = true;
+          const healed = await this.refreshPanSessionCookies().catch(() => ({ ok: false }));
+          if (healed?.ok) {
+            if (retryWaitMs > 0) await delay(retryWaitMs);
+            const freshInfo = await this.getDownloadUrl(fidOrPath, { preferDlink: true });
+            if (freshInfo.ok) {
+              const retryFresh = await streamDownloadToLocal({
+                url: freshInfo.download_url,
+                localPath,
+                headers: freshInfo.headers,
+                httpClient: this.httpClient,
+                timeoutMs: Math.max(this.timeoutMs, Number(opts.timeoutMs || 300000)),
+                onProgress,
+                signal: opts.signal || null,
+                provider: 'baidu',
+              });
+              if (retryFresh.ok) return retryFresh;
+              lastRes = retryFresh;
+            }
+          }
+        }
+      }
+      break;
+    }
+
+    return lastRes || { ok: false, code: 'DOWNLOAD_HTTP_ERROR', provider: 'baidu', message: '百度网盘文件直链下载失败' };
   }
 }

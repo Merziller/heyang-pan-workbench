@@ -483,35 +483,49 @@ export default {
 
       <div data-space></div>
 
-      <div class="grid grid-main-side mt">
-        <div class="stack" style="gap:16px">
-          <div class="panel">
+      <div class="ingest-grid mt">
+        <div class="ingest-col ingest-col-main">
+          <div class="panel ingest-source-panel">
             <div class="panel-head"><h3>${icon('folderScan')}扫描源</h3><span class="panel-sub">每行一个本地目录或文件路径</span></div>
-            <div class="panel-body stack">
-              <div class="dropzone clickable" data-drop role="button" tabindex="0" title="点击浏览本机文件夹，或直接拖拽文件到此">
-                ${icon('folder')}
-                <div><b>点击选择本机文件夹 / 文件</b>，或直接拖拽到这里</div>
-                <div class="row mt-s" style="justify-content:center;gap:8px">
+            <div class="panel-body stack" style="gap:11px">
+              <div class="dropzone clickable ingest-dropzone" data-drop role="button" tabindex="0" title="点击浏览本机文件夹，或直接拖拽文件到此">
+                <div class="ingest-drop-head">
+                  ${icon('folder')}
+                  <div class="ingest-drop-copy">
+                    <b>点击选择本机文件夹 / 文件，或直接拖拽到这里</b>
+                    <div class="muted tiny">免手动复制路径 · 自动填入本机完整真实绝对路径，支持多选叠加</div>
+                  </div>
+                </div>
+                <div class="row" style="justify-content:center;gap:8px;flex-wrap:wrap">
                   <button type="button" class="btn sm secondary" data-act="pick-local-dirs">${icon('folder', 'sm')}选择本地文件夹</button>
                   <button type="button" class="btn sm" data-act="pick-local-files">${icon('doc', 'sm')}选择本地文件</button>
                 </div>
-                <div class="muted tiny">免手动复制路径 · 自动填入本机完整真实绝对路径，支持多选叠加</div>
               </div>
-              <textarea class="textarea" name="paths" rows="4" placeholder="D:\\课件资料\\Python 自动化&#10;E:\\素材库\\Vue3 实战系列" spellcheck="false">${esc(mem.paths)}</textarea>
-              <div class="row between">
+              <textarea class="textarea ingest-paths-ta" name="paths" rows="3" placeholder="D:\\课件资料\\Python 自动化&#10;E:\\素材库\\Vue3 实战系列" spellcheck="false">${esc(mem.paths)}</textarea>
+              <div class="row between" style="gap:8px;flex-wrap:wrap">
                 <div class="row small muted">${icon('info', 'sm')}支持课件 / PPT / 文档 / 软件工具包 / 多集视频 / 压缩包</div>
                 <button class="btn primary" data-act="scan">${icon('folderScan', 'sm')}开始扫描</button>
               </div>
             </div>
           </div>
+
           <div data-scan></div>
+
+          <div class="panel ingest-targets-panel">
+            <div class="panel-head">
+              <h3>${icon('route')}多网盘目标</h3>
+              <span class="panel-sub" data-targets-sub>仅展示已就绪网盘</span>
+              <div class="panel-actions"><button type="button" class="btn xs ghost" data-act="go-pool">${icon('plus', 'sm')}添加网盘</button></div>
+            </div>
+            <div class="panel-body stack" style="gap:11px" data-targets-box></div>
+          </div>
         </div>
 
-        <div class="stack" style="gap:16px">
+        <div class="ingest-col ingest-col-side">
           <div class="panel cycle-panel ${mem.deleteLocal ? 'on' : ''}" data-cycle>
             <div class="panel-head"><h3>${icon('retry')}循环腾空间</h3><span class="panel-sub">独立开关 · 默认关闭</span></div>
-            <div class="panel-body stack">
-              ${switchEl({ name: 'deleteLocalAfterUpload', title: '上传校验通过后自动删除本地源文件（循环腾空间）', desc: '边下载 → 热文件夹 / Agent 检测完成 → 上传网盘 → 校验成功即删本地源，释放磁盘空间', checked: mem.deleteLocal })}
+            <div class="panel-body stack" style="gap:10px">
+              ${switchEl({ name: 'deleteLocalAfterUpload', title: '上传校验通过后自动删除本地源文件（循环腾空间）', desc: '边下载 → 检测完成 → 上传全目标网盘 → 校验成功即删本地源，释放磁盘空间', checked: mem.deleteLocal })}
               <div data-cycle-detail ${mem.deleteLocal ? '' : 'hidden'}>
                 <div class="notice warn">${icon('alert')}<div><b>四道防误删保护已启用</b><ol class="small" style="margin:6px 0 0;padding-left:18px"><li>自动忽略 .crdownload / .part / .tmp / .aria2 / .downloading 等下载中临时文件</li><li>静默等待文件体积与修改时间连续稳定后才处理（防删半成品）</li><li>全部目标网盘均返回真实上传成功回执并校验后才删除，任一失败即硬拦截</li><li>严禁触碰盘符根目录、Windows / Program Files / Users 等系统目录与工坊自身目录</li></ol></div></div>
                 <div class="row mt-s">
@@ -523,37 +537,40 @@ export default {
             </div>
           </div>
 
-          <div class="panel">
+          <div class="panel ingest-opts-panel">
             <div class="panel-head"><h3>${icon('sliders')}加工选项</h3><div class="panel-actions"><button type="button" class="btn xs ghost" data-act="go-brandkit">${icon('paperclip', 'sm')}配置品牌件</button></div></div>
-            <div class="panel-body stack" data-opts>
-              ${switchEl({ name: 'cleanAds', title: '自动清理广告文件', desc: '剔除「更多资源.txt」「免责声明」「广告图」等可配置规则命中文件', checked: mem.opts.cleanAds })}
-              ${switchEl({ name: 'attachBrandKit', title: '附带品牌配套件（如二维码 / 海报 / 说明卡）', desc: '清洗原站垃圾后自动混入已启用的品牌配套件（默认跟随全局策略，单次可覆盖，绝不误删母本）', checked: mem.opts.attachBrandKit !== null ? mem.opts.attachBrandKit : getBrandKitSummary(state.brandKit).ingestDefault })}
-              ${switchEl({ name: 'zip', title: '打包为 ZIP（默认关闭）', desc: '默认按源文件夹名在网盘自动建立同名目录并保留结构逐文件上传，杜绝文件杂乱；仅需单压缩包分发时再开启打包 ZIP', checked: mem.opts.zip })}
-              ${switchEl({ name: 'merge', title: '多集视频一键 FFmpeg 合成', desc: '自动识别分集顺序，合成为单个大视频（+faststart）', checked: mem.opts.merge })}
-              <div class="seg" data-merge-mode style="align-self:flex-start" ${mem.opts.merge ? '' : 'hidden'}>
-                <button type="button" data-mode="copy" aria-pressed="${mem.opts.mergeMode === 'copy'}">快速无损直拼</button>
-                <button type="button" data-mode="transcode" aria-pressed="${mem.opts.mergeMode === 'transcode'}">兼容转码</button>
+            <div class="panel-body ingest-opts-list" data-opts>
+              <div class="ingest-opt-item">
+                ${switchEl({ name: 'cleanAds', title: '自动清理广告文件', desc: '剔除「更多资源.txt」「免责声明」「广告图」等规则命中文件', checked: mem.opts.cleanAds })}
               </div>
-              ${switchEl({ name: 'hotFolder', title: '热文件夹自动接管', desc: '自动按子文件夹名或剧名在网盘建立专属文件夹归档，并跳过未下载完成的临时文件，边下边传绝不杂乱', checked: mem.opts.hotFolder })}
-              <div class="stack" data-hot-row ${mem.opts.hotFolder ? '' : 'hidden'} style="gap:6px">
-                <div class="input-group">
-                  <input class="input mono" name="hotPath" placeholder="热文件夹路径，例如 D:\\禾杨收件箱" value="${esc(mem.hotPath)}" />
-                  <button type="button" class="btn sm" data-act="pick-hot-dir">${icon('folder', 'sm')}选择目录</button>
-                  <button type="button" class="btn sm primary" data-act="hot-apply">${icon('flame', 'sm')}应用</button>
+              <div class="ingest-opt-item">
+                ${switchEl({ name: 'attachBrandKit', title: '附带品牌配套件（二维码 / 海报 / 说明卡）', desc: '清洗垃圾后自动混入已启用品牌件（默认跟随全局策略，单次可覆盖）', checked: mem.opts.attachBrandKit !== null ? mem.opts.attachBrandKit : getBrandKitSummary(state.brandKit).ingestDefault })}
+              </div>
+              <div class="ingest-opt-item">
+                ${switchEl({ name: 'zip', title: '打包为 ZIP（默认关闭）', desc: '默认在网盘建同名目录并保留结构逐文件上传；仅需单压缩包时开启', checked: mem.opts.zip })}
+              </div>
+              <div class="ingest-opt-item">
+                ${switchEl({ name: 'merge', title: '多集视频一键 FFmpeg 合成', desc: '自动识别分集顺序，合成为单个大视频（+faststart）', checked: mem.opts.merge })}
+                <div class="seg mt-s" data-merge-mode style="align-self:flex-start" ${mem.opts.merge ? '' : 'hidden'}>
+                  <button type="button" data-mode="copy" aria-pressed="${mem.opts.mergeMode === 'copy'}">快速无损直拼</button>
+                  <button type="button" data-mode="transcode" aria-pressed="${mem.opts.mergeMode === 'transcode'}">兼容转码</button>
                 </div>
-                <div class="tiny muted">${icon('folderScan', 'sm')} 自动按子文件夹名或剧名在网盘建立专属文件夹归档，跳过 <code class="mono">.part/.crdownload/.aria2/.tmp</code> 未下完半成品。</div>
+              </div>
+              <div class="ingest-opt-item">
+                ${switchEl({ name: 'hotFolder', title: '热文件夹自动接管', desc: '按子文件夹名或剧名建专属目录归档，自动跳过未下完的临时半成品', checked: mem.opts.hotFolder })}
+                <div class="stack mt-s" data-hot-row ${mem.opts.hotFolder ? '' : 'hidden'} style="gap:6px">
+                  <div class="input-group">
+                    <input class="input mono" name="hotPath" placeholder="热文件夹路径，例如 D:\\禾杨收件箱" value="${esc(mem.hotPath)}" />
+                    <button type="button" class="btn sm" data-act="pick-hot-dir">${icon('folder', 'sm')}选择目录</button>
+                    <button type="button" class="btn sm primary" data-act="hot-apply">${icon('flame', 'sm')}应用</button>
+                  </div>
+                  <div class="tiny muted">${icon('folderScan', 'sm')} 自动跳过 <code class="mono">.part/.crdownload/.aria2/.tmp</code> 未下完半成品。</div>
+                </div>
               </div>
             </div>
           </div>
 
-          <div class="panel">
-            <div class="panel-head">
-              <h3>${icon('route')}多网盘目标</h3>
-              <span class="panel-sub" data-targets-sub>仅展示已就绪网盘</span>
-              <div class="panel-actions"><button type="button" class="btn xs ghost" data-act="go-pool">${icon('plus', 'sm')}添加网盘</button></div>
-            </div>
-            <div class="panel-body stack" data-targets-box></div>
-          </div>
+          <div class="panel ingest-hot-summary" data-hot-summary></div>
         </div>
       </div>`;
 
@@ -561,6 +578,39 @@ export default {
     const pathsEl = el.querySelector('textarea[name=paths]');
     const targetsBox = el.querySelector('[data-targets-box]');
     const targetsSub = el.querySelector('[data-targets-sub]');
+    const hotSummaryEl = el.querySelector('[data-hot-summary]');
+
+    function renderHotSummary() {
+      if (!hotSummaryEl) return;
+      const on = Boolean(mem.opts.hotFolder);
+      const bk = getBrandKitSummary(state.brandKit);
+      const { ready, effectiveCold } = syncReadyIngestTargets();
+      const targetCnt = mem.targets.length + (effectiveCold ? 1 : 0);
+      const hotDirText = mem.hotPath ? mem.hotPath : '尚未配置监听目录（例如浏览器下载收件箱）';
+      hotSummaryEl.classList.toggle('is-active', on);
+      hotSummaryEl.innerHTML = `
+        <div class="panel-head">
+          <h3>${icon('flame')}热文件夹自动接管摘要</h3>
+          <span class="badge ${on ? 'ok live' : 'muted'}">${on ? '接管中' : '待命未开启'}</span>
+        </div>
+        <div class="panel-body stack" style="gap:10px">
+          <div class="ingest-hot-dir-row">
+            <span class="ingest-hot-dir-label tiny muted">监听目录</span>
+            <span class="ingest-hot-dir-val mono ellipsis" title="${esc(hotDirText)}">${esc(hotDirText)}</span>
+          </div>
+          <div class="ingest-hot-meta-row">
+            <span class="badge plain ${targetCnt ? 'accent' : 'muted'}">${icon('route', 'sm')}已选目标盘 ${targetCnt} / ${ready.totalReadyPans}</span>
+            <span class="badge plain ${bk.enabledAssetsCount ? 'ok' : 'muted'}">${icon('paperclip', 'sm')}品牌配套件 ${bk.enabledAssetsCount ? `${bk.enabledAssetsCount} 件已启用` : '未启用'}</span>
+          </div>
+          <div class="row between" style="gap:8px;flex-wrap:wrap">
+            <span class="tiny muted">${on ? '检测到新完整文件将按目录自动归档并分发' : '开启后可边下载边自动去广、打包并多盘分发'}</span>
+            <div class="row" style="gap:6px">
+              <button type="button" class="btn xs ${on ? 'ghost' : 'secondary'}" data-act="quick-hot-setup">${icon('folder', 'sm')}${on ? '更换监听目录' : '选择目录并开启'}</button>
+              <button type="button" class="btn xs ghost" data-act="go-brandkit">${icon('paperclip', 'sm')}品牌件</button>
+            </div>
+          </div>
+        </div>`;
+    }
 
     function syncReadyIngestTargets() {
       const ready = getReadyTargetGroups(state.poolOverview);
@@ -592,6 +642,7 @@ export default {
         <div data-ingest-schedule>${accountScheduleHtml(ready.allGroups, selectedAllIds, mem.targetAccountIds, { attrName: 'data-ingest-acc' })}</div>
         ${ready.unconfiguredCount > 0 && ready.totalReadyPans > 0 ? `<div class="tiny muted">+ 还有 ${ready.unconfiguredCount} 个网盘未接入，可点击右上角「添加网盘」前往号池扫码添加</div>` : ''}
         <button class="btn primary lg" data-act="start" ${canStart ? '' : 'disabled'}>${icon('rocket', 'sm')}启动加工流水线并上传</button>`;
+      renderHotSummary();
     }
 
     /* ---------- 扫描结果 ---------- */
@@ -634,7 +685,30 @@ export default {
             </div>`;
           return;
         }
-        scanEl.innerHTML = '';
+        const activeCnt = (state.tasks || []).filter(isTaskActive).length;
+        const totalCnt = (state.tasks || []).length;
+        scanEl.innerHTML = `
+          <div class="panel ingest-standby-panel" data-scan-standby>
+            <div class="panel-head">
+              <h3>${icon('layers')}流水线待命预览台</h3>
+              <span class="panel-sub">选择本地目录并扫描后，将在此展示文件分布、广告清理清单与视频合成建议</span>
+            </div>
+            <div class="panel-body stack" style="gap:10px">
+              <div class="ingest-flow-steps" aria-label="本地加工上传 4 步流水线">
+                <div class="ingest-flow-step"><span class="ifs-no mono">01</span><span class="ifs-ico">${icon('folderScan', 'sm')}</span><span class="ifs-txt"><b>扫描识别</b><small>按品类统计</small></span></div>
+                <span class="ifs-arrow" aria-hidden="true">${icon('arrowRight', 'sm')}</span>
+                <div class="ingest-flow-step"><span class="ifs-no mono">02</span><span class="ifs-ico">${icon('scissors', 'sm')}</span><span class="ifs-txt"><b>去广/品牌件</b><small>自动净化混入</small></span></div>
+                <span class="ifs-arrow" aria-hidden="true">${icon('arrowRight', 'sm')}</span>
+                <div class="ingest-flow-step"><span class="ifs-no mono">03</span><span class="ifs-ico">${icon('package', 'sm')}</span><span class="ifs-txt"><b>打包/合成</b><small>ZIP 或 FFmpeg</small></span></div>
+                <span class="ifs-arrow" aria-hidden="true">${icon('arrowRight', 'sm')}</span>
+                <div class="ingest-flow-step"><span class="ifs-no mono">04</span><span class="ifs-ico">${icon('route', 'sm')}</span><span class="ifs-txt"><b>多盘直传</b><small>入库生成分享链</small></span></div>
+              </div>
+              <div class="ingest-standby-foot">
+                <span class="small muted">${icon('activity', 'sm')}当前队列：<b class="mono" data-standby-active>${activeCnt}</b> 个运行中 · 共 <b class="mono" data-standby-total>${totalCnt}</b> 个任务</span>
+                <button type="button" class="btn xs secondary" data-act="open-tasks-drawer">${icon('activity', 'sm')}打开实时任务中心</button>
+              </div>
+            </div>
+          </div>`;
         return;
       }
       const dist = normDistribution(s);
@@ -681,6 +755,11 @@ export default {
       const totalTasks = (state.tasks || []).length;
       const topCnt = el.querySelector('[data-ingest-tasks-cnt]');
       if (topCnt) topCnt.textContent = `(${active || totalTasks})`;
+      const sbAct = el.querySelector('[data-standby-active]');
+      if (sbAct) sbAct.textContent = String(active);
+      const sbTot = el.querySelector('[data-standby-total]');
+      if (sbTot) sbTot.textContent = String(totalTasks);
+      renderHotSummary();
       el.querySelector('[data-space]').innerHTML = `<div class="stat-strip">
         <div class="stat"><div class="stat-k">${icon('drive', 'sm')}本机磁盘余量</div><div class="stat-v">${Number.isFinite(free) ? fmtBytes(free) : '—'}</div>
           ${usedPct !== null ? `<div class="liquid ${usedPct > 92 ? 'danger' : usedPct > 80 ? 'warn' : ''} mt-s" style="height:8px"><i style="--v:${usedPct}%"></i></div><div class="stat-foot" title="${esc(pick(disk, 'path', 'mount') || '')}">${esc(shortPath(pick(disk, 'path', 'mount', 'drive')))} · 共 ${fmtBytes(total)}</div>` : '<div class="stat-foot">启动引擎后实时显示</div>'}
@@ -909,7 +988,26 @@ export default {
           mem.hotPath = list[0];
           const hp = el.querySelector('[name=hotPath]');
           if (hp) hp.value = list[0];
+          renderHotSummary();
           toast('已选择热文件夹目录', list[0], 'ok', 2200);
+        },
+      }),
+      'quick-hot-setup': () => openFsPicker({
+        mode: 'dirs',
+        multiple: false,
+        initialPath: el.querySelector('[name=hotPath]')?.value.trim() || mem.hotPath || '',
+        title: '选择热文件夹监听目录并开启自动接管',
+        onConfirm: async (list) => {
+          if (!list.length) return;
+          mem.hotPath = list[0];
+          const hp = el.querySelector('[name=hotPath]');
+          if (hp) hp.value = list[0];
+          const cb = el.querySelector('[data-opts] input[name=hotFolder]');
+          const row = el.querySelector('[data-hot-row]');
+          if (row) row.hidden = false;
+          const ok = await toggleHot(true);
+          if (cb) cb.checked = Boolean(ok);
+          renderHotSummary();
         },
       }),
       'clean-ads-now': (b) => doCleanAdsNow(b),
@@ -1071,10 +1169,12 @@ export default {
         const cb = el.querySelector('[data-opts] input[name=attachBrandKit]');
         if (cb) cb.checked = getBrandKitSummary(bk).ingestDefault;
       }
+      renderHotSummary();
     });
     renderTargets();
     renderScan();
     renderSpace();
+    renderHotSummary();
     loadSpace();
     const spaceTimer = setInterval(() => { if (document.visibilityState === 'visible') loadSpace(); }, 30000);
 

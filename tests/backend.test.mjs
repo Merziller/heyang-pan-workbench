@@ -20,12 +20,18 @@ import path from 'node:path';
 
 import { EventEmitter } from 'node:events';
 import { PanDatabase } from '../server/db/database.mjs';
-import { computeFileHashes, createRemoteChunkReader, streamComputeSourceHashes, truncateNameByUtf8Bytes } from '../server/cloud/base.mjs';
+import {
+  computeFileHashes,
+  createRemoteChunkReader,
+  isCloudAdFileName,
+  streamComputeSourceHashes,
+  truncateNameByUtf8Bytes,
+} from '../server/cloud/base.mjs';
 import { CredentialVault, maskSecret, redactSensitiveObject } from '../server/cloud/vault.mjs';
 import { detectNetdiskProvider, extractLinksFromText, probeShareLinkMultiDisk } from '../server/cloud/link-checker.mjs';
 import { PROVIDER_MATRIX } from '../server/cloud/registry.mjs';
-import { QUARK_CLIENT_DOWNLOAD_UA, QuarkPanHttpProvider } from '../server/cloud/quark.mjs';
-import { BaiduPanHttpProvider, BAIDU_NETDISK_DOWNLOAD_UA } from '../server/cloud/baidu.mjs';
+import { QUARK_ALT_CLIENT_DOWNLOAD_UA, QUARK_CLIENT_DOWNLOAD_UA, QuarkPanHttpProvider } from '../server/cloud/quark.mjs';
+import { BAIDU_DLINK_OFFICIAL_UA, BaiduPanHttpProvider, BAIDU_NETDISK_DOWNLOAD_UA } from '../server/cloud/baidu.mjs';
 import { UcPanHttpProvider } from '../server/cloud/uc.mjs';
 import {
   ALIYUN_DEFAULT_API_BASE_URL,
@@ -50,17 +56,24 @@ import {
   extractProviderCredential,
   PROVIDER_LOGIN_GUIDES,
 } from '../server/cloud/browser-login.mjs';
-import { computeBridgeCacheLimit } from '../server/relay/cross-disk-bridge.mjs';
+import { CrossDiskBridgeEngine, computeBridgeCacheLimit } from '../server/relay/cross-disk-bridge.mjs';
 import { filterCompliantItems } from '../server/relay/compliance-filter.mjs';
 import {
   SearchGateway,
   decodeAspUnicodeEscape,
   decodeHtmlBuffer,
+  detectWafRateLimitError,
   encodeAspUnicodeEscape,
   encodeKeywordForCharset,
   extractCandidateDetailUrls,
+  extractDateFromText,
+  extractNextSearchPageUrl,
+  extractSizeFromText,
+  extractTotalCountHint,
   inferSearchUrlTemplate,
   parseCustomHtmlSearchResults,
+  parsePanRelayRecord,
+  parseSizeTextToBytes,
   parseTelegramChannelList,
   sanitizeHtmlForFallback,
   stripHtmlTags,
@@ -1050,8 +1063,8 @@ test('11. Pan-Relay 标准 SSE 元组流解析、HTML 热搜剥离防乱码与�
     assert.equal(res.items[0].provider, 'baidu');
     assert.equal(res.items[0].shareUrl, 'https://pan.baidu.com/s/1demoWanyao001?pwd=wvii');
     assert.equal(res.items[0].passCode, 'wvii');
-    assert.equal(res.items[0].sizeText, '2.5G');
-    assert.equal(res.items[0].updatedAt, '2026-11-25 14:56:35');
+    assert.equal(res.items[0].sizeText, '2.5 GB');
+    assert.equal(res.items[0].updatedAt, '2026-11-25');
     assert.equal(res.items[1].provider, 'quark');
     assert.equal(res.items[2].provider, 'aliyun');
     assert.equal(res.items[2].passCode, 'py99');
@@ -6248,38 +6261,51 @@ test('36. 个人资源站 3 跳多级下载链追踪（搜索页 -> 详情页立
 
     if (reqUrl.pathname === '/search.asp') {
       res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
+      const itemsHtml = Array.from({ length: 10 }, (_, idx) => {
+        const id = 9001 + idx;
+        if (idx === 0) {
+          return `<div class="result-item">
+            <a href="/course/${id}.html">AI自媒体<font color="red">小说推文</font>项目实战课程</a>
+            <a href="/down_confirm.asp?id=${id}">点击下载</a>
+          </div>`;
+        }
+        if (idx === 1) {
+          return `<div class="result-item">
+            <a href="/course/${id}.html"><font color="red">小说推文</font>混剪剪辑实操全集</a>
+          </div>`;
+        }
+        // 模拟传统 ASP 站 float:right 点击下载按钮在前、真实标题在后的列表布局
+        return `<div class="result-item">
+          <span class="right"><a href="/down_confirm.asp?id=${id}">点击下载</a></span>
+          <a href="/course/${id}.html">第${idx + 1}套<font color="red">小说推文</font>爆款实操变现教程</a>
+        </div>`;
+      }).join('\n');
       res.end(`
         <html><head><title>通用课程资源站 - 搜索结果</title></head><body>
-          <div class="result-item">
-            <a href="/course/9001.html">AI自媒体小说推文项目实战课程</a>
-            <a href="/down_confirm.asp?id=9001">点击下载</a>
+          <div class="sidebar-latest">
+            <a href="/course/8801.html">侧边栏无关推荐：爆款手机静物摄影实战课</a>
+            <a href="/course/8802.html">侧边栏无关推荐：零基础PS海报模板合集</a>
           </div>
-          <div class="result-item">
-            <a href="/course/9002.html">小说推文混剪剪辑实操全集</a>
-          </div>
+          ${itemsHtml}
         </body></html>
       `);
       return;
     }
 
-    if (reqUrl.pathname === '/course/9001.html') {
+    if (reqUrl.pathname.startsWith('/course/') && reqUrl.pathname.endsWith('.html')) {
+      const id = reqUrl.pathname.replace('/course/', '').replace('.html', '');
+      const idx = Number(id) - 9001;
+      const titleMap = {
+        9001: 'AI自媒体小说推文项目实战课程',
+        9002: '小说推文混剪剪辑实操全集',
+      };
+      const title = titleMap[id] || `第${idx + 1}套小说推文爆款实操变现教程`;
       res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
       res.end(`
-        <html><head><title>AI自媒体小说推文项目实战课程</title></head><body>
-          <h1>AI自媒体小说推文项目实战课程</h1>
+        <html><head><title>${title}</title></head><body>
+          <h1>${title}</h1>
           <p>完整实操教程目录</p>
-          <a class="btn-down" href="/down_confirm.asp?id=9001">立即下载</a>
-        </body></html>
-      `);
-      return;
-    }
-
-    if (reqUrl.pathname === '/course/9002.html') {
-      res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
-      res.end(`
-        <html><head><title>小说推文混剪剪辑实操全集</title></head><body>
-          <h1>小说推文混剪剪辑实操全集</h1>
-          <a class="btn-down" href="/down_confirm.asp?id=9002">立即下载</a>
+          <a class="btn-down" href="/down_confirm.asp?id=${id}">立即下载</a>
         </body></html>
       `);
       return;
@@ -6307,13 +6333,20 @@ test('36. 个人资源站 3 跳多级下载链追踪（搜索页 -> 详情页立
       if (id === '9001') {
         res.end(`
           <html><body>
-            <div>下载地址:<a href="https://pan.baidu.com/s/1XojOT9FaQAYwaebXWhVdqA?pwd=h5ad#">https://pan.baidu.com/s/1XojOT9FaQAYwaebXWhVdqA?pwd=h5ad#</a> 提取码: h5ad</div>
+            <div>下载地址:<a href="https://pan.baidu.com/s/1XojOT9FaQAYwaebXWhVdqA?pwd=h5ad#">点击下面连接下载</a> 提取码: h5ad</div>
           </body></html>
         `);
-      } else {
+      } else if (id === '9002') {
         res.end(`
           <html><body>
             <p>百度网盘地址：https://pan.baidu.com/s/1o6z5v6a#密码: coda</p>
+          </body></html>
+        `);
+      } else {
+        const suffix = String(id).slice(-2);
+        res.end(`
+          <html><body>
+            <div><a href="https://pan.baidu.com/s/1testCourse${suffix}abc?pwd=ab${suffix}">点击下面连接下载</a> 提取码: ab${suffix}</div>
           </body></html>
         `);
       }
@@ -6350,7 +6383,7 @@ test('36. 个人资源站 3 跳多级下载链追踪（搜索页 -> 详情页立
     ).json();
     assert.equal(addRes.ok, true, `添加源失败: ${JSON.stringify(addRes)}`);
 
-    // 2. 实测 3 跳自动追踪（搜索页 -> 详情页立即下载 -> 下载确认页安全下载 -> 最终网盘链与提取码）
+    // 2. 实测 3 跳自动追踪（搜索页 -> 详情页立即下载 -> 下载确认页安全下载 -> 最终网盘链与提取码 + 10条完整召回不丢条 + 不被“点击下面连接下载”覆盖真实标题）
     const searchRes = await (
       await fetch(`${url}/api/discover/search`, {
         method: 'POST',
@@ -6359,19 +6392,24 @@ test('36. 个人资源站 3 跳多级下载链追踪（搜索页 -> 详情页立
       })
     ).json();
     assert.equal(searchRes.ok, true);
-    assert.equal(searchRes.items.length, 2, `应通过 3 跳下载追踪提取全部 2 条真实网盘链接，实际: ${JSON.stringify(searchRes)}`);
+    assert.equal(searchRes.items.length, 10, `应通过 3 跳下载追踪提取全部 10 条真实网盘链接（含 float:right 按钮在前布局），实际: ${searchRes.items.length}`);
 
     const item1 = searchRes.items.find((x) => x.shareUrl.includes('1XojOT9FaQAYwaebXWhVdqA'));
     assert.ok(item1, '应提取出第 1 条百度网盘链接');
     assert.equal(item1.shareUrl, 'https://pan.baidu.com/s/1XojOT9FaQAYwaebXWhVdqA?pwd=h5ad', '应自动清洗尾部孤立 #');
     assert.equal(item1.passcode, 'h5ad');
-    assert.ok(item1.title.includes('AI自媒体小说推文项目实战课程'), `标题应继承真实资源标题而非“点击下载”，实际: ${item1.title}`);
+    assert.ok(item1.title.includes('AI自媒体小说推文项目实战课程'), `标题应继承真实资源标题而非“点击下面连接下载”，实际: ${item1.title}`);
 
     const item2 = searchRes.items.find((x) => x.shareUrl.includes('1o6z5v6a'));
     assert.ok(item2, '应提取出第 2 条带 #密码: coda 的百度网盘链接');
     assert.equal(item2.shareUrl, 'https://pan.baidu.com/s/1o6z5v6a', '应自动剥离 #密码: coda 伪 hash');
     assert.equal(item2.passcode, 'coda', '应从 #密码: coda 准确解析出提取码');
     assert.ok(item2.title.includes('小说推文混剪剪辑实操全集'));
+
+    for (const it of searchRes.items) {
+      assert.equal(/点击.*(?:连接|链接|下载)|立即下载|网盘资源/.test(it.title), false, `绝不可出现泛化动作词标题，实际: ${it.title}`);
+      assert.ok(it.title.includes('小说推文'), `每条结果都应保留真实资源中文标题，实际: ${it.title}`);
+    }
 
     // 3. 模拟目标站点自身数据库维护报错时，sourceStats 必须显式透出站方异常原因，严禁沉默返回空白
     simulateDbError = true;
@@ -6679,5 +6717,984 @@ test('39. DSH 0.2.2-rc.5 兼容（exports["./client"] / webServer.register 路�
     assert.equal(delRes.status, 200);
   } finally {
     await new Promise((resolve) => mcpServer.close(resolve));
+  }
+});
+
+test('40. 方案A 护号按页快搜（1次请求秒出列表）+ GBK手动翻页全量31条 + 按需单条提取与缓存 + 安全狗WAF急停熔断与SSRF边界', async () => {
+  const tmp = makeTempDir('heyang-pan-pagination-');
+  const seenListRequests = [];
+  const seenDetailRequests = [];
+  let simulateSafeDogWaf = false;
+
+  // 构造一个 31 条（第 1 页 20 条 + 第 2 页 11 条）且分页 href 携带未编码中文 word=漫画 的 GBK 模拟资源站
+  const gbkKw = encodeKeywordForCharset('漫画', 'gbk'); // %C2%FE%BB%AD
+  const encodeGbkBuf = (str) => {
+    const pct = encodeKeywordForCharset(str, 'gbk');
+    const bytes = [];
+    for (let i = 0; i < pct.length; i += 1) {
+      if (pct[i] === '%' && i + 2 < pct.length && /^[0-9a-fA-F]{2}$/.test(pct.slice(i + 1, i + 3))) {
+        bytes.push(Number.parseInt(pct.slice(i + 1, i + 3), 16));
+        i += 2;
+      } else {
+        bytes.push(pct.charCodeAt(i));
+      }
+    }
+    return Buffer.from(bytes);
+  };
+
+  const mockSite = http.createServer((req, res) => {
+    const rawUrl = String(req.url || '/');
+    const u = new URL(rawUrl, 'http://127.0.0.1');
+
+    if (simulateSafeDogWaf) {
+      res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
+      res.end('<html><body><h2>您的请求过于频繁，已被网站管理员设置拦截!</h2><p>如果您是网站管理员，请登录安全狗 查看详情 或 反馈误报</p><p>Copyright 2013-2020 厦门服云信息科技有限公司</p></body></html>');
+      return;
+    }
+
+    if (u.pathname === '/search.asp') {
+      seenListRequests.push(rawUrl);
+      const pageNum = Number(u.searchParams.get('page') || 1);
+      if (pageNum === 2 && !rawUrl.toUpperCase().includes(gbkKw.toUpperCase())) {
+        res.writeHead(200, { 'Content-Type': 'text/html; charset=gbk' });
+        res.end(encodeGbkBuf('<html><body><p>暂无结果</p></body></html>'));
+        return;
+      }
+      const startIdx = pageNum === 1 ? 1 : 21;
+      const endIdx = pageNum === 1 ? 20 : 31;
+      const rows = [];
+      for (let i = startIdx; i <= endIdx; i += 1) {
+        const id = 7000 + i;
+        rows.push(
+          `<div class="row"><a href="/item/${id}.html">第${String(i).padStart(2, '0')}套AI漫画分镜实战课程</a><a href="/down.asp?id=${id}">点击下载</a></div>`
+        );
+      }
+      const pager =
+        pageNum === 1
+          ? `<div class="pager"><span>总数：31</span><span>本次搜索共找到约31条 漫画 结果如下</span><a href="search.asp?word=漫画&amp;m=2&amp;page=1">1</a><a href="search.asp?word=漫画&amp;m=2&amp;page=2">2</a><a href="search.asp?word=漫画&amp;m=2&amp;page=2">下一页</a></div>`
+          : `<div class="pager"><span>总数：31</span><a href="search.asp?word=漫画&amp;m=2&amp;page=1">上一页</a><a href="search.asp?word=漫画&amp;m=2&amp;page=2">下一页</a></div>`;
+      res.writeHead(200, { 'Content-Type': 'text/html; charset=gbk' });
+      res.end(encodeGbkBuf(`<html><head><meta charset="gbk"><title>多页测试资源站</title></head><body>${pager}${rows.join('')}</body></html>`));
+      return;
+    }
+
+    if (u.pathname === '/down.asp') {
+      seenDetailRequests.push(rawUrl);
+      const id = u.searchParams.get('id');
+      res.writeHead(200, { 'Content-Type': 'text/html; charset=gbk' });
+      res.end(encodeGbkBuf(`<html><body><a href="https://pan.baidu.com/s/1comicPageItem${id}?pwd=mh${String(id).slice(-2)}">点击下面连接下载</a></body></html>`));
+      return;
+    }
+
+    res.writeHead(404);
+    res.end('Not Found');
+  });
+
+  await new Promise((resolve) => mockSite.listen(0, '127.0.0.1', resolve));
+  const siteBase = `http://127.0.0.1:${mockSite.address().port}`;
+
+  // 1) 纯函数直测：GBK 分页编码保真 + 末页防死循环 + 总条数解析 + 安全狗 WAF 特征识别
+  const next1 = extractNextSearchPageUrl(
+    '<a href="search.asp?word=漫画&amp;m=2&amp;page=2">下一页</a>',
+    `${siteBase}/search.asp?m=2&keyword=%u6F2B%u753B`,
+    { pageCharset: 'gbk' }
+  );
+  assert.equal(next1, `${siteBase}/search.asp?word=${gbkKw}&m=2&page=2`, 'GBK 页面内未编码中文分页 href 必须按 GBK 百分号编码');
+
+  const nextAtLast = extractNextSearchPageUrl(
+    '<a href="search.asp?word=漫画&amp;m=2&amp;page=1">上一页</a><a href="search.asp?word=漫画&amp;m=2&amp;page=2">下一页</a>',
+    `${siteBase}/search.asp?word=${gbkKw}&m=2&page=2`,
+    { pageCharset: 'gbk' }
+  );
+  assert.equal(nextAtLast, '', '末页“下一页”仍指向当前页或更小页码时必须返回空字符串，严防死循环');
+  assert.equal(extractTotalCountHint('<div>总数：101 本次搜索共找到约101条 闲鱼 结果如下</div>'), 101);
+  assert.ok(
+    detectWafRateLimitError('<h2>您的请求过于频繁，已被网站管理员设置拦截!</h2>请登录安全狗', 200).includes('防火墙频控保护'),
+    '必须精准识别安全狗 CC 频控拦截页'
+  );
+  assert.ok(detectWafRateLimitError('', 429).includes('429'), 'HTTP 429 必须触发频控急停');
+
+  const srv = createPanWorkbenchServer({ dataDir: path.join(tmp, 'data') });
+  const { url } = await srv.listen(0, '127.0.0.1');
+  try {
+    const addRes = await (
+      await fetch(`${url}/api/sources`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          name: '多页GBK会员站',
+          type: 'custom_html',
+          searchUrlTemplate: `${siteBase}/search.asp?m=2&keyword={keyword}`,
+          siteUrl: siteBase,
+          charset: 'gbk',
+          queryEncoding: 'asp_escape',
+          followDetailPages: true,
+        }),
+      })
+    ).json();
+    assert.equal(addRes.ok, true);
+    const sid = addRes.source.id;
+
+    // 2) 方案A 第 1 步：lazyDetail=true 搜第 1 页 -> 严格仅发 1 次列表页请求，0 次详情页请求，秒出 20 条标题 + 分页信息
+    const page1Res = await (
+      await fetch(`${url}/api/discover/search`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ query: '漫画', checkLinks: false, prioritizeLibrary: false, lazyDetail: true, limit: 120 }),
+      })
+    ).json();
+    assert.equal(page1Res.ok, true);
+    assert.equal(page1Res.items.length, 20, `第 1 页应完整返回全部 20 条待提取条目，实际: ${page1Res.items.length}`);
+    assert.equal(seenListRequests.length, 1, '方案 A 搜索第 1 页必须严格只发 1 次列表页请求');
+    assert.equal(seenDetailRequests.length, 0, '方案 A 搜索阶段严禁预钻任何详情页（0 次下载页请求）');
+    assert.equal(page1Res.items[0].needsResolve, true);
+    assert.ok(page1Res.items[0].title.startsWith('第01套AI漫画'));
+    assert.ok(page1Res.items[19].title.startsWith('第20套AI漫画'));
+    assert.equal(page1Res.pagination.length, 1);
+    assert.equal(page1Res.pagination[0].hasNextPage, true);
+    assert.equal(page1Res.pagination[0].totalHint, 31);
+    assert.equal(page1Res.pagination[0].currentPage, 1);
+
+    // 3) 方案A 第 2 步：点击「加载第 2 页」-> 仅发 1 次请求拿到第 2 页剩余 11 条（累计 31 条全覆盖），且末页 hasNextPage=false
+    const page2Res = await (
+      await fetch(`${url}/api/discover/next-page`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          sourceId: sid,
+          query: '漫画',
+          pageUrl: page1Res.pagination[0].nextPageUrl,
+          lazyDetail: true,
+        }),
+      })
+    ).json();
+    assert.equal(page2Res.ok, true);
+    assert.equal(page2Res.items.length, 11, `第 2 页应精准返回剩余 11 条，实际: ${page2Res.items.length}`);
+    assert.equal(seenListRequests.length, 2, '翻完 2 页累计只发 2 次 HTTP 请求');
+    assert.equal(seenDetailRequests.length, 0, '翻页后依然 0 次详情页预钻');
+    assert.equal(page2Res.pagination.hasNextPage, false, '末页 hasNextPage 必须为 false');
+    assert.ok(page2Res.items[0].title.startsWith('第21套AI漫画'));
+    assert.ok(page2Res.items[10].title.startsWith('第31套AI漫画'));
+
+    // 4) 方案A 第 3 步：点击某条「提取网盘链」-> 定向 1 条解析拿真实百度链+提取码+真实标题，且第 2 次命中缓存（0 新增网络请求）
+    const pick21 = page2Res.items[0];
+    const resolve1 = await (
+      await fetch(`${url}/api/discover/resolve-detail`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          sourceId: sid,
+          detailUrl: pick21.detailUrl,
+          listPageUrl: pick21.listPageUrl,
+          title: pick21.title,
+          keyword: '漫画',
+        }),
+      })
+    ).json();
+    assert.equal(resolve1.ok, true);
+    assert.equal(resolve1.cached, false);
+    assert.equal(resolve1.item.provider, 'baidu');
+    assert.equal(resolve1.item.passcode, 'mh21');
+    assert.ok(resolve1.item.shareUrl.includes('1comicPageItem7021'));
+    assert.ok(resolve1.item.title.startsWith('第21套AI漫画'), `必须保持真实标题而非“点击下面连接下载”，实际: ${resolve1.item.title}`);
+    assert.equal(seenDetailRequests.length, 1);
+
+    const resolveCached = await (
+      await fetch(`${url}/api/discover/resolve-detail`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          sourceId: sid,
+          detailUrl: pick21.detailUrl,
+          title: pick21.title,
+        }),
+      })
+    ).json();
+    assert.equal(resolveCached.ok, true);
+    assert.equal(resolveCached.cached, true, '重复点击同一条目必须命中本地 30 分钟缓存');
+    assert.equal(seenDetailRequests.length, 1, '命中缓存绝不发起额外网络请求');
+
+    // 5) SSRF 边界：跨站 detailUrl 与 pageUrl 必须硬拦截 400 SSRF_BLOCKED
+    const ssrfDetail = await fetch(`${url}/api/discover/resolve-detail`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ sourceId: sid, detailUrl: 'http://192.168.1.1/secret' }),
+    });
+    assert.equal(ssrfDetail.status, 400);
+    assert.equal((await ssrfDetail.json()).code, 'SSRF_BLOCKED');
+
+    // 6) 安全狗 WAF 急停熔断器校验：命中拦截页立刻返回 429 WAF_RATE_LIMITED，绝不继续补刀请求
+    simulateSafeDogWaf = true;
+    const pick22 = page2Res.items[1];
+    const wafResolve = await fetch(`${url}/api/discover/resolve-detail`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ sourceId: sid, detailUrl: pick22.detailUrl, title: pick22.title }),
+    });
+    assert.equal(wafResolve.status, 429);
+    const wafJson = await wafResolve.json();
+    assert.equal(wafJson.code, 'WAF_RATE_LIMITED');
+    assert.ok(wafJson.message.includes('急停保护 IP'));
+
+    const wafSearch = await (
+      await fetch(`${url}/api/discover/search`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ query: '漫画', checkLinks: false, prioritizeLibrary: false, lazyDetail: true }),
+      })
+    ).json();
+    assert.equal(wafSearch.ok, true);
+    assert.equal(wafSearch.items.length, 0);
+    assert.equal(wafSearch.sourceStats[0].ok, false);
+    assert.equal(wafSearch.sourceStats[0].code, 'WAF_RATE_LIMITED');
+  } finally {
+    await srv.close();
+    await new Promise((resolve) => mockSite.close(resolve));
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test('41. 实时雷达扫频 SSE discover.progress 全生命周期（searchId 透传 / init -> source_detail_progress 递增 foundCount -> source_done -> checking -> done）(#301)', async () => {
+  const tmp = makeTempDir('heyang-pan-sse301-');
+  const dataDir = path.join(tmp, 'data');
+
+  // 本地 Mock 资源站：搜索页返回 4 篇候选详情页，每篇详情页返回独立网盘链接与提取码
+  const mockSite = http.createServer((req, res) => {
+    const rawUrl = String(req.url || '/');
+    const u = new URL(rawUrl, 'http://127.0.0.1');
+    if (u.pathname === '/search') {
+      res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
+      res.end(`<!doctype html><html><head><title>测试雷达资料站</title></head><body>
+        <ul>
+          <li><a href="/detail/1.html">小红书虚拟资料全套运营指南1</a></li>
+          <li><a href="/detail/2.html">小红书虚拟资料爆款封面模板2</a></li>
+          <li><a href="/detail/3.html">小红书虚拟资料选品合集3</a></li>
+          <li><a href="/detail/4.html">小红书虚拟资料自动化脚本4</a></li>
+        </ul>
+      </body></html>`);
+      return;
+    }
+    const dm = /^\/detail\/(\d+)\.html$/.exec(u.pathname);
+    if (dm) {
+      const idx = dm[1];
+      setTimeout(() => {
+        res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
+        res.end(`<!doctype html><html><head><title>小红书虚拟资料专题${idx}</title></head><body>
+          <h1>小红书虚拟资料专题${idx}</h1>
+          <p>夸克网盘：<a href="https://pan.quark.cn/s/radar301item${idx}">点击下载</a> 提取码：r30${idx}</p>
+        </body></html>`);
+      }, 25);
+      return;
+    }
+    res.writeHead(404);
+    res.end('Not Found');
+  });
+
+  await new Promise((resolve) => mockSite.listen(0, '127.0.0.1', resolve));
+  const siteBase = `http://127.0.0.1:${mockSite.address().port}`;
+
+  const srv = createPanWorkbenchServer({
+    dataDir,
+    httpClient: async (u, init) => {
+      const s = String(u);
+      if (s.includes('/share/sharepage/token')) {
+        return mockJsonRes({ code: 0, data: { stoken: 'st_301_ok', title: '存活资料' } });
+      }
+      if (s.includes('/share/sharepage/detail')) {
+        return mockJsonRes({
+          code: 0,
+          data: { share: { status: 1, title: '存活资料', size: 2048 }, list: [{ fid: 'f1', file_name: 'a.pdf', size: 2048 }] },
+          metadata: { _total: 1 },
+        });
+      }
+      return fetch(u, init);
+    },
+  });
+
+  const { url } = await srv.listen(0, '127.0.0.1');
+  try {
+    // 准备 1 条本地私有收益库命中 + 1 个 custom_html 源
+    await fetch(`${url}/api/library`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        title: '小红书虚拟资料私有合集',
+        links: [{ provider: 'quark', shareUrl: 'https://pan.quark.cn/s/priv301keep', status: 'alive', alive: true }],
+      }),
+    });
+    const srcRes = await (
+      await fetch(`${url}/api/sources`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          name: '雷达测试源',
+          type: 'custom_html',
+          searchUrlTemplate: `${siteBase}/search?q={keyword}`,
+          siteUrl: siteBase,
+          followDetailPages: true,
+        }),
+      })
+    ).json();
+    assert.equal(srcRes.ok, true);
+
+    // 连接真实 /api/events SSE 长连接收集 discover.progress 帧
+    const sseCtrl = new AbortController();
+    const sseEvents = [];
+    const sseResp = await fetch(`${url}/api/events`, { signal: sseCtrl.signal });
+    assert.equal(sseResp.status, 200);
+    const reader = sseResp.body.getReader();
+    const decoder = new TextDecoder();
+    let sseBuf = '';
+    const pumpPromise = (async () => {
+      try {
+        while (true) {
+          const { done, value } = await reader.read();
+          if (done) break;
+          sseBuf += decoder.decode(value, { stream: true });
+          const frames = sseBuf.split('\n\n');
+          sseBuf = frames.pop() || '';
+          for (const frame of frames) {
+            let evtName = '';
+            let dataLine = '';
+            for (const line of frame.split('\n')) {
+              if (line.startsWith('event:')) evtName = line.slice(6).trim();
+              else if (line.startsWith('data:')) dataLine += line.slice(5).trim();
+            }
+            if (evtName === 'discover.progress' && dataLine) {
+              sseEvents.push(JSON.parse(dataLine));
+            }
+          }
+        }
+      } catch {
+        // abort 退出忽略
+      }
+    })();
+
+    // 等待 SSE hello 建立
+    await new Promise((r) => setTimeout(r, 60));
+
+    const customSearchId = 'srch_test_301_radar';
+    const searchRes = await (
+      await fetch(`${url}/api/discover/search`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          query: '小红书虚拟资料',
+          searchId: customSearchId,
+          checkLinks: true,
+          prioritizeLibrary: true,
+          lazyDetail: false,
+        }),
+      })
+    ).json();
+
+    // 等待尾帧刷出
+    await new Promise((r) => setTimeout(r, 80));
+    sseCtrl.abort();
+    await pumpPromise;
+
+    assert.equal(searchRes.ok, true);
+    assert.equal(searchRes.searchId, customSearchId, '响应体必须回传传入的 searchId');
+    assert.equal(searchRes.items.length, 5, '私有库 1 条 + 详情页 4 条共 5 条结果');
+
+    const myEvents = sseEvents.filter((e) => e.searchId === customSearchId);
+    assert.ok(myEvents.length >= 8, `应通过 SSE 收到完整渐进进度帧（实际 ${myEvents.length} 帧）`);
+
+    const phases = myEvents.map((e) => e.phase);
+    assert.equal(phases[0], 'init', '首帧必须是 init');
+    assert.ok(phases.includes('source_start'), '必须包含 source_start');
+    assert.ok(phases.includes('source_detail_progress'), 'custom_html 钻取详情必须逐条发出 source_detail_progress');
+    assert.ok(phases.includes('source_done'), '必须包含 source_done');
+    assert.ok(phases.includes('checking'), '开启 checkLinks 时必须发出 checking 测活进度');
+    assert.equal(phases[phases.length - 1], 'done', '末帧必须是 done');
+
+    // 验证 percent 单调不降且末帧到达 100%
+    for (let i = 1; i < myEvents.length; i += 1) {
+      assert.ok(
+        myEvents[i].percent >= myEvents[i - 1].percent,
+        `percent 必须单调递增: ${myEvents[i - 1].percent} -> ${myEvents[i].percent}`
+      );
+    }
+    const doneEv = myEvents[myEvents.length - 1];
+    assert.equal(doneEv.percent, 100);
+    assert.equal(doneEv.foundCount, 5);
+    assert.equal(doneEv.aliveCount, 5);
+    assert.ok(doneEv.elapsedMs >= 0);
+
+    // 验证 source_detail_progress 阶段 detailDone 逐条递增且 foundCount 真实递增
+    const detailEvs = myEvents.filter((e) => e.phase === 'source_detail_progress');
+    assert.ok(detailEvs.length >= 4, '4 条候选详情页应至少推送 4 次详情进度');
+    assert.equal(detailEvs[detailEvs.length - 1].detailDone, 4);
+    assert.equal(detailEvs[detailEvs.length - 1].detailTotal, 4);
+    assert.ok(detailEvs[detailEvs.length - 1].foundCount >= 4, 'foundCount 必须随解析完成真实递增');
+    assert.ok(detailEvs.some((e) => e.lastTitle && e.lastTitle.includes('小红书虚拟资料')));
+    assert.equal(detailEvs[0].source?.sourceType, 'custom_html');
+
+    // 验证 checking 阶段 checkedCount / totalToCheck / aliveCount 推进
+    const checkEvs = myEvents.filter((e) => e.phase === 'checking');
+    assert.ok(checkEvs.length >= 2);
+    assert.equal(checkEvs[checkEvs.length - 1].checkedCount, 5);
+    assert.equal(checkEvs[checkEvs.length - 1].totalToCheck, 5);
+    assert.equal(checkEvs[checkEvs.length - 1].aliveCount, 5);
+
+    // 验证不传 searchId 时后端自动生成 srch_ 前缀并回传
+    const autoIdRes = await (
+      await fetch(`${url}/api/pan-workbench/discover/search`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ query: '小红书虚拟资料', checkLinks: false, lazyDetail: true }),
+      })
+    ).json();
+    assert.equal(autoIdRes.ok, true);
+    assert.ok(String(autoIdRes.searchId || '').startsWith('srch_'), '未传 searchId 时后端必须自动生成 srch_ 前缀 ID');
+  } finally {
+    await srv.close();
+    await new Promise((resolve) => mockSite.close(resolve));
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test('42. 跨盘转存3大故障根治：夸克412 Set-Cookie合并+手动302重定向、百度403 UA切PCS兜底、百度异步落盘轮询+深层递归+广告防误杀', async () => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'heyang-pan-t42-'));
+  try {
+    // A. 夸克 412 根治：合并 /file/download Set-Cookie(__puus) + 手动 302 跨子域保 Cookie/Referer/UA + 首次 412 刷新重下
+    let quarkDlReqCount = 0;
+    const quarkCdnTrace = [];
+    const quarkFileBytes = Buffer.from('QUARK_REAL_COURSE_PAYLOAD_2026_OK', 'utf8');
+    const quarkMockHttp = async (rawUrl, opts = {}) => {
+      const urlStr = String(rawUrl);
+      if (urlStr.includes('/config')) {
+        return {
+          ok: true,
+          status: 200,
+          headers: new Headers({ 'set-cookie': '__puus=refreshed_puus_v2; Path=/' }),
+          async text() {
+            return JSON.stringify({ code: 0, data: { share_enable: true } });
+          },
+        };
+      }
+      if (urlStr.includes('/file/download')) {
+        quarkDlReqCount += 1;
+        const puusVal = quarkDlReqCount === 1 ? 'temp_puus_v1' : 'temp_puus_v2';
+        return {
+          ok: true,
+          status: 200,
+          headers: new Headers({ 'set-cookie': `__puus=${puusVal}; Path=/; HttpOnly` }),
+          async text() {
+            return JSON.stringify({
+              code: 0,
+              data: [{ fid: 'qf_412', file_name: '实战课程.mp4', size: quarkFileBytes.length, download_url: `https://dl-pc.quark.cn/dl/v${quarkDlReqCount}/qf_412` }],
+            });
+          },
+        };
+      }
+      if (urlStr.startsWith('https://dl-pc.quark.cn/dl/v1/')) {
+        quarkCdnTrace.push({ url: urlStr, redirect: opts.redirect, headers: opts.headers });
+        // 首次直链命中 412，逼迫驱动刷新 Cookie + 切官方客户端 UA 重试
+        assert.equal(opts.redirect, 'manual', '直链拉取必须显式使用 redirect: manual 接管重定向');
+        assert.ok(String(opts.headers?.Cookie || '').includes('__puus=temp_puus_v1'), '必须合并 /file/download 返回的 Set-Cookie __puus');
+        assert.equal(opts.headers?.Referer, 'https://pan.quark.cn/');
+        assert.equal(opts.headers?.['User-Agent'], QUARK_CLIENT_DOWNLOAD_UA);
+        return { ok: false, status: 412, headers: new Headers(), async text() { return 'Precondition Failed'; } };
+      }
+      if (urlStr.startsWith('https://dl-pc.quark.cn/dl/v2/')) {
+        quarkCdnTrace.push({ url: urlStr, redirect: opts.redirect, headers: opts.headers });
+        assert.equal(opts.redirect, 'manual');
+        assert.ok(String(opts.headers?.Cookie || '').includes('__puus=temp_puus_v2'));
+        assert.equal(opts.headers?.['User-Agent'], QUARK_ALT_CLIENT_DOWNLOAD_UA);
+        return {
+          ok: false,
+          status: 302,
+          headers: new Headers({
+            location: 'https://cdn-hz01.quark.cn/object/qf_412.bin',
+            'set-cookie': 'q_edge=edge_tok_99; Path=/',
+          }),
+        };
+      }
+      if (urlStr === 'https://cdn-hz01.quark.cn/object/qf_412.bin') {
+        quarkCdnTrace.push({ url: urlStr, redirect: opts.redirect, headers: opts.headers });
+        // 关键校验：跨子域 302 跳转后必须继续保留 Cookie（含 __puus + q_edge）、Referer 与 UA！
+        assert.ok(String(opts.headers?.Cookie || '').includes('__puus=temp_puus_v2'), '跨子域 302 必须保留 __puus Cookie');
+        assert.ok(String(opts.headers?.Cookie || '').includes('q_edge=edge_tok_99'), '跨子域 302 必须合并中间跳 Set-Cookie');
+        assert.equal(opts.headers?.Referer, 'https://pan.quark.cn/');
+        assert.equal(opts.headers?.['User-Agent'], QUARK_ALT_CLIENT_DOWNLOAD_UA);
+        return {
+          ok: true,
+          status: 200,
+          headers: new Headers({ 'content-length': String(quarkFileBytes.length) }),
+          body: quarkFileBytes,
+        };
+      }
+      throw new Error(`Unexpected Quark URL: ${urlStr}`);
+    };
+
+    const quarkClient = new QuarkPanHttpProvider({ cookie: '__pus=base_pus_token', httpClient: quarkMockHttp });
+    const qOut = path.join(tmp, 'quark-412-healed.mp4');
+    const qDlRes = await quarkClient.downloadFileToLocal('qf_412', qOut, null, { retryDelayMs: 0 });
+    assert.equal(qDlRes.ok, true, `夸克 412 刷新+手动 302 重定向应成功，实际: ${JSON.stringify(qDlRes)}`);
+    assert.equal(fs.readFileSync(qOut, 'utf8'), quarkFileBytes.toString('utf8'));
+    assert.equal(quarkDlReqCount, 2, '412 触发后应自动刷新一次 /file/download');
+    assert.equal(quarkCdnTrace.length, 3, '应依次经历 v1(412) -> v2(302) -> cdn-hz01(200)');
+
+    // B. 百度 403 根治：filemetas dlink 带 pan.baidu.com UA + 手动 302 到 baidupcs.com + 全 403 兜底 PCS method=download
+    const baiduBytes = Buffer.from('BAIDU_PCS_FALLBACK_DOWNLOAD_OK', 'utf8');
+    const baiduTrace = [];
+    const baiduMockHttp = async (rawUrl, opts = {}) => {
+      const urlStr = String(rawUrl);
+      if (urlStr.includes('/api/filemetas')) {
+        return {
+          ok: true,
+          status: 200,
+          headers: new Headers(),
+          async text() {
+            return JSON.stringify({
+              errno: 0,
+              info: [
+                {
+                  fs_id: 900881,
+                  path: '/HeyangPan_Bridge_Tmp/j1/引流实战课.mp4',
+                  filename: '引流实战课.mp4',
+                  size: baiduBytes.length,
+                  dlink: 'https://d.pcs.baidu.com/file/dlink_mock_900881',
+                },
+              ],
+            });
+          },
+        };
+      }
+      if (urlStr.includes('method=locatedownload')) {
+        return { ok: true, status: 200, headers: new Headers(), async text() { return JSON.stringify({ errno: 31066 }); } };
+      }
+      if (urlStr === 'https://d.pcs.baidu.com/file/dlink_mock_900881') {
+        baiduTrace.push({ step: 'dlink', ua: opts.headers?.['User-Agent'], cookie: opts.headers?.Cookie, referer: opts.headers?.Referer });
+        // dlink 302 跳转到真实 CDN，验证保留合法 UA 与 Cookie 后 CDN 仍模拟返回 403 以触发 PCS 兜底
+        return {
+          ok: false,
+          status: 302,
+          headers: new Headers({ location: 'https://bjbgp01.baidupcs.com/file/real_900881' }),
+        };
+      }
+      if (urlStr === 'https://bjbgp01.baidupcs.com/file/real_900881') {
+        baiduTrace.push({ step: 'cdn_302', ua: opts.headers?.['User-Agent'], cookie: opts.headers?.Cookie });
+        assert.ok(String(opts.headers?.Cookie || '').includes('BDUSS=bd_demo_403'), '跳转到 baidupcs.com CDN 必须保留 Cookie');
+        return { ok: false, status: 403, headers: new Headers(), async text() { return 'Forbidden'; } };
+      }
+      if (urlStr.includes('/rest/2.0/pcs/file') && urlStr.includes('method=download')) {
+        baiduTrace.push({ step: 'pcs_fallback', ua: opts.headers?.['User-Agent'], cookie: opts.headers?.Cookie });
+        assert.equal(opts.headers?.['User-Agent'], BAIDU_DLINK_OFFICIAL_UA, 'PCS 兜底必须带官方 pan.baidu.com UA');
+        assert.ok(String(opts.headers?.Cookie || '').includes('BDUSS=bd_demo_403'));
+        return {
+          ok: true,
+          status: 200,
+          headers: new Headers({ 'content-length': String(baiduBytes.length) }),
+          body: baiduBytes,
+        };
+      }
+      throw new Error(`Unexpected Baidu URL: ${urlStr}`);
+    };
+
+    const baiduClient = new BaiduPanHttpProvider({ cookie: 'BDUSS=bd_demo_403; STOKEN=st_demo', httpClient: baiduMockHttp });
+    const bOut = path.join(tmp, 'baidu-403-pcs-healed.mp4');
+    const bDlRes = await baiduClient.downloadFileToLocal('900881', bOut, null, { retryDelayMs: 0 });
+    assert.equal(bDlRes.ok, true, `百度 dlink 403 自动切 PCS method=download 兜底应成功，实际: ${JSON.stringify(bDlRes)}`);
+    assert.equal(fs.readFileSync(bOut, 'utf8'), baiduBytes.toString('utf8'));
+    assert.equal(baiduTrace[0].step, 'dlink');
+    assert.equal(baiduTrace[0].ua, BAIDU_DLINK_OFFICIAL_UA, 'filemetas dlink 首跳必须带 pan.baidu.com UA');
+    assert.equal(baiduTrace[0].referer, 'https://pan.baidu.com/disk/main');
+    assert.ok(baiduTrace.some((t) => t.step === 'cdn_302'), '必须手动跟进 dlink 302 跳转至 baidupcs.com');
+    assert.ok(baiduTrace.some((t) => t.step === 'pcs_fallback'), 'dlink 403 后必须自动切换 PCS method=download 兜底');
+
+    // C. 百度异步落盘轮询重试 + 深层子目录递归 + saved_fids 错配自动放宽 + 广告过滤防误杀
+    assert.equal(isCloudAdFileName('虚拟资源赛道全域变现实战课_引流与私域成交.mp4'), false, '含“引流”的正经 .mp4 教程绝不能误杀为广告');
+    assert.equal(isCloudAdFileName('私域引流运营全套手册.pdf'), false, '含“引流”的正经 .pdf 教程绝不能误杀为广告');
+    assert.equal(isCloudAdFileName('加微扫码进群领更多福利.png'), true, '纯引流二维码图片仍应正常识别为广告');
+    assert.equal(isCloudAdFileName('点击打开最新地址.url'), true, '高危 .url 快捷方式仍应拦截');
+
+    let rootListCalls = 0;
+    const baiduAsyncMockHttp = async (rawUrl) => {
+      const u = new URL(String(rawUrl));
+      if (u.pathname === '/api/list') {
+        const dir = u.searchParams.get('dir');
+        if (dir === '/HeyangPan_Bridge_Tmp/job_async') {
+          rootListCalls += 1;
+          // 前 2 次模拟百度 /share/transfer?async=1 尚未落盘返回空数组，第 3 次返回外层目录（且 fs_id 与源分享不同）
+          const list =
+            rootListCalls < 3
+              ? []
+              : [
+                  {
+                    fs_id: 777001,
+                    path: '/HeyangPan_Bridge_Tmp/job_async/虚拟资源赛道全域变现实战课',
+                    server_filename: '虚拟资源赛道全域变现实战课',
+                    isdir: 1,
+                    size: 0,
+                  },
+                ];
+          return { ok: true, status: 200, headers: new Headers(), async text() { return JSON.stringify({ errno: 0, list }); } };
+        }
+        if (dir === '/HeyangPan_Bridge_Tmp/job_async/虚拟资源赛道全域变现实战课') {
+          return {
+            ok: true,
+            status: 200,
+            headers: new Headers(),
+            async text() {
+              return JSON.stringify({
+                errno: 0,
+                list: [
+                  {
+                    fs_id: 777002,
+                    path: '/HeyangPan_Bridge_Tmp/job_async/虚拟资源赛道全域变现实战课/第1阶段_全域引流',
+                    server_filename: '第1阶段_全域引流',
+                    isdir: 1,
+                    size: 0,
+                  },
+                  {
+                    fs_id: 777003,
+                    path: '/HeyangPan_Bridge_Tmp/job_async/虚拟资源赛道全域变现实战课/防失联备用链接.txt',
+                    server_filename: '防失联备用链接.txt',
+                    isdir: 0,
+                    size: 120,
+                  },
+                ],
+              });
+            },
+          };
+        }
+        if (dir === '/HeyangPan_Bridge_Tmp/job_async/虚拟资源赛道全域变现实战课/第1阶段_全域引流') {
+          return {
+            ok: true,
+            status: 200,
+            headers: new Headers(),
+            async text() {
+              return JSON.stringify({
+                errno: 0,
+                list: [
+                  {
+                    fs_id: 777004,
+                    path: '/HeyangPan_Bridge_Tmp/job_async/虚拟资源赛道全域变现实战课/第1阶段_全域引流/01_私域引流与成交闭环.mp4',
+                    server_filename: '01_私域引流与成交闭环.mp4',
+                    isdir: 0,
+                    size: 4096,
+                  },
+                  {
+                    fs_id: 777005,
+                    path: '/HeyangPan_Bridge_Tmp/job_async/虚拟资源赛道全域变现实战课/第1阶段_全域引流/引流SOP实操手册.pdf',
+                    server_filename: '引流SOP实操手册.pdf',
+                    isdir: 0,
+                    size: 2048,
+                  },
+                ],
+              });
+            },
+          };
+        }
+        if (dir === '/HeyangPan_Bridge_Tmp/job_only_txt') {
+          return {
+            ok: true,
+            status: 200,
+            headers: new Headers(),
+            async text() {
+              return JSON.stringify({
+                errno: 0,
+                list: [
+                  { fs_id: 888001, path: '/HeyangPan_Bridge_Tmp/job_only_txt/资源获取说明.txt', server_filename: '资源获取说明.txt', isdir: 0, size: 512 },
+                  { fs_id: 888002, path: '/HeyangPan_Bridge_Tmp/job_only_txt/木马.exe', server_filename: '木马.exe', isdir: 0, size: 1024 },
+                ],
+              });
+            },
+          };
+        }
+      }
+      return { ok: true, status: 200, headers: new Headers(), async text() { return JSON.stringify({ errno: 0, list: [] }); } };
+    };
+
+    const baiduAsyncClient = new BaiduPanHttpProvider({ cookie: 'BDUSS=bd_async_ok; STOKEN=st', httpClient: baiduAsyncMockHttp });
+    // 故意传入不匹配的源分享 savedFids（模拟旧版错配场景），验证自动放宽 + 异步短轮询 3 次 + 深层子目录递归
+    const listedAsync = await baiduAsyncClient.listSavedFiles({
+      dir: '/HeyangPan_Bridge_Tmp/job_async',
+      savedFids: ['999999999'],
+      cleanAds: true,
+      retryDelaysMs: [0, 0, 0],
+    });
+    assert.equal(listedAsync.ok, true);
+    assert.equal(listedAsync.pollAttempts, 3, '异步落盘前 2 次为空应短轮询到第 3 次成功');
+    assert.equal(listedAsync.files.length, 2, '应递归扫出深层子目录中的 2 个真实课程文件并过滤掉顶层防失联 txt');
+    assert.ok(listedAsync.files.some((f) => f.relPath.endsWith('01_私域引流与成交闭环.mp4')));
+    assert.ok(listedAsync.files.some((f) => f.relPath.endsWith('引流SOP实操手册.pdf')));
+    assert.equal(listedAsync.totalBytes, 6144);
+
+    // 验证当全目录仅有被广告规则命中的非高危文件时自动放宽防误杀兜底，同时依然剔除高危 .exe
+    const relaxedRes = await baiduAsyncClient.listSavedFiles({
+      dir: '/HeyangPan_Bridge_Tmp/job_only_txt',
+      cleanAds: true,
+      retryDelaysMs: [0],
+    });
+    assert.equal(relaxedRes.ok, true);
+    assert.equal(relaxedRes.adFilterRelaxed, true);
+    assert.equal(relaxedRes.files.length, 1);
+    assert.equal(relaxedRes.files[0].file_name, '资源获取说明.txt');
+
+    // D. 验证 CrossDiskBridgeEngine 零落盘 Pass 1 遭遇 412 时自动刷新直链+合并 Set-Cookie，并 0 B 落盘直传成功！
+    let zeroDisk412Stage = 0;
+    const zdBytes = Buffer.from('ZERO_DISK_412_RECOVERED_CONTENT', 'utf8');
+    const zdHttp = async (rawUrl, opts = {}) => {
+      const u = String(rawUrl);
+      if (u === 'https://dl-pc.quark.cn/zd/v1') {
+        zeroDisk412Stage += 1;
+        return { ok: false, status: 412, headers: new Headers(), async text() { return '412'; } };
+      }
+      if (u === 'https://dl-pc.quark.cn/zd/v2') {
+        assert.equal(opts.redirect, 'manual');
+        assert.ok(String(opts.headers?.Cookie || '').includes('__puus=zd_fresh_2'));
+        return {
+          ok: false,
+          status: 302,
+          headers: new Headers({ location: 'https://cdn-sz.quark.cn/zd/v2-real' }),
+        };
+      }
+      if (u === 'https://cdn-sz.quark.cn/zd/v2-real') {
+        assert.ok(String(opts.headers?.Cookie || '').includes('__puus=zd_fresh_2'));
+        return { ok: true, status: 200, headers: new Headers({ 'content-length': String(zdBytes.length) }), body: zdBytes };
+      }
+      throw new Error(`Unexpected ZD URL: ${u}`);
+    };
+    const fakeSrcClient = {
+      httpClient: zdHttp,
+      async ensureDir({ dirName }) { return { ok: true, fid: `dir_${dirName}` }; },
+      async transferShareUrl() { return { ok: true, saved_fids: ['qf_zd_1'], share_title: '零落盘412测试课' }; },
+      async listSavedFiles() { return { ok: true, files: [{ fid: 'qf_zd_1', file_name: '课程.mp4', relPath: '课程.mp4', size: zdBytes.length }], totalBytes: zdBytes.length }; },
+      async getDownloadUrl(_fid, opts = {}) {
+        const isRetry = Number(opts.retryAttempt || 0) > 0;
+        return {
+          ok: true,
+          download_url: isRetry ? 'https://dl-pc.quark.cn/zd/v2' : 'https://dl-pc.quark.cn/zd/v1',
+          headers: { Cookie: isRetry ? '__puus=zd_fresh_2' : '__puus=zd_old_1', Referer: 'https://pan.quark.cn/', 'User-Agent': QUARK_CLIENT_DOWNLOAD_UA },
+        };
+      },
+      async deleteFiles() { return { ok: true }; },
+      async listDir() { return { ok: true, files: [] }; },
+    };
+    const fakeTargetClient = {
+      async ensureDir({ dir }) { return { ok: true, dir: dir || '/HeyangPan_Bridge', path: dir || '/HeyangPan_Bridge', fs_id: 100 }; },
+      async uploadFromStreamSource({ fileName, size, readChunk }) {
+        const buf = await readChunk(0, size);
+        assert.equal(buf.toString('utf8'), zdBytes.toString('utf8'));
+        return { ok: true, fs_id: 2001, fid: '2001', file_name: fileName, size, transferMode: 'zero_disk_stream', localDiskPeakBytes: 0 };
+      },
+      async createShareLink() { return { ok: true, share_url: 'https://pan.baidu.com/s/1zd412ok', passcode: 'z412' }; },
+    };
+    const fakePool = {
+      selectNextAccount(p) { return { id: `acc_${p}`, provider: p }; },
+      _createClientForRow(r) { return r.provider === 'quark' ? fakeSrcClient : fakeTargetClient; },
+    };
+    const bridge = new CrossDiskBridgeEngine({ pool: fakePool, dataDir: tmp });
+    const zdRes = await bridge.bridgeShareToTargets({
+      shareUrl: 'https://pan.quark.cn/s/demo412zd',
+      sourceProvider: 'quark',
+      targetProviders: ['baidu'],
+      title: '零落盘412测试课',
+    });
+    assert.equal(zdRes.ok, true, `零落盘 Pass 1 遭遇 412 自动刷新重试后应跨盘成功，实际: ${JSON.stringify(zdRes)}`);
+    assert.equal(zeroDisk412Stage, 1);
+    assert.equal(zdRes.localDiskPeakBytes, 0, '零落盘通道恢复后仍应保持 0 B 落盘');
+    assert.equal(zdRes.links[0].shareUrl, 'https://pan.baidu.com/s/1zd412ok');
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true, maxRetries: 6, retryDelay: 40 });
+  }
+});
+
+test('43. 个人资源站(custom_html)块内日期/体积防串台提取 + 详情页合并 + Pan-Relay体积补全 + 免登录测活回填', async () => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'heyang-pan-t43-'));
+  try {
+    // 1) 纯函数解析断言（覆盖多种日期与体积格式，排除 4K/5G 误报）
+    assert.equal(extractDateFromText('发布于 2025-07-02 热度99'), '2025-07-02');
+    assert.equal(extractDateFromText('更新时间：2025/7/2'), '2025-07-02');
+    assert.equal(extractDateFromText('2025年7月2日 上传'), '2025-07-02');
+    assert.equal(parseSizeTextToBytes('366 MB').sizeText, '366 MB');
+    assert.equal(parseSizeTextToBytes('1.46 GB').sizeText, '1.46 GB');
+    assert.equal(parseSizeTextToBytes('794 MB(56)').sizeText, '794 MB');
+    assert.equal(parseSizeTextToBytes('520KB').sizeText, '520 KB');
+    assert.equal(extractSizeFromText('Python全套实战课 1.2G 完整版').sizeText, '1.2 GB');
+    assert.equal(extractSizeFromText('AI绘本提示词合集 350M').sizeText, '350 MB');
+    assert.equal(extractSizeFromText('4K超清壁纸 5G网络加速指南').sizeBytes, 0, '4K 分辨率与 5G 网络绝不能误判为资料体积');
+
+    // 2) custom_html 搜索页多行表格：严守单条 <tr> 块级边界，绝不跨条串台！
+    const listHtml = `
+      <html><body>
+      <table>
+        <tr>
+          <td><a href="/soft/1001.html">全套AI效率工作流实战课</a></td>
+          <td>366 MB</td>
+          <td>2025-07-02</td>
+          <td><a href="/down.asp?id=1001">点击下载</a></td>
+        </tr>
+        <tr>
+          <td><a href="/soft/1002.html">全套AI视频剪辑素材库</a></td>
+          <td>1.46 GB</td>
+          <td>2025/07/05</td>
+          <td><a href="/down.asp?id=1002">点击下载</a></td>
+        </tr>
+        <tr>
+          <td><a href="/soft/1003.html">全套AI商业海报PSD模板</a></td>
+          <td>794 MB(56)</td>
+          <td>2025年7月9日</td>
+          <td><a href="/down.asp?id=1003">点击下载</a></td>
+        </tr>
+        <tr>
+          <td><a href="/soft/1004.html">全套AI无标注纯标题资料</a></td>
+          <td>--</td>
+          <td>--</td>
+          <td><a href="/down.asp?id=1004">点击下载</a></td>
+        </tr>
+      </table>
+      </body></html>
+    `;
+    const cands = extractCandidateDetailUrls(listHtml, 'http://127.0.0.1:8888/search?kw=AI', 'AI', 10);
+    assert.equal(cands.length, 4);
+    const byTitle = new Map(cands.map((c) => [c.title, c]));
+    assert.equal(byTitle.get('全套AI效率工作流实战课')?.publishedAt, '2025-07-02');
+    assert.equal(byTitle.get('全套AI效率工作流实战课')?.sizeText, '366 MB');
+    assert.ok(byTitle.get('全套AI效率工作流实战课')?.sizeBytes > 360 * 1024 * 1024);
+
+    assert.equal(byTitle.get('全套AI视频剪辑素材库')?.publishedAt, '2025-07-05');
+    assert.equal(byTitle.get('全套AI视频剪辑素材库')?.sizeText, '1.46 GB');
+
+    assert.equal(byTitle.get('全套AI商业海报PSD模板')?.publishedAt, '2025-07-09');
+    assert.equal(byTitle.get('全套AI商业海报PSD模板')?.sizeText, '794 MB');
+
+    assert.equal(byTitle.get('全套AI无标注纯标题资料')?.publishedAt, undefined, '无日期条目绝不能向相邻行串台借取日期');
+    assert.equal(byTitle.get('全套AI无标注纯标题资料')?.sizeText, undefined, '无体积条目绝不能向相邻行串台借取体积');
+
+    // 3) 详情页正文补充合并：搜索页已有则优先，缺失项用详情页正文补全
+    const detailHtml = `
+      <html><body>
+        <h1>全套AI无标注纯标题资料</h1>
+        <div>文件大小：520KB | 发布时间：2025-08-18</div>
+        <a href="https://pan.quark.cn/s/demo43detail">夸克网盘下载</a> 提取码：ab12
+      </body></html>
+    `;
+    const hitsFromEmptyFallback = parseCustomHtmlSearchResults(detailHtml, {
+      pageUrl: 'http://127.0.0.1:8888/soft/1004.html',
+      keyword: 'AI',
+      fallbackTitle: '全套AI无标注纯标题资料',
+    });
+    assert.equal(hitsFromEmptyFallback.length, 1);
+    assert.equal(hitsFromEmptyFallback[0].sizeText, '520 KB');
+    assert.equal(hitsFromEmptyFallback[0].publishedAt, '2025-08-18');
+    assert.equal(hitsFromEmptyFallback[0].updatedAt, '2025-08-18');
+
+    const hitsWithSearchMeta = parseCustomHtmlSearchResults(detailHtml, {
+      pageUrl: 'http://127.0.0.1:8888/soft/1001.html',
+      keyword: 'AI',
+      fallbackTitle: '全套AI效率工作流实战课',
+      fallbackMeta: { sizeText: '366 MB', sizeBytes: 366 * 1024 * 1024, publishedAt: '2025-07-02' },
+    });
+    assert.equal(hitsWithSearchMeta[0].sizeText, '366 MB', '搜索页已有体积应优先于详情页正文');
+    assert.equal(hitsWithSearchMeta[0].publishedAt, '2025-07-02', '搜索页已有日期应优先于详情页正文');
+
+    // 4) Pan-Relay 元组解析与免登录测活自动回填 sizeBytes / fileCount / updatedAt
+    let db = null;
+    try {
+      db = new PanDatabase({ dataDir: tmp });
+      const gw = new SearchGateway({
+        db,
+        httpClient: async (rawUrl) => {
+          const u = String(rawUrl);
+          if (u.includes('/api/v1/search')) {
+            return {
+              ok: true,
+              status: 200,
+              headers: new Headers({ 'content-type': 'application/json' }),
+              async text() {
+                return JSON.stringify({
+                  items: [
+                    ['ch1', '2025 AI提示词工程合集 2.5G', 'https://pan.quark.cn/s/demo43pr1', 'quark', '', '精选整理', '', '', '', ''],
+                    ['ch2', '无体积标注的百度资料包', 'https://pan.baidu.com/s/1demo43bd1', 'baidu', '', '纯净无广', '', '', '', ''],
+                  ],
+                });
+              },
+            };
+          }
+          if (u.includes('share/sharepage/token')) {
+            return {
+              ok: true,
+              status: 200,
+              headers: new Headers(),
+              async text() {
+                return JSON.stringify({ code: 0, data: { stoken: 'st_43', title: '2025 AI提示词工程合集' } });
+              },
+            };
+          }
+          if (u.includes('share/sharepage/detail')) {
+            return {
+              ok: true,
+              status: 200,
+              headers: new Headers(),
+              async text() {
+                return JSON.stringify({
+                  code: 0,
+                  data: {
+                    share: { status: 1, title: '2025 AI提示词工程合集', size: 1024 * 1024 * 100, file_num: 12, updated_at: 1751414400000 },
+                    list: [{ fid: 'f1', file_name: 'a.pdf', size: 1024 * 1024 * 100 }],
+                  },
+                  metadata: { _total: 12 },
+                });
+              },
+            };
+          }
+          if (u.includes('pan.baidu.com/share/list')) {
+            return {
+              ok: true,
+              status: 200,
+              headers: new Headers(),
+              async text() {
+                return JSON.stringify({
+                  errno: 0,
+                  title: '无体积标注的百度资料包',
+                  ctime: 1751500800,
+                  list: [
+                    { fs_id: 11, server_filename: '课程01.mp4', size: 524288000, server_mtime: 1751500800 },
+                    { fs_id: 12, server_filename: '课件.pdf', size: 104857600, server_mtime: 1751500800 },
+                  ],
+                });
+              },
+            };
+          }
+          return { ok: false, status: 404, headers: new Headers(), async text() { return ''; } };
+        },
+      });
+      const src = gw.createSource({ name: 'T43聚合源', type: 'pan_relay', baseUrl: 'http://127.0.0.1:9999' });
+      assert.ok(src?.id, 'createSource 应返回新创建的聚合源记录');
+
+      const searchRes = await gw.search({ query: 'AI', checkLinks: true, prioritizeLibrary: false });
+      assert.equal(searchRes.ok, true);
+      assert.equal(searchRes.items.length, 2);
+      const qHit = searchRes.items.find((i) => i.provider === 'quark');
+      const bHit = searchRes.items.find((i) => i.provider === 'baidu');
+
+      // 夸克条目：标题已有 2.5G 保留，缺失的 fileCount 和 updatedAt 由测活自动回填！
+      assert.equal(qHit.sizeText, '2.5 GB');
+      assert.equal(qHit.fileCount, 12);
+      assert.equal(qHit.updatedAt, '2025-07-02');
+      assert.equal(qHit.publishedAt, '2025-07-02');
+
+      // 百度条目：原本无体积无日期，经免登录 /share/list 测活后自动回填 600.00 MB、fileCount=2、2025-07-03！
+      assert.equal(bHit.alive, true);
+      assert.equal(bHit.sizeBytes, 629145600);
+      assert.equal(bHit.sizeText, '600.00 MB');
+      assert.equal(bHit.fileCount, 2);
+      assert.equal(bHit.updatedAt, '2025-07-03');
+      assert.equal(bHit.publishedAt, '2025-07-03');
+    } finally {
+      if (db) {
+        try { db.close(); } catch {}
+      }
+    }
+  } finally {
+    try {
+      fs.rmSync(tmp, { recursive: true, force: true, maxRetries: 8, retryDelay: 50 });
+    } catch {
+      // Windows SQLite WAL 延迟句柄不干扰断言结果
+    }
   }
 });

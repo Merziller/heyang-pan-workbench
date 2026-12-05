@@ -31,7 +31,7 @@ import {
 const __filename = fileURLToPath(import.meta.url)
 
 function printHelp() {
-  process.stdout.write(`禾杨云盘工坊 (Heyang CloudDrive Studio) CLI v1.0.1
+  process.stdout.write(`禾杨云盘工坊 (Heyang CloudDrive Studio) CLI v1.1.0
 Copyright (c) 2026 绍兴市柯桥区禾杨智绘软件开发工作室（禾杨智绘） & Merziller（子墨）
 
 用法：

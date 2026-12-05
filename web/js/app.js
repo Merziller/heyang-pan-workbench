@@ -713,6 +713,9 @@ function handleEvent(type, data) {
     case 'isolation.update':
       loadVaultStatus();
       break;
+    case 'discover.progress':
+      bus.emit('discover:progress', d);
+      break;
     default:
       break;
   }

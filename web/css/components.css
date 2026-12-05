@@ -3272,3 +3272,724 @@ tr.acc-just-added td {
 .scan-receipt-panel.is-missing {
   border-color: color-mix(in srgb, var(--warn) 40%, var(--line));
 }
+
+/* =====================================================================
+   01 搜盘换链 · 雷达旋转扫频实时进度面板（零 Emoji / 纯线性 SVG + GPU 动画）
+   ===================================================================== */
+.discover-radar-panel {
+  position: relative;
+  overflow: hidden;
+  padding: 20px 22px;
+  border: 1px solid var(--line-2);
+  background: var(--surface);
+}
+.discover-radar-grid {
+  display: grid;
+  grid-template-columns: 184px minmax(0, 1fr);
+  gap: 24px;
+  align-items: center;
+}
+.radar-scope-col {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 10px;
+}
+.radar-scope {
+  position: relative;
+  width: 172px;
+  height: 172px;
+  border-radius: 50%;
+  border: 1px solid color-mix(in srgb, var(--accent) 42%, var(--line));
+  background: radial-gradient(circle at 50% 50%, color-mix(in srgb, var(--accent) 14%, var(--cv-bg)) 0%, var(--cv-bg) 72%);
+  box-shadow: inset 0 0 28px color-mix(in srgb, var(--accent) 16%, transparent), 0 0 24px color-mix(in srgb, var(--accent) 14%, transparent);
+  overflow: hidden;
+  isolation: isolate;
+}
+.radar-grid-svg {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  pointer-events: none;
+  z-index: 1;
+}
+.radar-ring {
+  stroke: color-mix(in srgb, var(--accent) 34%, var(--line));
+  stroke-width: 1;
+}
+.radar-ring.outer {
+  stroke: color-mix(in srgb, var(--accent) 52%, var(--line));
+  stroke-width: 1.25;
+}
+.radar-ring.mid {
+  stroke-dasharray: 3 4;
+}
+.radar-axis {
+  stroke: color-mix(in srgb, var(--accent) 24%, var(--line));
+  stroke-width: 0.9;
+}
+.radar-axis.diag {
+  stroke-dasharray: 2 5;
+  opacity: .7;
+}
+.radar-tick {
+  stroke: color-mix(in srgb, var(--accent) 45%, var(--line));
+  stroke-width: 1;
+  stroke-linecap: round;
+}
+.radar-tick.major {
+  stroke: var(--accent);
+  stroke-width: 1.6;
+}
+.radar-wave {
+  position: absolute;
+  inset: 14%;
+  border-radius: 50%;
+  border: 1.5px solid color-mix(in srgb, var(--accent) 62%, transparent);
+  opacity: 0;
+  transform: scale(0.18);
+  animation: radarWavePulse 2.8s cubic-bezier(.18, .66, .32, 1) infinite;
+  will-change: transform, opacity;
+  z-index: 2;
+  pointer-events: none;
+}
+.radar-wave-2 {
+  animation-delay: 1.4s;
+}
+.radar-sweep {
+  position: absolute;
+  inset: 3px;
+  border-radius: 50%;
+  background: conic-gradient(
+    from 0deg,
+    color-mix(in srgb, var(--accent) 44%, transparent) 0deg,
+    color-mix(in srgb, var(--accent-2) 22%, transparent) 38deg,
+    color-mix(in srgb, var(--accent) 4%, transparent) 78deg,
+    transparent 96deg,
+    transparent 360deg
+  );
+  animation: radarSweepSpin 2.2s linear infinite;
+  will-change: transform;
+  z-index: 3;
+  pointer-events: none;
+}
+.radar-sweep::before {
+  content: "";
+  position: absolute;
+  left: 50%;
+  top: 0;
+  width: 2px;
+  height: 50%;
+  transform: translateX(-50%);
+  background: linear-gradient(180deg, var(--accent), color-mix(in srgb, var(--accent) 25%, transparent));
+  box-shadow: 0 0 10px var(--accent);
+}
+.radar-blips {
+  position: absolute;
+  inset: 0;
+  z-index: 4;
+  pointer-events: none;
+}
+.radar-blip {
+  position: absolute;
+  width: 7px;
+  height: 7px;
+  margin: -3.5px 0 0 -3.5px;
+  border-radius: 50%;
+  background: var(--accent-2);
+  box-shadow: 0 0 0 2px color-mix(in srgb, var(--accent-2) 28%, transparent), 0 0 10px var(--accent-2);
+  opacity: 0;
+  transform: scale(0.2);
+  transition: opacity .35s var(--ease-out), transform .35s var(--ease-spring);
+}
+.radar-blip.is-lit {
+  opacity: 1;
+  transform: scale(1);
+  animation: radarBlipGlow 1.9s ease-in-out infinite;
+}
+.radar-core {
+  position: absolute;
+  left: 50%;
+  top: 50%;
+  width: 10px;
+  height: 10px;
+  margin: -5px 0 0 -5px;
+  border-radius: 50%;
+  background: var(--accent);
+  box-shadow: 0 0 0 3px color-mix(in srgb, var(--accent) 28%, transparent), 0 0 14px var(--accent);
+  z-index: 5;
+}
+.radar-scope-caption {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 11px;
+  font-weight: 700;
+  letter-spacing: .12em;
+  color: var(--text-2);
+}
+.radar-live-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: var(--accent);
+  box-shadow: 0 0 8px var(--accent);
+  animation: radarDotBlink 1.2s ease-in-out infinite;
+}
+
+.radar-telemetry {
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+.radar-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+.radar-head-left {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+  flex-wrap: wrap;
+}
+.radar-phase-pill {
+  display: inline-flex;
+  align-items: center;
+  height: 24px;
+  padding: 0 10px;
+  border-radius: var(--radius-pill);
+  font-size: 12px;
+  font-weight: 700;
+  letter-spacing: .02em;
+  color: var(--on-accent);
+  background: var(--accent);
+  box-shadow: 0 0 12px color-mix(in srgb, var(--accent) 32%, transparent);
+}
+.radar-query-tag {
+  font-size: 12.5px;
+  font-weight: 600;
+  color: var(--text-2);
+  max-width: 340px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.radar-timer {
+  display: inline-flex;
+  align-items: baseline;
+  gap: 6px;
+  padding: 3px 10px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--line);
+  background: var(--surface-2);
+  font-size: 12px;
+  font-variant-numeric: tabular-nums;
+}
+.radar-timer-lbl {
+  color: var(--text-3);
+  font-size: 11px;
+}
+.radar-timer b {
+  color: var(--text);
+  font-size: 13.5px;
+}
+
+.radar-hero-row {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 14px;
+  flex-wrap: wrap;
+}
+.radar-found-box {
+  display: inline-flex;
+  align-items: baseline;
+  gap: 7px;
+}
+.radar-found-prefix,
+.radar-found-unit {
+  font-size: 14px;
+  font-weight: 600;
+  color: var(--text-2);
+}
+.radar-found-num {
+  font-family: var(--font-display);
+  font-size: 36px;
+  line-height: 1;
+  font-weight: 800;
+  letter-spacing: -.01em;
+  font-variant-numeric: tabular-nums;
+  color: var(--accent);
+  text-shadow: 0 0 18px color-mix(in srgb, var(--accent) 26%, transparent);
+}
+.radar-found-num.is-bump {
+  animation: radarNumBump 280ms var(--ease-spring);
+}
+.radar-sub-metrics {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+.radar-metric-pill {
+  display: inline-flex;
+  align-items: center;
+  height: 24px;
+  padding: 0 9px;
+  border-radius: var(--radius-pill);
+  border: 1px solid var(--line);
+  background: var(--surface-2);
+  font-size: 11.5px;
+  color: var(--text-2);
+  font-variant-numeric: tabular-nums;
+}
+.radar-metric-pill.ok {
+  border-color: color-mix(in srgb, var(--ok) 45%, var(--line));
+  background: color-mix(in srgb, var(--ok) 11%, var(--surface-2));
+  color: var(--ok);
+}
+
+.radar-progress-block {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+.radar-progress-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+}
+.radar-msg {
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--text);
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.radar-pct {
+  font-size: 13.5px;
+  font-weight: 800;
+  color: var(--accent);
+  font-variant-numeric: tabular-nums;
+  flex: none;
+}
+.radar-progress-track {
+  position: relative;
+  height: 9px;
+  border-radius: var(--radius-pill);
+  background: color-mix(in srgb, var(--line) 65%, var(--bg-deep));
+  overflow: hidden;
+}
+.radar-progress-fill {
+  position: relative;
+  height: 100%;
+  min-width: 4%;
+  border-radius: inherit;
+  background: linear-gradient(90deg, var(--accent), var(--accent-2));
+  transition: width 260ms var(--ease-out);
+  overflow: hidden;
+}
+.radar-progress-glow {
+  position: absolute;
+  inset: 0;
+  background: linear-gradient(90deg, transparent 0%, rgba(255, 255, 255, .42) 50%, transparent 100%);
+  transform: translateX(-100%);
+  animation: radarBarShimmer 1.6s linear infinite;
+  will-change: transform;
+}
+
+.radar-latest {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 7px 11px;
+  border-radius: var(--radius-sm);
+  border: 1px solid color-mix(in srgb, var(--accent) 26%, var(--line));
+  background: color-mix(in srgb, var(--accent) 7%, var(--surface-2));
+  min-width: 0;
+}
+.radar-latest-tag {
+  flex: none;
+  font-size: 11px;
+  font-weight: 700;
+  padding: 1px 6px;
+  border-radius: var(--radius-sm);
+  background: var(--accent-soft);
+  color: var(--accent);
+}
+.radar-latest-title {
+  min-width: 0;
+  font-size: 12.5px;
+  color: var(--text);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.radar-sources {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 7px;
+  min-height: 26px;
+}
+.radar-src-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  height: 26px;
+  padding: 0 10px;
+  border-radius: var(--radius-pill);
+  border: 1px solid var(--line);
+  background: var(--surface-2);
+  font-size: 11.5px;
+  color: var(--text-2);
+  max-width: 240px;
+}
+.radar-src-name {
+  font-weight: 600;
+  color: var(--text);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.radar-src-stat {
+  flex: none;
+  font-size: 11px;
+  color: var(--text-3);
+}
+.radar-src-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: var(--text-3);
+  flex: none;
+}
+.radar-src-chip.is-running {
+  border-color: color-mix(in srgb, var(--accent) 52%, var(--line));
+  background: color-mix(in srgb, var(--accent) 10%, var(--surface-2));
+}
+.radar-src-chip.is-running .radar-src-dot {
+  background: var(--accent);
+  box-shadow: 0 0 8px var(--accent);
+  animation: radarDotBlink 1s ease-in-out infinite;
+}
+.radar-src-chip.is-running .radar-src-stat {
+  color: var(--accent);
+}
+.radar-src-chip.is-done {
+  border-color: color-mix(in srgb, var(--ok) 45%, var(--line));
+  background: color-mix(in srgb, var(--ok) 9%, var(--surface-2));
+}
+.radar-src-chip.is-done .radar-src-dot {
+  background: var(--ok);
+}
+.radar-src-chip.is-done .radar-src-stat {
+  color: var(--ok);
+}
+.radar-src-chip.is-error {
+  border-color: color-mix(in srgb, var(--danger) 48%, var(--line));
+  background: color-mix(in srgb, var(--danger) 9%, var(--surface-2));
+}
+.radar-src-chip.is-error .radar-src-dot {
+  background: var(--danger);
+}
+.radar-src-chip.is-error .radar-src-stat {
+  color: var(--danger);
+}
+
+@keyframes radarSweepSpin {
+  from { transform: rotate(0deg); }
+  to { transform: rotate(360deg); }
+}
+@keyframes radarWavePulse {
+  0% { transform: scale(0.16); opacity: 0.78; }
+  70% { opacity: 0.24; }
+  100% { transform: scale(1.26); opacity: 0; }
+}
+@keyframes radarBlipGlow {
+  0%, 100% { opacity: 0.95; transform: scale(1); }
+  50% { opacity: 0.48; transform: scale(0.76); }
+}
+@keyframes radarBarShimmer {
+  from { transform: translateX(-100%); }
+  to { transform: translateX(100%); }
+}
+@keyframes radarNumBump {
+  0% { transform: scale(1); }
+  45% { transform: scale(1.16); }
+  100% { transform: scale(1); }
+}
+@keyframes radarDotBlink {
+  0%, 100% { opacity: 1; transform: scale(1); }
+  50% { opacity: 0.4; transform: scale(0.8); }
+}
+
+@media (max-width: 760px) {
+  .discover-radar-panel { padding: 16px; }
+  .discover-radar-grid { grid-template-columns: 1fr; gap: 16px; }
+  .radar-scope { width: 148px; height: 148px; }
+  .radar-found-num { font-size: 30px; }
+}
+@media (prefers-reduced-motion: reduce) {
+  .radar-sweep,
+  .radar-wave,
+  .radar-blip.is-lit,
+  .radar-progress-glow,
+  .radar-live-dot,
+  .radar-src-chip.is-running .radar-src-dot {
+    animation: none !important;
+  }
+}
+
+/* =====================================================================
+   02 上传加工 · 黄金对称双栏布局 & 流水线待命台 / 热文件夹摘要
+   ===================================================================== */
+.ingest-grid {
+  display: grid;
+  grid-template-columns: minmax(0, 1.12fr) minmax(0, 1fr);
+  gap: 16px;
+  align-items: start;
+}
+.ingest-col {
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+}
+.ingest-dropzone {
+  padding: 14px 16px;
+  gap: 10px;
+}
+.ingest-drop-head {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 10px;
+  text-align: left;
+  flex-wrap: wrap;
+}
+.ingest-drop-head .ico {
+  width: 24px;
+  height: 24px;
+  flex: none;
+}
+.ingest-drop-copy {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  font-size: 13px;
+}
+.ingest-paths-ta {
+  min-height: 74px;
+  line-height: 1.5;
+}
+.ingest-targets-panel .target-grid {
+  grid-template-columns: repeat(auto-fill, minmax(134px, 1fr));
+  gap: 7px;
+}
+.ingest-targets-panel .target {
+  padding: 8px 9px;
+}
+.ingest-targets-panel [data-act="start"] {
+  width: 100%;
+  justify-content: center;
+}
+
+/* 流水线待命预览台 */
+.ingest-standby-panel .panel-body {
+  padding: 14px 16px;
+}
+.ingest-flow-steps {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto minmax(0, 1fr) auto minmax(0, 1fr) auto minmax(0, 1fr);
+  gap: 6px;
+  align-items: center;
+}
+.ingest-flow-step {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  padding: 8px 9px;
+  border-radius: var(--radius);
+  border: 1px solid var(--line);
+  background: var(--surface-2);
+  min-width: 0;
+}
+.ifs-no {
+  font-size: 10px;
+  font-weight: 800;
+  color: var(--accent);
+  opacity: .85;
+  flex: none;
+}
+.ifs-ico {
+  width: 24px;
+  height: 24px;
+  border-radius: var(--radius-sm);
+  display: grid;
+  place-items: center;
+  background: var(--accent-soft);
+  color: var(--accent);
+  flex: none;
+}
+.ifs-txt {
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+}
+.ifs-txt b {
+  font-size: 12px;
+  font-weight: 700;
+  color: var(--text);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.ifs-txt small {
+  font-size: 10.5px;
+  color: var(--text-3);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.ifs-arrow {
+  color: var(--text-3);
+  opacity: .75;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+}
+.ingest-standby-foot {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+  padding-top: 8px;
+  border-top: 1px dashed var(--line);
+}
+.ingest-standby-foot .small {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+
+/* 加工选项紧凑精致排布 */
+.ingest-opts-list {
+  display: flex;
+  flex-direction: column;
+  gap: 0;
+  padding: 6px 14px !important;
+}
+.ingest-opt-item {
+  padding: 9px 2px;
+  border-bottom: 1px solid color-mix(in srgb, var(--line) 75%, transparent);
+}
+.ingest-opt-item:last-child {
+  border-bottom: 0;
+}
+.ingest-opt-item .switch {
+  align-items: flex-start;
+  gap: 10px;
+}
+.ingest-opt-item .sw-title {
+  font-size: 13px;
+  line-height: 1.3;
+}
+.ingest-opt-item .sw-desc {
+  font-size: 11.5px;
+  line-height: 1.4;
+  margin-top: 2px;
+}
+
+/* 热文件夹自动接管摘要卡 */
+.ingest-hot-summary .panel-body {
+  padding: 13px 16px;
+}
+.ingest-hot-summary.is-active {
+  border-color: color-mix(in srgb, var(--ok) 45%, var(--line));
+  background: color-mix(in srgb, var(--ok) 5%, var(--surface));
+}
+.ingest-hot-dir-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 7px 10px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--line);
+  background: var(--surface-2);
+  min-width: 0;
+}
+.ingest-hot-dir-label {
+  flex: none;
+  font-weight: 600;
+}
+.ingest-hot-dir-val {
+  min-width: 0;
+  font-size: 12px;
+  color: var(--text);
+}
+.ingest-hot-meta-row {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  flex-wrap: wrap;
+}
+
+@media (max-width: 1120px) {
+  .ingest-flow-steps {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 8px;
+  }
+  .ifs-arrow { display: none; }
+}
+@media (max-width: 980px) {
+  .ingest-grid {
+    grid-template-columns: 1fr;
+  }
+}
+
+/* =====================================================================
+   01 搜盘换链 · 资料体积高亮徽章 & 发布/更新时间标签
+   ===================================================================== */
+.share-size-badge.is-size {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  font-weight: 700;
+  color: var(--accent);
+  border-color: color-mix(in srgb, var(--accent) 36%, var(--line));
+  background: color-mix(in srgb, var(--accent) 10%, var(--surface-2));
+}
+.share-size-badge.is-size .ico {
+  width: 12px;
+  height: 12px;
+  color: var(--accent);
+}
+.result-date-tag {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 1px 7px;
+  border-radius: var(--radius-pill);
+  border: 1px solid var(--line);
+  background: var(--surface-2);
+  font-size: 11.5px;
+  color: var(--text-2);
+  font-variant-numeric: tabular-nums;
+}
+.result-date-tag .ico {
+  width: 12px;
+  height: 12px;
+  color: var(--text-3);
+}

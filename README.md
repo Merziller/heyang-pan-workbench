@@ -6,28 +6,28 @@
 [![License: MIT](https://img.shields.io/badge/License-MIT-00E5FF.svg)](./LICENSE)
 [![Node.js >=22.13](https://img.shields.io/badge/Node.js-%3E%3D22.13%20ESM-10F29A.svg)](https://nodejs.org/)
 [![Zero Dependencies](https://img.shields.io/badge/Runtime%20Dependencies-0-FF8A2B.svg)](./package.json)
-[![4K Video Demos](https://img.shields.io/badge/4K%20Video%20Tutorials-Release%20v1.0.0-7C5CFF.svg)](https://github.com/Merziller/heyang-pan-workbench/releases/tag/v1.0.0)
-[![DSH Plugin](https://img.shields.io/badge/DSH%20Plugin-dsh--plugin-0EA5E9.svg)](./docs/awesome-dsh-plugin-entry.yml)
+[![4K Video Demos](https://img.shields.io/badge/4K%20Video%20Tutorials-Release%20v1.1.0-7C5CFF.svg)](https://github.com/Merziller/heyang-pan-workbench/releases/tag/v1.1.0)
+[![DSH Plugin](https://img.shields.io/badge/DSH%20Plugin-0.2.2--rc.5%2B-0EA5E9.svg)](./docs/awesome-dsh-plugin-entry.yml)
 
-> **4K 超清官方宣传片与保姆级教程已上线 [GitHub Release v1.0.0](https://github.com/Merziller/heyang-pan-workbench/releases/tag/v1.0.0)**：  
-> [① 品牌宣传片 (`01-promo-trailer.mp4`)](https://github.com/Merziller/heyang-pan-workbench/releases/download/v1.0.0/01-promo-trailer.mp4) · [② 核心功能全景介绍 (`02-feature-showcase.mp4`)](https://github.com/Merziller/heyang-pan-workbench/releases/download/v1.0.0/02-feature-showcase.mp4) · [③ 小白全皮肤保姆级教程 (`03-complete-tutorial.mp4`)](https://github.com/Merziller/heyang-pan-workbench/releases/download/v1.0.0/03-complete-tutorial.mp4) · [④ 三合一完整典藏版 (`00-all-in-one-showcase-tutorial.mp4`)](https://github.com/Merziller/heyang-pan-workbench/releases/download/v1.0.0/00-all-in-one-showcase-tutorial.mp4) — [查看完整视频导航与章节说明](#4k-超清宣传片与保姆级教程github-release-v100)
+> **全新真动态 4K 统一女声宣传片与 11 分钟保姆级完整教程已上线 [GitHub Release v1.1.0](https://github.com/Merziller/heyang-pan-workbench/releases/tag/v1.1.0)**：  
+> [① 品牌宣传片 (`01-promo-trailer.mp4`)](https://github.com/Merziller/heyang-pan-workbench/releases/download/v1.1.0/01-promo-trailer.mp4) · [② 八大能力全景介绍 (`02-feature-showcase.mp4`)](https://github.com/Merziller/heyang-pan-workbench/releases/download/v1.1.0/02-feature-showcase.mp4) · [③ 零基础保姆级完整教程 (`03-complete-tutorial.mp4`)](https://github.com/Merziller/heyang-pan-workbench/releases/download/v1.1.0/03-complete-tutorial.mp4) · [④ 三合一旗舰典藏版 (`00-all-in-one-showcase-tutorial.mp4`)](https://github.com/Merziller/heyang-pan-workbench/releases/download/v1.1.0/00-all-in-one-showcase-tutorial.mp4) — [查看完整视频导航与章节说明](#4k-超清宣传片与保姆级教程github-release-v110)
 
 ![禾杨云盘工坊 · 轨道云港暗境主界面](./docs/screenshots/01-orbital-dark-discover.png)
 
 ---
 
-## 4K 超清宣传片与保姆级教程（GitHub Release v1.0.0）
+## 4K 超清宣传片与保姆级教程（GitHub Release v1.1.0）
 
-全部 4 支视频均采用 **真 4K (`3840×2160`) 界面实拍 + 高清普通话配音 + 精确界面高亮框选 + 48kHz LUFS 响度母带** 制作，托管于 [GitHub Release v1.0.0](https://github.com/Merziller/heyang-pan-workbench/releases/tag/v1.0.0)（不占源码仓库体积，可随时高速直下）：
+全部 4 支视频均采用 **真 4K (`3840×2160`) 60fps 动态界面实拍 + 统一女声 (`zh-CN-XiaoxiaoNeural`) 毫秒级逐词高亮字幕 + 48kHz `-15.0 LUFS` 广电响度母带** 制作，托管于 [GitHub Release v1.1.0](https://github.com/Merziller/heyang-pan-workbench/releases/tag/v1.1.0)（不占源码仓库体积，可高速直下）：
 
-| 编号 | 视频名称 | 文件名 | 规格与时长 | 适合人群 | 核心内容速览 | Release v1.0.0 入口 |
+| 编号 | 视频名称 | 文件名 | 规格与时长 | 适合人群 | 核心内容速览 | Release v1.1.0 入口 |
 | :--- | :--- | :--- | :--- | :--- | :--- | :--- |
-| **01** | **品牌宣传片** | `01-promo-trailer.mp4` | 4K 30fps · 01:03 (74 MB) | 1 分钟快速了解产品定位 | 三皮肤动态画布切换、双通道零占盘转存 vs 循环删源腾空间、8+1 号池与真 AI 领航驾驶舱高燃速览 | [下载 / 观看](https://github.com/Merziller/heyang-pan-workbench/releases/download/v1.0.0/01-promo-trailer.mp4) |
-| **02** | **核心功能全景介绍** | `02-feature-showcase.mp4` | 4K 30fps · 02:17 (126 MB) | 评估架构与核心能力的用户 | 深入拆解 Pan-Relay 流式聚合搜盘与合规守门员、四道防误删循环腾空间、SyncPan 资料库补链、物理四重私密隔离舱与三壳多宿主生态 | [下载 / 观看](https://github.com/Merziller/heyang-pan-workbench/releases/download/v1.0.0/02-feature-showcase.mp4) |
-| **03** | **小白全皮肤保姆级详细教程** | `03-complete-tutorial.mp4` | 4K 30fps · 05:31 (334 MB) | 零基础首次上手的新手用户 | 手把手演示零黑窗一键启动、6 步新手指南、聚合源配置、本机扫码一键登录 6 大主力盘、热文件夹洗白上传与 AI 驾驶舱全流程实操 | [下载 / 观看](https://github.com/Merziller/heyang-pan-workbench/releases/download/v1.0.0/03-complete-tutorial.mp4) |
-| **04** | **三合一完整典藏版** | `00-all-in-one-showcase-tutorial.mp4` | 4K 30fps · 09:02 (536 MB) | 希望一次看全或离线收藏的用户 | 无缝整合「宣传片 + 全景功能拆解 + 保姆级完整教程」三大篇章，带电影级章节过场卡，一站式看懂全部功能与配置 | [下载 / 观看](https://github.com/Merziller/heyang-pan-workbench/releases/download/v1.0.0/00-all-in-one-showcase-tutorial.mp4) |
+| **01** | **品牌旗舰宣传片** | `01-promo-trailer.mp4` | 4K 30fps · 02:23 (53.4 MB) | 2 分钟快速了解产品全貌 | 三皮肤 60fps 顶栏动态画布 × AI Agent 实时联动、零落盘内存跨盘引擎、05 云盘管理建链 × 10 分类聚合搜盘站与五大客户端生态速览 | [下载 / 观看](https://github.com/Merziller/heyang-pan-workbench/releases/download/v1.1.0/01-promo-trailer.mp4) |
+| **02** | **八大核心能力全景** | `02-feature-showcase.mp4` | 4K 30fps · 04:16 (76.4 MB) | 评估架构与核心能力的用户 | 三皮肤并排动态联动、智能双轨零落盘跨盘、五道并发锁循环腾空间、05 云盘管理一键建链与批量改名、7/7 网盘满贯与物理四重隔离舱 | [下载 / 观看](https://github.com/Merziller/heyang-pan-workbench/releases/download/v1.1.0/02-feature-showcase.mp4) |
+| **03** | **零基础保姆级完整教程** | `03-complete-tutorial.mp4` | 4K 30fps · 11:36 (193.5 MB) | 零基础首次上手的新手用户 | 12 章节逐按钮精讲：顶栏全控区、三皮肤 6 形态、7/7 网盘扫码登录、搜盘雷达进货、本地洗白上传、05 云盘管理、06 六大设置抽屉、聚合站变现与五大 AI 客户端接入 | [下载 / 观看](https://github.com/Merziller/heyang-pan-workbench/releases/download/v1.1.0/03-complete-tutorial.mp4) |
+| **04** | **三合一旗舰典藏版** | `00-all-in-one-showcase-tutorial.mp4` | 4K · 18:24 (326.7 MB) | 一次看全或离线收藏的用户 | 附 3 张电影级 4K 章节片头卡，无损整合「品牌宣传片 + 八大能力全景 + 11 分钟保姆级完整教程」三大篇章 | [下载 / 观看](https://github.com/Merziller/heyang-pan-workbench/releases/download/v1.1.0/00-all-in-one-showcase-tutorial.mp4) |
 
-> 前往总发布页查看全部视频与 DSH 插件预构建包 (`heyang-pan-workbench-1.0.0.tgz`)：**[https://github.com/Merziller/heyang-pan-workbench/releases/tag/v1.0.0](https://github.com/Merziller/heyang-pan-workbench/releases/tag/v1.0.0)**
+> 前往总发布页查看全部新版 4K 视频、Win64 免安装绿色版及 DSH `0.2.2-rc.5+` 插件预构建包 (`heyang-pan-workbench-1.1.0.tgz`)：**[https://github.com/Merziller/heyang-pan-workbench/releases/tag/v1.1.0](https://github.com/Merziller/heyang-pan-workbench/releases/tag/v1.1.0)**
 
 ---
 
@@ -109,14 +109,17 @@
 | **Antigravity (SEP-1865)** | 壳 2：`hosts/mcp/server.mjs` + `hosts/mcp/app-shell.mjs` | 侧边栏 (`aux_pane`) 与全局导航 (`global`) 一键展开 `ui://heyang-pan/app.html` 交互面板 + 16 个 MCP 工具，自动按需静默拉起 `:43120` |
 | **Claude Code / Codex / Cursor / WorkBuddy / OpenClaw** | 壳 3：`bin/heyang-pan-mcp.mjs` + `bin/heyang-pan-cli.mjs` + `.mcp.json` + `SKILL.md` + `AGENTS.md` | 标准 Stdio / Streamable HTTP MCP 16 工具 + CLI 全命令行，零配置自动探测或拉起本地服务 |
 
-### DeepSeek Harness (DSH) 一键安装
+### DeepSeek Harness (DSH) 与五大智能体客户端一键安装
 
 ```bash
-# 方式 1：安装 GitHub Release v1.0.0 预构建 tarball（免构建直装）
-dsh plugin --profile web add https://github.com/Merziller/heyang-pan-workbench/releases/download/v1.0.0/heyang-pan-workbench-1.0.0.tgz
+# 方式 1：安装 GitHub Release v1.1.0 预构建 tarball（完整兼容 DSH 0.2.2-rc.5+）
+dsh plugin --profile web add https://github.com/Merziller/heyang-pan-workbench/releases/download/v1.1.0/heyang-pan-workbench-1.1.0.tgz
 
 # 方式 2：从 GitHub 仓库安装
 dsh plugin --profile web add github:Merziller/heyang-pan-workbench
+
+# 方式 3：五大 AI 客户端一键生成接入配置（Antigravity / Claude / Codex / ChatGPT / WorkBuddy / DSH）
+node ./bin/heyang-pan-cli.mjs setup all
 ```
 
 ---

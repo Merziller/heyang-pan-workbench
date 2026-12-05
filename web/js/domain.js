@@ -221,6 +221,43 @@ export function fmtTime(t) {
   return `${d.getMonth() + 1}-${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}`;
 }
 
+/** 规范化资源发布/更新日期，统一输出 YYYY-MM-DD（杜绝乱码时间戳或 Invalid Date） */
+export function fmtDateShort(raw) {
+  if (raw === undefined || raw === null || raw === '') return '';
+  if (typeof raw === 'number' || /^\d{10,13}$/.test(String(raw).trim())) {
+    const num = Number(String(raw).trim());
+    if (!Number.isFinite(num) || num <= 0) return '';
+    const ms = num < 1e11 ? num * 1000 : num;
+    const d = new Date(ms);
+    if (Number.isNaN(d.getTime()) || d.getFullYear() < 2000 || d.getFullYear() > 2100) return '';
+    const pad = (x) => String(x).padStart(2, '0');
+    return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}`;
+  }
+  const s = sanitizeText(raw, 48);
+  if (!s) return '';
+  // 匹配 2025-07-02 / 2025/7/2 / 2025.07.02 / 2025年7月2日（含后接时间或 ISO T）
+  const ymd = s.match(/\b(20\d{2})[-/.年](\d{1,2})[-/.月](\d{1,2})日?/);
+  if (ymd) {
+    const y = Number(ymd[1]);
+    const m = Number(ymd[2]);
+    const d = Number(ymd[3]);
+    if (m >= 1 && m <= 12 && d >= 1 && d <= 31) {
+      return `${y}-${String(m).padStart(2, '0')}-${String(d).padStart(2, '0')}`;
+    }
+  }
+  // 匹配合法的相对中文时间词（如 今天 / 昨天 / 3天前 / 2小时前）
+  if (/^(刚刚|今天|昨天|前天|\d+\s*(分钟|小时|天|周|个月|年)前)$/.test(s)) {
+    return s.replace(/\s+/g, '');
+  }
+  // 兜底交给 Date 解析（如 RFC 2822 或完整 ISO）
+  const parsed = new Date(s);
+  if (!Number.isNaN(parsed.getTime()) && parsed.getFullYear() >= 2000 && parsed.getFullYear() <= 2100) {
+    const pad = (x) => String(x).padStart(2, '0');
+    return `${parsed.getFullYear()}-${pad(parsed.getMonth() + 1)}-${pad(parsed.getDate())}`;
+  }
+  return '';
+}
+
 export function fmtRel(t) {
   if (!t) return '—';
   const d = new Date(typeof t === 'number' && t < 1e12 ? t * 1000 : t);
@@ -288,14 +325,18 @@ export function normResult(r, i) {
   const url = safeHttpUrl(rawUrl);
   const provider = pick(r, 'provider', 'pan', 'cloud', 'cloudType', 'cloud_type', 'netdisk', 'type') || guessPanFromUrl(url || rawUrl);
   const title = sanitizeText(pick(r, 'title', 'name', 'note', 'fileName'), 220) || '未命名资源';
-  const rawSizeBytes = Number(pick(r, 'sizeBytes', 'bytes', 'check.sizeBytes', 'meta.sizeBytes', 'size') ?? 0);
+  const rawSizeBytes = Number(pick(r, 'sizeBytes', 'totalSizeBytes', 'bytes', 'check.sizeBytes', 'check.totalSizeBytes', 'meta.sizeBytes', 'size') ?? 0);
   const sizeBytes = Number.isFinite(rawSizeBytes) && rawSizeBytes > 0 ? rawSizeBytes : 0;
-  const rawSizeText = sanitizeText(pick(r, 'sizeText', 'size_text', 'check.sizeText', 'meta.sizeText') || '', 40);
+  const rawSizeText = sanitizeText(pick(r, 'sizeText', 'size_text', 'sizeStr', 'check.sizeText', 'meta.sizeText') || '', 40);
   const sizeText = rawSizeText || (sizeBytes > 0 ? fmtBytes(sizeBytes) : '');
   const rawFileCount = Number(pick(r, 'fileCount', 'file_count', 'rootItemsCount', 'itemCount', 'check.fileCount', 'check.rootItemsCount') ?? 0);
   const fileCount = Number.isFinite(rawFileCount) && rawFileCount > 0 ? rawFileCount : 0;
   const rawRootCount = Number(pick(r, 'rootItemsCount', 'check.rootItemsCount') ?? 0);
   const rootItemsCount = Number.isFinite(rawRootCount) && rawRootCount > 0 ? rawRootCount : 0;
+  const rawPublishedAt = pick(r, 'publishedAt', 'published_at', 'publishTime', 'createdAt');
+  const rawUpdatedAt = pick(r, 'updatedAt', 'updated_at', 'check.updatedAt', 'check.publishedAt', 'shareTime', 'datetime', 'time', 'date');
+  const rawTimeVal = rawPublishedAt ?? rawUpdatedAt ?? '';
+  const displayDate = fmtDateShort(rawPublishedAt) || fmtDateShort(rawUpdatedAt) || '';
   return {
     raw: r,
     id: String(pick(r, 'id', 'resultId', 'uid') ?? `${i}-${url || rawUrl}`),
@@ -311,12 +352,19 @@ export function normResult(r, i) {
     fileCount,
     rootItemsCount,
     source: sanitizeText(pick(r, 'source', 'sourceName', 'source_name', 'origin', 'channel') || '', 60),
-    time: sanitizeText(pick(r, 'datetime', 'publishedAt', 'updatedAt', 'time', 'date') || '', 40),
+    publishedAt: rawPublishedAt !== undefined && rawPublishedAt !== null ? sanitizeText(String(rawPublishedAt), 48) : '',
+    updatedAt: rawUpdatedAt !== undefined && rawUpdatedAt !== null ? sanitizeText(String(rawUpdatedAt), 48) : '',
+    displayDate,
+    time: displayDate || sanitizeText(String(rawTimeVal || ''), 40),
     status: pick(r, 'checkStatus', 'linkStatus', 'status', 'check.status', 'health') ?? (r && r.alive === true ? 'alive' : r && r.alive === false ? 'dead' : undefined),
     blocked: Boolean(pick(r, 'blocked', 'filtered')),
     fromPrivateLibrary: Boolean(pick(r, 'fromPrivateLibrary', 'fromLibrary', 'isPrivateLibrary')),
     badge: sanitizeText(pick(r, 'badge', 'originBadge') || '', 30),
     libraryItemId: pick(r, 'libraryItemId', 'itemId') || '',
+    sourceId: String(pick(r, 'sourceId', 'source_id') || ''),
+    needsResolve: Boolean(pick(r, 'needsResolve', 'needs_resolve')),
+    detailUrl: safeHttpUrl(String(pick(r, 'detailUrl', 'detail_url') || '')),
+    listPageUrl: safeHttpUrl(String(pick(r, 'listPageUrl', 'list_page_url') || '')),
   };
 }
 

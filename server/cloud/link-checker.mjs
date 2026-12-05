@@ -33,6 +33,79 @@ export function formatShareBytesHuman(bytes = 0) {
   return n > 0 ? `${n} B` : '0 B';
 }
 
+/** 将 Unix 秒/毫秒时间戳或日期字符串统一标准化为 YYYY-MM-DD（无效值返回空串） */
+export function normalizeShareTimestamp(raw) {
+  if (raw === undefined || raw === null || raw === '') return '';
+  if (typeof raw === 'number' || /^\d{10,13}$/.test(String(raw).trim())) {
+    const num = Number(raw);
+    if (!Number.isFinite(num) || num <= 0) return '';
+    const ms = num < 1e12 ? num * 1000 : num;
+    const d = new Date(ms);
+    if (Number.isNaN(d.getTime())) return '';
+    const y = d.getFullYear();
+    if (y < 2000 || y > 2099) return '';
+    const m = String(d.getMonth() + 1).padStart(2, '0');
+    const day = String(d.getDate()).padStart(2, '0');
+    return `${y}-${m}-${day}`;
+  }
+  const str = String(raw).trim();
+  const ymd = /(20\d{2})[-/.年](\d{1,2})[-/.月](\d{1,2})日?/.exec(str);
+  if (ymd) {
+    const y = Number(ymd[1]);
+    const mo = Number(ymd[2]);
+    const da = Number(ymd[3]);
+    if (y >= 2000 && y <= 2099 && mo >= 1 && mo <= 12 && da >= 1 && da <= 31) {
+      return `${y}-${String(mo).padStart(2, '0')}-${String(da).padStart(2, '0')}`;
+    }
+  }
+  const parsedMs = Date.parse(str);
+  if (Number.isFinite(parsedMs)) {
+    const d = new Date(parsedMs);
+    const y = d.getFullYear();
+    if (y >= 2000 && y <= 2099) {
+      return `${y}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
+    }
+  }
+  return '';
+}
+
+function extractMetaFromPublicHtml(html = '') {
+  const text = String(html || '');
+  if (!text) return { sizeBytes: 0, sizeText: '', fileCount: 0, updatedAt: '' };
+  let sizeBytes = 0;
+  let fileCount = 0;
+  let updatedAt = '';
+
+  // 1. 尝试从内嵌 JSON 提取 size / total_size / file_size
+  const sizeMatches = [...text.matchAll(/"(?:total_size|file_size|size)"\s*:\s*(\d{3,15})/gi)];
+  if (sizeMatches.length > 0) {
+    // 优先 total_size，否则取最大单值或累加 file list size（上限 50 项防误加页内无关数字）
+    const totalHit = text.match(/"total_size"\s*:\s*(\d{3,15})/i);
+    if (totalHit) {
+      sizeBytes = Number(totalHit[1] || 0);
+    } else {
+      sizeBytes = sizeMatches.slice(0, 50).reduce((acc, m) => acc + Number(m[1] || 0), 0);
+    }
+  }
+  const countHit = text.match(/"(?:file_num|file_count|fileCount|totalCount)"\s*:\s*(\d{1,6})/i);
+  if (countHit) fileCount = Number(countHit[1] || 0);
+
+  // 2. 尝试提取分享时间 / 修改时间
+  const timeHit =
+    text.match(/"(?:share_time|server_mtime|updated_at|updatedAt|create_time|created_at|createdAt|ctime)"\s*:\s*"?(\d{10,13}|20\d{2}[-/]\d{1,2}[-/]\d{1,2}[^"]*)"?/i) ||
+    text.match(/(?:分享时间|更新时间|发布时间)[:：\s]*(\d{4}[-/.年]\d{1,2}[-/.月]\d{1,2})/);
+  if (timeHit) {
+    updatedAt = normalizeShareTimestamp(timeHit[1]);
+  }
+
+  return {
+    sizeBytes,
+    sizeText: sizeBytes > 0 ? formatShareBytesHuman(sizeBytes) : '',
+    fileCount,
+    updatedAt,
+  };
+}
+
 function matchShareItemKeyword(name = '', keyword = '') {
   const kw = String(keyword || '').trim().toLowerCase();
   if (!kw) return false;
@@ -196,8 +269,11 @@ async function probeQuarkOrUc({ provider, pwdId, passcode, httpClient, timeoutMs
       let sizeBytes = Number(payload.data?.size || 0);
       let fileCount = Number(payload.data?.file_num || 0);
       let rootItemsCount = 0;
+      let updatedAt = normalizeShareTimestamp(
+        payload.data?.updated_at || payload.data?.created_at || payload.data?.share_time || ''
+      );
 
-      // 顺手拉取分享根目录摘要以汇总真实体积与文件数，并精准识别“原文件已删/空分享”（如夸克 status=3 且 list=[]）
+      // 顺手拉取分享根目录摘要以汇总真实体积、文件数与分享时间，并精准识别“原文件已删/空分享”（如夸克 status=3 且 list=[]）
       try {
         const stoken = String(payload.data.stoken).trim().replace(/ /g, '+');
         const detailPath = isUc ? '/share/sharepage/v2/detail' : '/share/sharepage/detail';
@@ -248,6 +324,16 @@ async function probeQuarkOrUc({ provider, pwdId, passcode, httpClient, timeoutMs
           const summed = detList.reduce((acc, f) => acc + Number(f.size || 0), 0);
           sizeBytes = Math.max(sizeBytes, shareSize || summed);
           fileCount = Math.max(fileCount, Number(detData.share?.file_num || metaTotal || detList.length || 0));
+          if (!updatedAt) {
+            updatedAt = normalizeShareTimestamp(
+              detData.share?.updated_at ||
+                detData.share?.created_at ||
+                detData.share?.first_file?.updated_at ||
+                detList[0]?.updated_at ||
+                detList[0]?.created_at ||
+                ''
+            );
+          }
         } else if ([41004, 41008, 41010, 41011, 41006].includes(detCode) || DEAD_TEXT_RE.test(String(detParsed.json?.message || ''))) {
           return {
             ok: true,
@@ -279,6 +365,7 @@ async function probeQuarkOrUc({ provider, pwdId, passcode, httpClient, timeoutMs
         sizeText: sizeBytes > 0 ? formatShareBytesHuman(sizeBytes) : '',
         fileCount,
         rootItemsCount,
+        ...(updatedAt ? { updatedAt, publishedAt: updatedAt } : {}),
         reason: 'anonymous_token_verified',
       };
     }
@@ -330,6 +417,9 @@ async function probeAliyun({ shareId, httpClient, timeoutMs }) {
       };
     }
     const sizeBytes = fileInfos.reduce((sum, f) => sum + Number(f.size || 0), 0);
+    const updatedAt = normalizeShareTimestamp(
+      payload.updated_at || payload.created_at || fileInfos[0]?.updated_at || fileInfos[0]?.created_at || ''
+    );
     return {
       ok: true,
       provider: 'aliyun',
@@ -342,6 +432,7 @@ async function probeAliyun({ shareId, httpClient, timeoutMs }) {
       sizeText: sizeBytes > 0 ? formatShareBytesHuman(sizeBytes) : '',
       fileCount,
       rootItemsCount: fileInfos.length,
+      ...(updatedAt ? { updatedAt, publishedAt: updatedAt } : {}),
       reason: 'anonymous_share_verified',
     };
   }
@@ -350,6 +441,99 @@ async function probeAliyun({ shareId, httpClient, timeoutMs }) {
 
 const EMPTY_OR_SOURCE_DELETED_HTML_RE =
   /(?:分享的文件已经被取消|分享内容为空|文件已被删除|来晚了.*文件已删除|原文件已删除|分享已取消|此链接分享内容可能因为涉及侵权)/i;
+
+async function probeBaidu({ parsed, shareUrl, httpClient, timeoutMs }) {
+  // 优先调用百度免登录公开 /share/list 接口获取精确文件大小、文件数与分享时间
+  if (parsed?.ok && parsed.surl) {
+    try {
+      const listUrl = `https://pan.baidu.com/share/list?shorturl=${encodeURIComponent(parsed.surl)}&root=1&page=1&num=100&web=1&channel=chunlei`;
+      const raw = await httpClient(listUrl, {
+        method: 'GET',
+        headers: {
+          Accept: 'application/json, text/plain, */*',
+          Referer: `https://pan.baidu.com/s/${parsed.shortId}`,
+          'User-Agent': DEFAULT_BROWSER_UA,
+        },
+        timeoutMs: Math.min(timeoutMs, 5000),
+      });
+      const res = await readHttpResponse(raw);
+      const data = res.json;
+      if (data && typeof data === 'object' && data.errno !== undefined) {
+        const errno = Number(data.errno);
+        if (errno === 0 && Array.isArray(data.list)) {
+          if (data.list.length === 0) {
+            return {
+              ok: true,
+              provider: 'baidu',
+              status: 'dead',
+              alive: false,
+              is_void: true,
+              sourceDeleted: true,
+              http_status: res.status,
+              title: String(data.title || ''),
+              sizeBytes: 0,
+              sizeText: '',
+              fileCount: 0,
+              rootItemsCount: 0,
+              reason: 'source_file_deleted_or_empty',
+              detailMessage: '原文件已从百度网盘删除或分享内容为空',
+            };
+          }
+          const sizeBytes = data.list.reduce((sum, f) => sum + Number(f.size || 0), 0);
+          const updatedAt = normalizeShareTimestamp(
+            data.ctime ||
+              data.share_time ||
+              data.list[0]?.server_mtime ||
+              data.list[0]?.local_mtime ||
+              data.list[0]?.server_ctime ||
+              ''
+          );
+          return {
+            ok: true,
+            provider: 'baidu',
+            status: 'alive',
+            alive: true,
+            is_void: false,
+            http_status: res.status,
+            title: String(data.title || data.list[0]?.server_filename || ''),
+            sizeBytes,
+            sizeText: sizeBytes > 0 ? formatShareBytesHuman(sizeBytes) : '',
+            fileCount: data.list.length,
+            rootItemsCount: data.list.length,
+            ...(updatedAt ? { updatedAt, publishedAt: updatedAt } : {}),
+            reason: 'anonymous_share_list_verified',
+          };
+        }
+        if (errno === -9 || errno === -62) {
+          return {
+            ok: true,
+            provider: 'baidu',
+            status: 'needs_pwd',
+            alive: true,
+            is_void: false,
+            passcode_required: true,
+            http_status: res.status,
+            reason: 'passcode_required',
+          };
+        }
+        if (errno === -12 || errno === -7 || errno === 105 || errno === 145) {
+          return {
+            ok: true,
+            provider: 'baidu',
+            status: 'dead',
+            alive: false,
+            is_void: true,
+            http_status: res.status,
+            reason: `baidu_errno_${errno}`,
+          };
+        }
+      }
+    } catch {
+      // 忽略异常回退公开 HTML 测活
+    }
+  }
+  return probeByPublicHtml({ provider: 'baidu', shareUrl, httpClient, timeoutMs });
+}
 
 async function probeByPublicHtml({ provider, shareUrl, httpClient, timeoutMs }) {
   const raw = await httpClient(shareUrl, {
@@ -384,7 +568,19 @@ async function probeByPublicHtml({ provider, shareUrl, httpClient, timeoutMs }) 
     if (NEEDS_PWD_RE.test(parsed.text)) {
       return { ok: true, provider, status: 'needs_pwd', alive: true, is_void: false, passcode_required: true, http_status: parsed.status, reason: 'passcode_page_detected' };
     }
-    return { ok: true, provider, status: 'alive', alive: true, is_void: false, http_status: parsed.status, reason: 'http_200_alive' };
+    const meta = extractMetaFromPublicHtml(parsed.text);
+    return {
+      ok: true,
+      provider,
+      status: 'alive',
+      alive: true,
+      is_void: false,
+      http_status: parsed.status,
+      ...(meta.sizeBytes > 0 ? { sizeBytes: meta.sizeBytes, sizeText: meta.sizeText } : {}),
+      ...(meta.fileCount > 0 ? { fileCount: meta.fileCount } : {}),
+      ...(meta.updatedAt ? { updatedAt: meta.updatedAt, publishedAt: meta.updatedAt } : {}),
+      reason: 'http_200_alive',
+    };
   }
   return { ok: false, provider, status: 'unknown', alive: null, is_void: false, http_status: parsed.status, reason: `http_${parsed.status}` };
 }
@@ -414,6 +610,9 @@ export async function probeShareLinkMultiDisk(
         if (!parsed.ok) return { ok: false, provider: 'aliyun', status: 'dead', alive: false, is_void: true, http_status: 0, reason: 'invalid_url' };
         return await probeAliyun({ shareId: parsed.shareId, httpClient: client, timeoutMs });
       }
+      if (parsed.provider === 'baidu') {
+        return await probeBaidu({ parsed, shareUrl: cleanUrl, httpClient: client, timeoutMs });
+      }
       if (parsed.provider === 'unknown') {
         return { ok: false, provider: 'unknown', status: 'unknown', alive: null, is_void: false, http_status: 0, reason: 'unsupported_provider' };
       }
@@ -430,12 +629,13 @@ export async function probeShareLinkMultiDisk(
   return run;
 }
 
-/** 批量测活（内置并发上限，防止打满上游限流） */
-export async function batchProbeShareLinks(links = [], { concurrency = 5, httpClient = null, timeoutMs = 6000 } = {}) {
+/** 批量测活（内置并发上限，防止打满上游限流；支持可选 onItemDone 实时进度回调） */
+export async function batchProbeShareLinks(links = [], { concurrency = 5, httpClient = null, timeoutMs = 6000, onItemDone = null } = {}) {
   const list = Array.isArray(links) ? links : [];
   const limit = Math.max(1, Math.min(12, Number(concurrency || 5)));
   const results = new Array(list.length);
   let cursor = 0;
+  let doneCount = 0;
 
   async function worker() {
     while (cursor < list.length) {
@@ -444,7 +644,16 @@ export async function batchProbeShareLinks(links = [], { concurrency = 5, httpCl
       const url = String(entry.shareUrl || entry.url || '').trim();
       const passcode = String(entry.passcode || entry.pwd || '').trim();
       const probed = await probeShareLinkMultiDisk(url, { passcode, httpClient, timeoutMs });
-      results[idx] = { url, passcode, ...probed };
+      const resItem = { url, passcode, ...probed };
+      results[idx] = resItem;
+      doneCount += 1;
+      if (typeof onItemDone === 'function') {
+        try {
+          onItemDone({ index: idx, doneCount, total: list.length, result: resItem });
+        } catch {
+          // 忽略进度回调异常，绝不阻断测活流程
+        }
+      }
     }
   }
 

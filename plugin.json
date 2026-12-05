@@ -1,7 +1,7 @@
 {
   "name": "heyang-pan-workbench",
   "displayName": "禾杨云盘工坊",
-  "version": "1.0.1",
+  "version": "1.1.0",
   "description": "禾杨云盘工坊 (Heyang CloudDrive Studio) — 多网盘聚合搜源、免登录测活、本地洗白加工上传、8+1 号池轮询换链、已有云盘文件一键建链入库与 SEP-1865 MCP Apps 可视化工作台。",
   "logo": "assets/icon.png",
   "author": {

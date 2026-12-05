@@ -22,7 +22,7 @@ import { buildMcpAppHtml } from './app-shell.mjs'
 
 export const SERVER_INFO = Object.freeze({
   name: 'heyang-pan-workbench',
-  version: '1.0.1',
+  version: '1.1.0',
   title: '禾杨云盘工坊 (Heyang CloudDrive Studio)',
 })
 

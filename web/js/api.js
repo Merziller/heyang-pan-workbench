@@ -183,7 +183,7 @@ export function asList(res, ...keys) {
  * @param {(status:'connecting'|'open'|'closed')=>void} onStatus
  */
 export function connectEvents(onEvent, onStatus) {
-  const TYPES = ['hello', 'topology.pulse', 'task.update', 'agent.event', 'hotfolder.detected', 'pool.quota', 'library.update', 'isolation.update', 'ping', 'heartbeat'];
+  const TYPES = ['hello', 'topology.pulse', 'task.update', 'agent.event', 'hotfolder.detected', 'pool.quota', 'library.update', 'isolation.update', 'discover.progress', 'ping', 'heartbeat'];
   let es = null;
   let retry = 0;
   let stopped = false;

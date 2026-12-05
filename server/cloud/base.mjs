@@ -33,13 +33,24 @@ export const BANNED_AD_OR_EXEC_EXTS = Object.freeze(
 export const CLOUD_AD_NAME_PATTERNS = [
   /更多(资源|资料|福利|课程|合集)/i,
   /(加微|微信群|扫码进群|公众号关注|防失联|最新地址|备用链接|永久地址|资源获取说明)/i,
-  /(免责声明|引流|代理加盟|兼职副业广告|推广说明|赞助说明)/i,
+  /(免责声明|引流群|推广引流|关注公众号引流|代理加盟|兼职副业广告|推广说明|赞助说明)/i,
   /^[-_【\[]*(福利|广告|必看|说明|声明|教程指引).*\.(html?|txt|png|jpe?g|gif|webp)$/i,
   /^广告.*\.(png|jpe?g|gif|webp|txt|html?)$/i,
 ];
 
 export const AD_TEXT_OR_IMAGE_EXTS = Object.freeze(
   new Set(['.html', '.htm', '.txt', '.jpg', '.jpeg', '.png', '.gif', '.webp', '.bmp'])
+);
+
+/** 明确属于正经课程/资料/归档/工程文件的后缀，绝不因文件名出现普通业务词被误判为广告 */
+export const SAFE_CONTENT_EXTS = Object.freeze(
+  new Set([
+    '.mp4', '.mkv', '.mov', '.avi', '.flv', '.wmv', '.webm', '.ts', '.m4v',
+    '.mp3', '.wav', '.flac', '.m4a', '.aac', '.ogg',
+    '.pdf', '.doc', '.docx', '.xls', '.xlsx', '.ppt', '.pptx', '.epub', '.mobi', '.md', '.csv', '.json',
+    '.zip', '.rar', '.7z', '.tar', '.gz', '.bz2', '.xz',
+    '.psd', '.ai', '.prproj', '.aep', '.xmind', '.fig', '.sketch',
+  ])
 );
 
 const TITLE_AD_NOISE_PATTERNS = [
@@ -183,6 +194,12 @@ export function isCloudAdFileName(fileName, extraPatterns = []) {
 
   if (!patterns.some((re) => re.test(name))) return false;
   if (AD_TEXT_OR_IMAGE_EXTS.has(ext)) return true;
+  // 正经音视频、PDF/Office 文档、压缩包、设计工程文件严禁因含“引流/福利/资源”等业务词汇被误杀
+  if (SAFE_CONTENT_EXTS.has(ext)) {
+    const base = ext ? name.slice(0, -ext.length) : name;
+    const stripped = cleanResourceTitle(base);
+    return stripped === '未命名资料包';
+  }
   const base = ext ? name.slice(0, -ext.length) : name;
   const stripped = cleanResourceTitle(base);
   return stripped === '未命名资料包' || patterns.some((re) => re.test(stripped));
@@ -381,8 +398,170 @@ export function readFileSlice(localPath, offset, length) {
   }
 }
 
+/** 提取 Set-Cookie 数组或响应中的 name=value 键值对（自动过滤 deleted/空值） */
+export function extractSetCookiePairs(resOrList) {
+  const list = Array.isArray(resOrList) ? resOrList : readSetCookies(resOrList);
+  const out = {};
+  for (const line of list) {
+    const first = String(line || '').split(';')[0];
+    const idx = first.indexOf('=');
+    if (idx <= 0) continue;
+    const k = first.slice(0, idx).trim();
+    const v = first.slice(idx + 1).trim();
+    if (k && v && v.toLowerCase() !== 'deleted') out[k] = v;
+  }
+  return out;
+}
+
+/** 从 headers 对象中按大小写不敏感读取并标准化保留键 */
+function cloneHeadersCaseInsensitive(headers = {}) {
+  const out = {};
+  for (const [k, v] of Object.entries(headers || {})) {
+    if (v !== undefined && v !== null && String(v) !== '') {
+      out[k] = String(v);
+    }
+  }
+  return out;
+}
+
+function getHeaderCI(headers, name) {
+  const target = String(name || '').toLowerCase();
+  for (const [k, v] of Object.entries(headers || {})) {
+    if (String(k).toLowerCase() === target) return String(v || '');
+  }
+  return '';
+}
+
+function setHeaderCI(headers, name, value) {
+  const target = String(name || '').toLowerCase();
+  for (const k of Object.keys(headers)) {
+    if (String(k).toLowerCase() === target) {
+      delete headers[k];
+    }
+  }
+  if (value !== undefined && value !== null && String(value) !== '') {
+    headers[name] = String(value);
+  }
+}
+
+function getRegistrableRootDomain(hostname = '') {
+  const h = String(hostname || '').trim().toLowerCase();
+  if (!h) return '';
+  if (h === 'localhost' || /^\d+\.\d+\.\d+\.\d+$/.test(h)) return h;
+  const parts = h.split('.').filter(Boolean);
+  if (parts.length <= 2) return h;
+  return parts.slice(-2).join('.');
+}
+
+const TRUSTED_NETDISK_REDIRECT_GROUPS = [
+  new Set(['quark.cn', 'uc.cn', 'ucweb.com', 'alicdn.com']),
+  new Set(['baidu.com', 'baidupcs.com', 'bdstatic.com']),
+  new Set(['alipan.com', 'aliyundrive.com', 'aliyuncs.com']),
+  new Set(['xunlei.com', 'sandai.net']),
+  new Set(['139.com', 'chinamobile.com', 'mcloud.139.com']),
+];
+
+function shouldKeepAuthHeadersOnRedirect(fromUrl, toUrl) {
+  try {
+    const a = new URL(fromUrl);
+    const b = new URL(toUrl);
+    const rootA = getRegistrableRootDomain(a.hostname);
+    const rootB = getRegistrableRootDomain(b.hostname);
+    if (!rootA || !rootB) return false;
+    if (rootA === rootB) return true;
+    for (const grp of TRUSTED_NETDISK_REDIRECT_GROUPS) {
+      if (grp.has(rootA) && grp.has(rootB)) return true;
+    }
+    return false;
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * 手动接管 301/302/303/307/308 重定向的通用直链拉取器：
+ * - 彻底解决 Node 原生 fetch 在跨子域重定向（如 pan.quark.cn → dl-pc.quark.cn、d.pcs.baidu.com → *.baidupcs.com）
+ *   自动剥离 Cookie / Referer / User-Agent 触发 HTTP 412 / HTTP 403 的顽疾；
+ * - 每一跳自动合并响应返回的 Set-Cookie（如夸克临时下载签名 __puus），并及时释放中间跳响应体防连接泄漏。
+ */
+export async function fetchWithManualRedirects(
+  url,
+  {
+    method = 'GET',
+    headers = {},
+    httpClient = defaultHttpClient,
+    timeoutMs = 300000,
+    signal = null,
+    maxRedirects = 8,
+    preserveHeadersOnRedirect = true,
+  } = {}
+) {
+  let currentUrl = String(url || '').trim();
+  const reqHeaders = cloneHeadersCaseInsensitive(headers);
+  let currentCookie = getHeaderCI(reqHeaders, 'cookie');
+  let curMethod = String(method || 'GET').toUpperCase();
+  const visited = new Set();
+
+  for (let hop = 0; hop <= maxRedirects; hop++) {
+    if (currentCookie) setHeaderCI(reqHeaders, 'Cookie', currentCookie);
+    const raw = await httpClient(currentUrl, {
+      method: curMethod,
+      headers: { ...reqHeaders },
+      redirect: 'manual',
+      timeoutMs,
+      signal: signal || undefined,
+    });
+    if (!raw || typeof raw !== 'object') {
+      return { raw, finalUrl: currentUrl, hops: hop, cookie: currentCookie };
+    }
+    const setPairs = extractSetCookiePairs(raw);
+    if (Object.keys(setPairs).length > 0) {
+      currentCookie = mergeCookieString(currentCookie, setPairs);
+    }
+
+    const status = Number(raw.status ?? (raw.ok ? 200 : 500));
+    const location = readHeader(raw, 'location').trim();
+    if ([301, 302, 303, 307, 308].includes(status) && location && hop < maxRedirects) {
+      let nextUrl = '';
+      try {
+        nextUrl = new URL(location, currentUrl).toString();
+      } catch {
+        return { raw, finalUrl: currentUrl, hops: hop, cookie: currentCookie };
+      }
+      if (!/^https?:\/\//i.test(nextUrl) || visited.has(nextUrl)) {
+        return { raw, finalUrl: currentUrl, hops: hop, cookie: currentCookie };
+      }
+      // 释放中间跳转响应流，防止连接挂起
+      if (raw.body && typeof raw.body.cancel === 'function') {
+        await raw.body.cancel().catch(() => {});
+      }
+      visited.add(currentUrl);
+      const keepAuth = preserveHeadersOnRedirect && shouldKeepAuthHeadersOnRedirect(currentUrl, nextUrl);
+      if (!keepAuth) {
+        // 跳转到非关联外域时主动清理 Cookie，避免凭据外泄
+        currentCookie = '';
+        for (const k of Object.keys(reqHeaders)) {
+          if (k.toLowerCase() === 'cookie' || k.toLowerCase() === 'authorization') {
+            delete reqHeaders[k];
+          }
+        }
+      }
+      if (status === 303 && curMethod !== 'HEAD') {
+        curMethod = 'GET';
+      }
+      currentUrl = nextUrl;
+      continue;
+    }
+
+    return { raw, finalUrl: currentUrl, hops: hop, cookie: currentCookie };
+  }
+
+  throw new Error(`直链重定向次数超过上限 (${maxRedirects})`);
+}
+
 /**
  * 通用流式直链下载器（纯 Node >=22.13 原生 fetch + fs.createWriteStream，零第三方依赖）：
+ * - 内部走 fetchWithManualRedirects 手动接管 301/302/307/308 重定向，完整保留 Cookie/Referer/UA 并合并 Set-Cookie；
  * - 支持真实 ReadableStream、Node stream 及单测 Mock Response；
  * - 实时回调 { downloadedBytes, totalBytes, percent, speedBps }；
  * - 下载失败或取消时自动清理半成品文件。
@@ -434,13 +613,14 @@ export async function streamDownloadToLocal({
   };
 
   try {
-    const raw = await httpClient(targetUrl, {
+    const reqHeaders = cloneHeadersCaseInsensitive(headers);
+    if (!getHeaderCI(reqHeaders, 'user-agent')) {
+      setHeaderCI(reqHeaders, 'User-Agent', DEFAULT_BROWSER_UA);
+    }
+    const { raw } = await fetchWithManualRedirects(targetUrl, {
       method: 'GET',
-      headers: {
-        'User-Agent': DEFAULT_BROWSER_UA,
-        ...headers,
-      },
-      redirect: 'follow',
+      headers: reqHeaders,
+      httpClient,
       timeoutMs: Math.max(5000, Number(timeoutMs || 300000)),
       signal: signal || undefined,
     });
@@ -579,9 +759,14 @@ export async function streamComputeSourceHashes({
   const startedAt = Date.now();
 
   try {
-    const raw = await httpClient(safeUrl, {
+    const reqHeaders = cloneHeadersCaseInsensitive(headers);
+    if (!getHeaderCI(reqHeaders, 'user-agent')) {
+      setHeaderCI(reqHeaders, 'User-Agent', DEFAULT_BROWSER_UA);
+    }
+    const { raw, finalUrl, cookie } = await fetchWithManualRedirects(safeUrl, {
       method: 'GET',
-      headers,
+      headers: reqHeaders,
+      httpClient,
       timeoutMs: Math.max(15000, Number(timeoutMs || 300000)),
       signal: signal || undefined,
     });
@@ -700,6 +885,8 @@ export async function streamComputeSourceHashes({
       sha256: fullSha256.digest('hex'),
       blockMd5List,
       acceptRanges,
+      finalUrl: finalUrl || safeUrl,
+      ...(cookie ? { resolvedCookie: cookie } : {}),
       speedBps: Math.round(totalBytes / elapsed),
       localDiskPeakBytes: 0,
     };
@@ -796,9 +983,10 @@ export function createRemoteChunkReader({
     while (seqPendingLen < count && !seqEof) {
       if (signal?.aborted) throw new Error('任务已取消');
       if (!seqReader) {
-        const raw = await httpClient(currentUrl, {
+        const { raw } = await fetchWithManualRedirects(currentUrl, {
           method: 'GET',
           headers: currentHeaders,
+          httpClient,
           timeoutMs: Math.max(30000, timeoutMs),
           signal: signal || undefined,
         });
@@ -905,12 +1093,13 @@ export function createRemoteChunkReader({
         }
       }
 
-      const raw = await httpClient(currentUrl, {
+      const { raw } = await fetchWithManualRedirects(currentUrl, {
         method: 'GET',
         headers: {
           ...currentHeaders,
           Range: `bytes=${start}-${end}`,
         },
+        httpClient,
         timeoutMs: Math.max(30000, timeoutMs),
         signal: signal || undefined,
       });
@@ -934,7 +1123,7 @@ export function createRemoteChunkReader({
         return popSequentialBytes(len);
       }
 
-      if ((status === 401 || status === 403 || status === 410) && attempt === 0 && typeof getFreshUrl === 'function') {
+      if ((status === 401 || status === 403 || status === 410 || status === 412) && attempt === 0 && typeof getFreshUrl === 'function') {
         const fresh = await getFreshUrl();
         if (fresh?.ok && fresh.download_url) {
           currentUrl = fresh.download_url;

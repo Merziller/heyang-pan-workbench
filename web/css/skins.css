@@ -838,3 +838,317 @@ button.rc-title:hover, button.row-title:hover { color: var(--accent); }
 :root[data-skin="prism"] .promo-copy-head {
   background: linear-gradient(120deg, color-mix(in srgb, var(--accent-2) 16%, transparent), color-mix(in srgb, var(--accent) 14%, transparent));
 }
+
+/* =====================================================================
+   01 搜盘换链 · 雷达扫频进度面板 · 三皮肤 × 明暗 6 形态深度视觉适配
+   ===================================================================== */
+
+/* --- 皮肤 A · 轨道云港 Orbital（暗境：深空青绿激光 / 明境：冰白淡青航电） --- */
+:root[data-skin="orbital"][data-theme="dark"] .discover-radar-panel {
+  background:
+    radial-gradient(520px 260px at 14% 50%, rgba(0, 229, 255, .1), transparent 70%),
+    linear-gradient(rgba(120, 190, 230, .04) 1px, transparent 1px) 0 0 / 24px 24px,
+    linear-gradient(90deg, rgba(120, 190, 230, .04) 1px, transparent 1px) 0 0 / 24px 24px,
+    var(--surface);
+  border-color: rgba(0, 229, 255, .36);
+  box-shadow: 0 0 0 1px rgba(0, 229, 255, .14), 0 18px 44px rgba(0, 0, 0, .42);
+}
+:root[data-skin="orbital"][data-theme="dark"] .radar-scope {
+  background: radial-gradient(circle at 50% 50%, rgba(0, 229, 255, .15) 0%, #030911 72%);
+  border-color: rgba(0, 229, 255, .56);
+  box-shadow: inset 0 0 32px rgba(0, 229, 255, .18), 0 0 26px rgba(0, 229, 255, .2);
+}
+:root[data-skin="orbital"][data-theme="dark"] .radar-progress-fill {
+  background: linear-gradient(90deg, #00E5FF, #10F29A);
+  box-shadow: 0 0 12px rgba(0, 229, 255, .45);
+}
+
+:root[data-skin="orbital"][data-theme="light"] .discover-radar-panel {
+  background:
+    radial-gradient(520px 260px at 14% 50%, rgba(0, 102, 255, .07), transparent 72%),
+    linear-gradient(rgba(20, 60, 110, .045) 1px, transparent 1px) 0 0 / 22px 22px,
+    linear-gradient(90deg, rgba(20, 60, 110, .045) 1px, transparent 1px) 0 0 / 22px 22px,
+    linear-gradient(180deg, #FFFFFF, #F4F9FE);
+  border-color: rgba(0, 102, 255, .34);
+  box-shadow: 0 1px 0 #fff inset, 0 10px 28px rgba(16, 40, 70, .08);
+}
+:root[data-skin="orbital"][data-theme="light"] .radar-scope {
+  background: radial-gradient(circle at 50% 50%, rgba(0, 168, 112, .12) 0%, #E7F2FC 74%);
+  border-color: rgba(0, 102, 255, .48);
+  box-shadow: inset 0 0 22px rgba(0, 102, 255, .12), 0 4px 16px rgba(0, 102, 255, .1);
+}
+:root[data-skin="orbital"][data-theme="light"] .radar-found-num {
+  text-shadow: none;
+}
+:root[data-skin="orbital"][data-theme="light"] .radar-progress-track {
+  background: rgba(20, 50, 90, .1);
+}
+:root[data-skin="orbital"][data-theme="light"] .radar-progress-fill {
+  background: linear-gradient(90deg, #0066FF, #00A870);
+}
+
+/* --- 皮肤 B · 天工物流枢 Depot（工业切角 + 赤橙/朱红机械刻度 + 工程斜纹推进条） --- */
+:root[data-skin="depot"] .discover-radar-panel {
+  border-radius: 2px;
+  border-width: 1px;
+  border-color: var(--line-2);
+}
+:root[data-skin="depot"] .radar-phase-pill,
+:root[data-skin="depot"] .radar-metric-pill,
+:root[data-skin="depot"] .radar-src-chip,
+:root[data-skin="depot"] .radar-latest,
+:root[data-skin="depot"] .radar-latest-tag,
+:root[data-skin="depot"] .radar-progress-track,
+:root[data-skin="depot"] .radar-progress-fill {
+  border-radius: 1px;
+}
+:root[data-skin="depot"] .radar-live-dot,
+:root[data-skin="depot"] .radar-src-dot,
+:root[data-skin="depot"] .radar-blip {
+  border-radius: 0;
+}
+:root[data-skin="depot"] .radar-phase-pill {
+  font-family: var(--font-display);
+  letter-spacing: .06em;
+  text-transform: uppercase;
+  box-shadow: none;
+}
+:root[data-skin="depot"] .radar-progress-track {
+  height: 11px;
+  border: 1px solid var(--line);
+}
+:root[data-skin="depot"] .radar-progress-fill {
+  background:
+    repeating-linear-gradient(
+      -55deg,
+      rgba(255, 255, 255, .24) 0 8px,
+      transparent 8px 16px
+    ),
+    var(--accent);
+}
+:root[data-skin="depot"][data-theme="dark"] .discover-radar-panel {
+  background:
+    repeating-linear-gradient(135deg, rgba(255, 90, 31, .03) 0 2px, transparent 2px 8px),
+    #181B1F;
+  box-shadow: 0 0 0 1px #FF5A1F, 0 14px 36px rgba(0, 0, 0, .48);
+}
+:root[data-skin="depot"][data-theme="dark"] .radar-scope {
+  background: radial-gradient(circle at 50% 50%, rgba(255, 90, 31, .16) 0%, #0C0E10 74%);
+  border: 2px solid #FF5A1F;
+  box-shadow: inset 0 0 24px rgba(255, 90, 31, .2);
+}
+:root[data-skin="depot"][data-theme="dark"] .radar-blip {
+  background: #FFC21A;
+  box-shadow: 0 0 0 2px rgba(255, 194, 26, .28), 0 0 10px rgba(255, 194, 26, .8);
+}
+:root[data-skin="depot"][data-theme="light"] .discover-radar-panel {
+  background:
+    repeating-linear-gradient(135deg, rgba(224, 58, 27, .03) 0 2px, transparent 2px 8px),
+    #FBF9F4;
+  border-color: #141414;
+  box-shadow: 0 0 0 1px #141414, 6px 6px 0 rgba(20, 20, 20, .08);
+}
+:root[data-skin="depot"][data-theme="light"] .radar-scope {
+  background: radial-gradient(circle at 50% 50%, rgba(224, 58, 27, .12) 0%, #EFEBE2 76%);
+  border: 2px solid #E03A1B;
+  box-shadow: inset 0 0 18px rgba(224, 58, 27, .12);
+}
+:root[data-skin="depot"][data-theme="light"] .radar-ring,
+:root[data-skin="depot"][data-theme="light"] .radar-axis {
+  stroke: rgba(20, 20, 20, .24);
+}
+:root[data-skin="depot"][data-theme="light"] .radar-ring.outer,
+:root[data-skin="depot"][data-theme="light"] .radar-tick.major {
+  stroke: #E03A1B;
+}
+:root[data-skin="depot"][data-theme="light"] .radar-blip {
+  background: #E03A1B;
+  box-shadow: 0 0 0 2px rgba(224, 58, 27, .25);
+}
+:root[data-skin="depot"][data-theme="light"] .radar-found-num {
+  text-shadow: none;
+}
+
+/* --- 皮肤 C · 琉璃星图 Prism（空间磨砂玻璃 + 霓虹紫青星轨扫描环 + 极光渐变） --- */
+:root[data-skin="prism"] .discover-radar-panel {
+  border-radius: var(--radius-lg);
+  backdrop-filter: blur(22px) saturate(1.4);
+  -webkit-backdrop-filter: blur(22px) saturate(1.4);
+}
+:root[data-skin="prism"] .radar-progress-fill {
+  background: linear-gradient(90deg, var(--accent), var(--accent-2), var(--cv-3));
+}
+:root[data-skin="prism"][data-theme="dark"] .discover-radar-panel {
+  background:
+    radial-gradient(480px 260px at 14% 50%, rgba(155, 123, 255, .22), transparent 72%),
+    radial-gradient(420px 220px at 88% 20%, rgba(92, 225, 230, .14), transparent 70%),
+    rgba(20, 21, 43, .78);
+  border-color: rgba(155, 123, 255, .48);
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, .12), 0 18px 48px rgba(10, 8, 30, .52);
+}
+:root[data-skin="prism"][data-theme="dark"] .radar-scope {
+  background: radial-gradient(circle at 50% 50%, rgba(155, 123, 255, .24) 0%, rgba(12, 13, 34, .92) 72%);
+  border-color: rgba(92, 225, 230, .55);
+  box-shadow: inset 0 0 30px rgba(155, 123, 255, .28), 0 0 28px rgba(155, 123, 255, .24);
+}
+:root[data-skin="prism"][data-theme="dark"] .radar-sweep {
+  background: conic-gradient(
+    from 0deg,
+    rgba(92, 225, 230, .52) 0deg,
+    rgba(155, 123, 255, .3) 42deg,
+    rgba(255, 138, 208, .08) 84deg,
+    transparent 104deg,
+    transparent 360deg
+  );
+}
+:root[data-skin="prism"][data-theme="dark"] .radar-phase-pill {
+  background: linear-gradient(120deg, #9B7BFF, #5CE1E6);
+  color: #08091A;
+}
+:root[data-skin="prism"][data-theme="dark"] .radar-found-num {
+  background: linear-gradient(120deg, #5CE1E6, #C4B0FF);
+  -webkit-background-clip: text;
+  background-clip: text;
+  color: transparent;
+  text-shadow: none;
+}
+
+:root[data-skin="prism"][data-theme="light"] .discover-radar-panel {
+  background:
+    radial-gradient(480px 260px at 14% 50%, rgba(110, 86, 230, .12), transparent 72%),
+    radial-gradient(420px 220px at 88% 20%, rgba(15, 165, 176, .12), transparent 70%),
+    rgba(255, 255, 255, .82);
+  border-color: rgba(110, 86, 230, .38);
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, .95), 0 16px 40px rgba(70, 80, 160, .12);
+}
+:root[data-skin="prism"][data-theme="light"] .radar-scope {
+  background: radial-gradient(circle at 50% 50%, rgba(110, 86, 230, .14) 0%, rgba(242, 245, 255, .96) 74%);
+  border-color: rgba(110, 86, 230, .48);
+  box-shadow: inset 0 0 22px rgba(15, 165, 176, .16), 0 6px 20px rgba(110, 86, 230, .14);
+}
+:root[data-skin="prism"][data-theme="light"] .radar-sweep {
+  background: conic-gradient(
+    from 0deg,
+    rgba(110, 86, 230, .4) 0deg,
+    rgba(15, 165, 176, .24) 42deg,
+    rgba(224, 100, 168, .08) 82deg,
+    transparent 102deg,
+    transparent 360deg
+  );
+}
+:root[data-skin="prism"][data-theme="light"] .radar-phase-pill {
+  background: linear-gradient(120deg, #6E56E6, #0FA5B0);
+  color: #FFFFFF;
+}
+:root[data-skin="prism"][data-theme="light"] .radar-found-num {
+  background: linear-gradient(120deg, #6E56E6, #0FA5B0);
+  -webkit-background-clip: text;
+  background-clip: text;
+  color: transparent;
+  text-shadow: none;
+}
+:root[data-skin="prism"][data-theme="light"] .radar-progress-track {
+  background: rgba(80, 90, 160, .12);
+}
+
+/* =====================================================================
+   02 上传加工双栏对称组件 + 01 搜盘体积/时间标签 · 三皮肤 × 明暗 6 形态适配
+   ===================================================================== */
+
+/* --- 皮肤 A · 轨道云港 Orbital --- */
+:root[data-skin="orbital"][data-theme="dark"] .ingest-standby-panel {
+  border-color: rgba(0, 229, 255, .24);
+  background: linear-gradient(180deg, rgba(16, 30, 47, .92), rgba(11, 21, 34, .84));
+}
+:root[data-skin="orbital"][data-theme="dark"] .ingest-flow-step {
+  border-color: rgba(120, 190, 230, .16);
+  background: rgba(6, 15, 26, .62);
+}
+:root[data-skin="orbital"][data-theme="dark"] .share-size-badge.is-size {
+  color: #10F29A;
+  border-color: rgba(16, 242, 154, .38);
+  background: rgba(16, 242, 154, .11);
+}
+:root[data-skin="orbital"][data-theme="dark"] .share-size-badge.is-size .ico {
+  color: #10F29A;
+}
+:root[data-skin="orbital"][data-theme="light"] .ingest-flow-step {
+  background: #F4F9FE;
+  border-color: rgba(20, 50, 90, .12);
+}
+:root[data-skin="orbital"][data-theme="light"] .share-size-badge.is-size {
+  color: #0066FF;
+  border-color: rgba(0, 102, 255, .32);
+  background: rgba(0, 102, 255, .08);
+}
+
+/* --- 皮肤 B · 天工物流枢 Depot --- */
+:root[data-skin="depot"] .ingest-flow-step,
+:root[data-skin="depot"] .ifs-ico,
+:root[data-skin="depot"] .ingest-hot-dir-row,
+:root[data-skin="depot"] .share-size-badge.is-size,
+:root[data-skin="depot"] .result-date-tag {
+  border-radius: 1px;
+}
+:root[data-skin="depot"] .ifs-no {
+  font-family: var(--font-display);
+  letter-spacing: .04em;
+}
+:root[data-skin="depot"][data-theme="dark"] .ingest-flow-step {
+  background: #14171A;
+  border-color: #2A2F35;
+}
+:root[data-skin="depot"][data-theme="dark"] .share-size-badge.is-size {
+  color: #FFC21A;
+  border-color: rgba(255, 194, 26, .42);
+  background: rgba(255, 194, 26, .11);
+}
+:root[data-skin="depot"][data-theme="dark"] .share-size-badge.is-size .ico {
+  color: #FFC21A;
+}
+:root[data-skin="depot"][data-theme="light"] .ingest-flow-step {
+  background: #EFEBE2;
+  border-color: #CFC8BA;
+}
+:root[data-skin="depot"][data-theme="light"] .share-size-badge.is-size {
+  color: #B82E12;
+  border-color: rgba(224, 58, 27, .38);
+  background: rgba(224, 58, 27, .09);
+}
+:root[data-skin="depot"][data-theme="light"] .share-size-badge.is-size .ico {
+  color: #E03A1B;
+}
+
+/* --- 皮肤 C · 琉璃星图 Prism --- */
+:root[data-skin="prism"] .ingest-standby-panel,
+:root[data-skin="prism"] .ingest-hot-summary,
+:root[data-skin="prism"] .ingest-opts-panel,
+:root[data-skin="prism"] .ingest-targets-panel,
+:root[data-skin="prism"] .ingest-source-panel {
+  backdrop-filter: blur(20px) saturate(1.35);
+  -webkit-backdrop-filter: blur(20px) saturate(1.35);
+}
+:root[data-skin="prism"] .ingest-flow-step {
+  border-radius: 12px;
+}
+:root[data-skin="prism"] .ifs-ico {
+  border-radius: 9px;
+  background: linear-gradient(135deg, var(--accent-soft), var(--accent-2-soft));
+}
+:root[data-skin="prism"][data-theme="dark"] .share-size-badge.is-size {
+  color: #5CE1E6;
+  border-color: rgba(92, 225, 230, .42);
+  background: rgba(92, 225, 230, .12);
+}
+:root[data-skin="prism"][data-theme="dark"] .share-size-badge.is-size .ico {
+  color: #5CE1E6;
+}
+:root[data-skin="prism"][data-theme="light"] .ingest-flow-step {
+  background: rgba(255, 255, 255, .78);
+  border-color: rgba(80, 90, 160, .14);
+}
+:root[data-skin="prism"][data-theme="light"] .share-size-badge.is-size {
+  color: #6E56E6;
+  border-color: rgba(110, 86, 230, .34);
+  background: rgba(110, 86, 230, .09);
+}

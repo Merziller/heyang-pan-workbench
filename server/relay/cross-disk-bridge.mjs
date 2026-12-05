@@ -669,7 +669,13 @@ export class CrossDiskBridgeEngine {
             report({ progress: 26, stage: 'bridge_checking_quota', speedBps: 0 });
             const listArg =
               srcProvider === 'baidu'
-                ? { dir: tempDirRes?.dir || `/${cloudTempRelDir}`, savedPaths: transferRes.saved_paths || [], savedFids: transferRes.saved_fids || [], cleanAds }
+                ? {
+                    dir: tempDirRes?.dir || `/${cloudTempRelDir}`,
+                    savedPaths: transferRes.saved_paths || [],
+                    savedFids: transferRes.saved_fids || [],
+                    savedFidsInferred: Boolean(transferRes.saved_fids_inferred),
+                    cleanAds,
+                  }
                 : srcProvider === 'xunlei'
                   ? { parentId: tempDirRes?.id || tempDirRes?.fid || '', savedFids: transferRes.saved_fids || [], cleanAds }
                   : srcProvider === 'aliyun' || srcProvider === 'caiyun'
@@ -920,6 +926,8 @@ export class CrossDiskBridgeEngine {
                 if (zeroDiskTargets.length > 0) {
                   let dlInfo = null;
                   let hashRes = null;
+                  let activeDownloadUrl = '';
+                  let activeDownloadHeaders = {};
                   try {
                     dlInfo = await srcClient.getDownloadUrl(fidParam);
                     if (dlInfo?.ok && dlInfo.download_url) {
@@ -942,32 +950,79 @@ export class CrossDiskBridgeEngine {
                         label: `零落盘内存特征计算 · ${safeFileName}`,
                       });
 
-                      hashRes = await streamComputeSourceHashes({
-                        url: dlInfo.download_url,
-                        headers: dlInfo.headers || {},
-                        httpClient: srcClient.httpClient,
-                        blockSize: 4 * 1024 * 1024,
-                        provider: srcProvider,
-                        onProgress: (p) => {
-                          const speedBps = Number(p.speedBps || 0);
-                          const pct = Math.min(92, fileBasePct + Math.round(((p.percent || 0) / 100) * fileSpanPct * 0.35));
-                          report({ progress: pct, stage: `bridge_zero_disk_hash_${srcProvider}`, speedBps });
-                          this._emitPulse({
-                            type: 'bridge_zero_disk_hash',
-                            fromProvider: srcProvider,
-                            toProvider: zeroDiskTargets[0].provider,
+                      const hashProgressCb = (p) => {
+                        const speedBps = Number(p.speedBps || 0);
+                        const pct = Math.min(92, fileBasePct + Math.round(((p.percent || 0) / 100) * fileSpanPct * 0.35));
+                        report({ progress: pct, stage: `bridge_zero_disk_hash_${srcProvider}`, speedBps });
+                        this._emitPulse({
+                          type: 'bridge_zero_disk_hash',
+                          fromProvider: srcProvider,
+                          toProvider: zeroDiskTargets[0].provider,
+                          provider: srcProvider,
+                          providers: [srcProvider, ...zeroDiskTargets.map((s) => s.provider)],
+                          stage: 3,
+                          transferMode: 'zero_disk_stream',
+                          localDiskPeakBytes: 0,
+                          speedBps,
+                          bytesPerSec: speedBps,
+                          progress: pct,
+                          label: `零落盘流式校验 ${srcMeta.name}（0 B 落盘）`,
+                        });
+                      };
+
+                      const streamCandidates = [
+                        { url: dlInfo.download_url, headers: dlInfo.headers || {} },
+                        ...(Array.isArray(dlInfo.fallback_urls)
+                          ? dlInfo.fallback_urls.map((fb) => ({ url: fb.url, headers: fb.headers || dlInfo.headers || {} }))
+                          : []),
+                      ];
+
+                      for (let ci = 0; ci < streamCandidates.length; ci++) {
+                        const cand = streamCandidates[ci];
+                        hashRes = await streamComputeSourceHashes({
+                          url: cand.url,
+                          headers: cand.headers,
+                          httpClient: srcClient.httpClient,
+                          blockSize: 4 * 1024 * 1024,
+                          provider: srcProvider,
+                          onProgress: hashProgressCb,
+                        });
+                        if (hashRes?.ok) {
+                          activeDownloadUrl = cand.url;
+                          activeDownloadHeaders = {
+                            ...cand.headers,
+                            ...(hashRes.resolvedCookie ? { Cookie: hashRes.resolvedCookie } : {}),
+                          };
+                          break;
+                        }
+                        if (![401, 403, 410, 412].includes(Number(hashRes?.http_status || 0))) {
+                          break;
+                        }
+                      }
+
+                      // 若仍命中 412 / 403（如夸克临时签名 Cookie 失效或百度会话需刷新），主动刷新直链与 Cookie 重试一次 Pass 1
+                      if (!hashRes?.ok && [401, 403, 412].includes(Number(hashRes?.http_status || 0))) {
+                        const freshDl = await srcClient.getDownloadUrl(fidParam, { retryAttempt: 1, refreshSession: true }).catch(() => null);
+                        if (freshDl?.ok && freshDl.download_url) {
+                          const retryHash = await streamComputeSourceHashes({
+                            url: freshDl.download_url,
+                            headers: freshDl.headers || {},
+                            httpClient: srcClient.httpClient,
+                            blockSize: 4 * 1024 * 1024,
                             provider: srcProvider,
-                            providers: [srcProvider, ...zeroDiskTargets.map((s) => s.provider)],
-                            stage: 3,
-                            transferMode: 'zero_disk_stream',
-                            localDiskPeakBytes: 0,
-                            speedBps,
-                            bytesPerSec: speedBps,
-                            progress: pct,
-                            label: `零落盘流式校验 ${srcMeta.name}（0 B 落盘）`,
+                            onProgress: hashProgressCb,
                           });
-                        },
-                      });
+                          hashRes = retryHash;
+                          if (retryHash?.ok) {
+                            dlInfo = freshDl;
+                            activeDownloadUrl = freshDl.download_url;
+                            activeDownloadHeaders = {
+                              ...(freshDl.headers || {}),
+                              ...(retryHash.resolvedCookie ? { Cookie: retryHash.resolvedCookie } : {}),
+                            };
+                          }
+                        }
+                      }
                     }
                   } catch (err) {
                     hashRes = { ok: false, code: 'STREAM_HASH_ERROR', message: sanitizeDiagnosticMessage(err?.message || err) };
@@ -999,9 +1054,9 @@ export class CrossDiskBridgeEngine {
                       }
 
                       const reader = createRemoteChunkReader({
-                        initialUrl: dlInfo.download_url,
-                        headers: dlInfo.headers || {},
-                        getFreshUrl: () => srcClient.getDownloadUrl(fidParam),
+                        initialUrl: activeDownloadUrl || dlInfo.download_url,
+                        headers: Object.keys(activeDownloadHeaders).length > 0 ? activeDownloadHeaders : dlInfo.headers || {},
+                        getFreshUrl: () => srcClient.getDownloadUrl(fidParam, { retryAttempt: 1, refreshSession: true }),
                         totalSize: effSize,
                         httpClient: srcClient.httpClient,
                       });
