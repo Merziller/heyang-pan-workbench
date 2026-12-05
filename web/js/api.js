@@ -113,7 +113,10 @@ export async function api(path, opts = {}) {
   }
   const ctrl = new AbortController();
   const timer = timeout > 0 ? setTimeout(() => ctrl.abort(new DOMException('请求超时', 'TimeoutError')), timeout) : null;
-  if (signal) signal.addEventListener('abort', () => ctrl.abort(signal.reason), { once: true });
+  if (signal) {
+    if (signal.aborted) ctrl.abort(signal.reason);
+    else signal.addEventListener('abort', () => ctrl.abort(signal.reason), { once: true });
+  }
   let res;
   try {
     res = await fetch(buildUrl(path, query), { method, headers, body: payload, signal: ctrl.signal, credentials: 'same-origin' });
@@ -161,6 +164,41 @@ export const browserLoginApi = {
 
 /** 分享链接目录树精准浏览（供 Tab 1 搜盘选文件转存） */
 export const inspectShareApi = (payload) => post('/discover/inspect-share', payload, { timeout: 45000 });
+
+/** 在线网盘目录大小批量异步统计（供 Tab 5 云盘管理「大小」列） */
+export const folderSizesApi = (payload, opts = {}) => post('/files/folder-sizes', payload, { timeout: 45000, allowFail: true, ...opts });
+
+/** 在线网盘全盘/目录深度模糊搜索（对接 GET /api/files/search） */
+export const searchCloudFilesApi = ({ accountId, query, dirId, dirPath, limit = 100 } = {}, opts = {}) =>
+  get('/files/search', { accountId, query, dirId, dirPath, limit }, { timeout: 45000, allowFail: true, ...opts });
+
+/** 资料库批量全层递归刷新内层子作品索引（对接 POST /api/library/refresh-all-index） */
+export const refreshAllLibraryIndexApi = ({ syncPushTargets = true, onlyEmpty = false } = {}, opts = {}) =>
+  post('/library/refresh-all-index', { syncPushTargets: Boolean(syncPushTargets), onlyEmpty: Boolean(onlyEmpty) }, { timeout: 300000, allowFail: true, ...opts });
+
+/** 智能跨盘双模缓存策略配置（对接 GET/PUT /api/settings/bridge，自动兼容 /api/settings） */
+export const bridgeSettingsApi = {
+  async get() {
+    try {
+      return await get('/settings/bridge', undefined, { timeout: 10000 });
+    } catch (err) {
+      if (err && (err.status === 404 || err.status === 405)) {
+        return get('/settings', undefined, { timeout: 10000 });
+      }
+      throw err;
+    }
+  },
+  async put(payload) {
+    try {
+      return await put('/settings/bridge', payload, { timeout: 15000 });
+    } catch (err) {
+      if (err && (err.status === 404 || err.status === 405)) {
+        return put('/settings', payload, { timeout: 15000 });
+      }
+      throw err;
+    }
+  },
+};
 
 /** 从多种返回结构中取出数组 */
 export function asList(res, ...keys) {

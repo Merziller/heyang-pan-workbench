@@ -15,7 +15,12 @@ import path from 'node:path';
 import zlib from 'node:zlib';
 import { execFile, spawn } from 'node:child_process';
 import { promisify } from 'node:util';
+import { fileURLToPath } from 'node:url';
 import { isCloudAdFileName, sanitizeDiagnosticMessage } from '../cloud/base.mjs';
+
+const __filename = fileURLToPath(import.meta.url);
+const __dirname = path.dirname(__filename);
+const REPO_ROOT = path.resolve(__dirname, '..', '..');
 
 const execFileAsync = promisify(execFile);
 
@@ -914,15 +919,64 @@ export function createZipArchive({ sourcePath, outputZipPath = '', excludeAdFile
   };
 }
 
-/** 自动 PATH 探测 FFmpeg / FFprobe（绝不硬编码本机路径） */
-export async function detectFfmpegTools({ execFileFn = execFileAsync } = {}) {
-  const probeBin = async (envVar, defaultNames) => {
-    const candidates = [];
-    if (process.env[envVar]) candidates.push(String(process.env[envVar]).trim());
-    candidates.push(...defaultNames);
+/** 自动探测 FFmpeg / FFprobe（优先环境变量 > 随包 bin/ > data/bin/ > deps-paths.json > 系统 PATH > 常见通用位置，绝不硬编码个人路径） */
+export async function detectFfmpegTools({ execFileFn = execFileAsync, rootDir = REPO_ROOT, dataDir = '' } = {}) {
+  const isWin = process.platform === 'win32';
+  const ext = isWin ? '.exe' : '';
+  const resolvedRoot = path.resolve(rootDir || REPO_ROOT);
+  const resolvedData = dataDir ? path.resolve(dataDir) : path.join(resolvedRoot, 'data');
 
-    for (const bin of candidates) {
+  let savedPaths = {};
+  try {
+    const cfgPath = path.join(resolvedData, 'deps-paths.json');
+    if (fs.existsSync(cfgPath)) {
+      const parsed = JSON.parse(fs.readFileSync(cfgPath, 'utf8'));
+      if (parsed && typeof parsed === 'object') savedPaths = parsed;
+    }
+  } catch {}
+
+  const probeBin = async (toolKey, envVar, defaultNames) => {
+    const candidates = [];
+    const envVal = String(process.env[envVar] || '').trim();
+    if (envVal) candidates.push({ bin: envVal, source: 'env' });
+
+    const bundledPath = path.join(resolvedRoot, 'bin', `${toolKey}${ext}`);
+    if (fs.existsSync(bundledPath)) candidates.push({ bin: bundledPath, source: 'bundled' });
+
+    const privatePath = path.join(resolvedData, 'bin', `${toolKey}${ext}`);
+    if (fs.existsSync(privatePath)) candidates.push({ bin: privatePath, source: 'private' });
+
+    const savedVal = String(savedPaths[toolKey] || '').trim();
+    if (savedVal && fs.existsSync(savedVal)) candidates.push({ bin: savedVal, source: 'saved' });
+
+    for (const name of defaultNames) {
+      candidates.push({ bin: name, source: 'path' });
+    }
+
+    const home = os.homedir();
+    const commonDirs = isWin
+      ? [
+          path.join(home, '.local', 'bin'),
+          path.join(home, 'scoop', 'shims'),
+          path.join(process.env.LOCALAPPDATA || path.join(home, 'AppData', 'Local'), 'Programs', 'ffmpeg', 'bin'),
+          path.join(process.env.ProgramFiles || 'C:\\Program Files', 'ffmpeg', 'bin'),
+          'C:\\ffmpeg\\bin',
+          'D:\\video_tools\\ffmpeg',
+        ]
+      : ['/opt/homebrew/bin', '/usr/local/bin', path.join(home, '.local', 'bin')];
+
+    for (const dir of commonDirs) {
+      const candidate = path.join(dir, `${toolKey}${ext}`);
+      if (fs.existsSync(candidate)) candidates.push({ bin: candidate, source: 'common' });
+    }
+
+    const seen = new Set();
+    for (const item of candidates) {
+      const bin = item.bin;
       if (!bin) continue;
+      const key = isWin ? bin.toLowerCase() : bin;
+      if (seen.has(key)) continue;
+      seen.add(key);
       try {
         const { stdout } = await execFileFn(bin, ['-version'], {
           shell: false,
@@ -931,17 +985,23 @@ export async function detectFfmpegTools({ execFileFn = execFileAsync } = {}) {
         });
         const firstLine = String(stdout || '').split(/\r?\n/)[0] || '';
         const verMatch = /version\s+([^\s]+)/i.exec(firstLine);
-        return { installed: true, binary: bin, version: verMatch ? verMatch[1] : firstLine.trim() };
+        return {
+          installed: true,
+          binary: bin,
+          binaryPath: bin,
+          version: verMatch ? verMatch[1] : firstLine.trim(),
+          source: item.source,
+        };
       } catch {
         // try next
       }
     }
-    return { installed: false, binary: '', version: '' };
+    return { installed: false, binary: '', binaryPath: '', version: '', source: '' };
   };
 
   const [ffmpeg, ffprobe] = await Promise.all([
-    probeBin('FFMPEG_BIN', process.platform === 'win32' ? ['ffmpeg.exe', 'ffmpeg'] : ['ffmpeg']),
-    probeBin('FFPROBE_BIN', process.platform === 'win32' ? ['ffprobe.exe', 'ffprobe'] : ['ffprobe']),
+    probeBin('ffmpeg', 'FFMPEG_BIN', isWin ? ['ffmpeg.exe', 'ffmpeg'] : ['ffmpeg']),
+    probeBin('ffprobe', 'FFPROBE_BIN', isWin ? ['ffprobe.exe', 'ffprobe'] : ['ffprobe']),
   ]);
 
   return {
@@ -950,7 +1010,7 @@ export async function detectFfmpegTools({ execFileFn = execFileAsync } = {}) {
     ready: ffmpeg.installed,
     installHint: ffmpeg.installed
       ? ''
-      : '未在 PATH 中检测到 ffmpeg。如需多集视频无损合成或转码，请安装 FFmpeg 并加入系统 PATH（或设置 FFMPEG_BIN / FFPROBE_BIN）。',
+      : '未检测到 ffmpeg。可运行 npm run setup-deps（或 node scripts/bootstrap-deps.mjs --install）一键自动安装便携版 FFmpeg，或手动加入系统 PATH。',
   };
 }
 

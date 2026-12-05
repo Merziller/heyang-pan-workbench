@@ -1,13 +1,15 @@
 /**
  * 工作舱 03 · 多盘资料库 & 推广分发（SyncPan 风格）
  */
-import { get, post, patch, del, asList } from '../api.js';
+import { get, post, patch, del, asList, refreshAllLibraryIndexApi } from '../api.js';
 import { icon } from '../icons.js';
 import { esc, delegate, toast, toastError, busy, panTag, empty, checkbox, copyText, openModal, confirmDialog, debounce, badge, formData } from '../ui.js';
-import { CATEGORIES, FILTER_PANS, catInfo, panInfo, panId, pick, linkStatus, fmtRel } from '../domain.js';
+import { CATEGORIES, FILTER_PANS, catInfo, panInfo, panId, pick, linkStatus, fmtRel, fmtBytes } from '../domain.js';
 import { persist } from '../store.js';
 import { openPromoStudioModal, mountAutopostPane } from '../promo-studio.js';
 import { triggerExternalPush } from '../push-targets.js';
+
+const TEN_GB_BYTES = 10 * 1024 ** 3;
 
 const mem = {
   subtab: 'library',
@@ -19,6 +21,7 @@ const mem = {
   items: [],
   total: 0,
   selected: new Set(),
+  expandedSubItems: new Set(),
   loaded: false,
 };
 
@@ -67,12 +70,30 @@ function normItem(x) {
   const sourceDeletedLinks = deadLinks.filter((l) => l.sourceDeleted);
   const allLinksDead = links.length > 0 && savedNoShareLinks.length === 0 && dead === links.length;
   const aliasesRaw = pick(x, 'aliases', 'alias');
+  const subItemsRaw = pick(x, 'subItems', 'sub_items');
+  const subItems = Array.isArray(subItemsRaw)
+    ? subItemsRaw.map((s) => String(s || '').trim()).filter(Boolean)
+    : [];
+  const sizeBytes = Math.max(0, Number(pick(x, 'sizeBytes', 'size_bytes') || 0));
+  const rawSizeText = String(pick(x, 'sizeText', 'size_text') || '').trim();
+  const sizeText = rawSizeText || (sizeBytes > 0 ? fmtBytes(sizeBytes) : '');
+  const subItemsCount = Number(pick(x, 'subItemsCount', 'collectionCount') ?? subItems.length);
+  const matchedSubItem = String(pick(x, 'matchedSubItem', 'matched_sub_item') || '').trim();
+  const isCollectionMatch = Boolean(pick(x, 'isCollectionMatch', 'is_collection_match'));
   return {
     raw: x,
     id: String(x.id),
     title: String(pick(x, 'title', 'name') || '未命名资料'),
     category: pick(x, 'category') || 'other',
     aliases: Array.isArray(aliasesRaw) ? aliasesRaw : aliasesRaw ? String(aliasesRaw).split(/[,，、]/).map((s) => s.trim()).filter(Boolean) : [],
+    subItems,
+    subItemsCount,
+    collectionCount: subItemsCount,
+    sizeBytes,
+    sizeText,
+    isHighConvertCollection: sizeBytes >= TEN_GB_BYTES,
+    matchedSubItem,
+    isCollectionMatch,
     tags: Array.isArray(x.tags) ? x.tags : [],
     links,
     dead,
@@ -102,6 +123,8 @@ export default {
     const { state } = ctx;
     let loading = false;
     let autopostInst = null;
+    let loadAbortCtrl = null;
+    let loadSeq = 0;
 
     el.innerHTML = `
       <div class="view-head">
@@ -118,6 +141,7 @@ export default {
           <button type="button" class="btn" data-act="import">${icon('importIco', 'sm')}批量导入</button>
           <button type="button" class="btn" data-act="export">${icon('exportIco', 'sm')}导出</button>
           <button type="button" class="btn secondary" data-act="check-all">${icon('activity', 'sm')}一键批量测活</button>
+          <button type="button" class="btn secondary" data-act="refresh-all-index" title="为历史老资料全层递归补全内层子作品索引，并可选同步推送至聚合搜盘站">${icon('layers', 'sm')}批量刷新内层索引</button>
           <button type="button" class="btn ghost" data-act="cleanup-dead" data-cleanup-dead-btn title="一键清理原文件已删或全部链接失效的资料">${icon('broom', 'sm')}一键清理失效资料</button>
           <button type="button" class="btn ghost" data-act="monetize" title="开通右豹官方多网盘拉新推广资质">${icon('coins', 'sm')}拉新变现</button>
         </div>
@@ -127,7 +151,7 @@ export default {
         <div class="row mt" style="gap:10px">
           <div class="search-hero" style="flex:1;min-width:220px;padding:3px 4px 3px 12px;border-color:var(--line)">
             ${icon('search')}
-            <input name="q" type="search" placeholder="按标题 / 别名 / 标签检索资料库" value="${esc(mem.q)}" style="height:34px;font-size:14px" aria-label="检索资料库" />
+            <input name="q" type="search" placeholder="按标题 / 别名 / 合集内层作品名 / 标签检索资料库" value="${esc(mem.q)}" style="height:34px;font-size:14px" aria-label="检索资料库" />
           </div>
           <select class="select" name="category" style="width:auto;min-width:120px" aria-label="品类">
             ${CATEGORIES.map((c) => `<option value="${c.id}" ${mem.category === c.id ? 'selected' : ''}>${esc(c.id === 'all' ? '全部品类' : c.name)}</option>`).join('')}
@@ -259,6 +283,123 @@ export default {
       return badge('未冷备', 'muted');
     }
 
+    function resolveMatchedSubItem(it) {
+      if (it.matchedSubItem) return it.matchedSubItem;
+      const kw = mem.q.trim().toLowerCase();
+      if (!kw || !it.subItems.length) return '';
+      return it.subItems.find((s) => s.toLowerCase().includes(kw)) || '';
+    }
+
+    function collectionMetaRowHtml(it) {
+      const hasSub = it.subItems.length > 0;
+      const hasSize = Boolean(it.sizeText);
+      const matchedSub = resolveMatchedSubItem(it);
+      const hasMatch = Boolean(matchedSub);
+      if (!hasSub && !hasSize && !hasMatch) return '';
+      const expanded = mem.expandedSubItems.has(it.id);
+      return `<div class="row" style="gap:6px;flex-wrap:wrap;margin-top:6px" data-col-bar="${esc(it.id)}">
+        ${hasMatch ? `<span class="badge accent plain lib-sub-match-badge" data-col-match="${esc(it.id)}"></span>` : ''}
+        ${hasSub ? `<button type="button" class="badge accent plain" data-act="toggle-subitems" data-iid="${esc(it.id)}" aria-expanded="${expanded}" style="cursor:pointer" title="不限体积、全层深度递归索引所有子目录与作品名；点击展开或收起清单">${icon('layers', 'sm')}<span>内层索引 ${it.subItems.length} 项${hasSize ? ` · ${esc(it.sizeText)}` : ''}</span></button>` : (hasSize ? `<span class="badge muted plain">${esc(it.sizeText)}</span>` : '')}
+        ${it.isHighConvertCollection ? `<span class="badge ok plain" title="单包容量达到或超过 10GB，更利于网盘拉新与会员转化">≥10GB 高转化合集</span>` : ''}
+      </div>
+      ${hasSub && expanded ? `<div data-subitems-drawer="${esc(it.id)}" style="margin-top:8px;padding:10px 12px;border:1px solid var(--line);border-radius:var(--radius);background:var(--surface-2,var(--bg-2,transparent))"></div>` : ''}`;
+    }
+
+    /** 使用纯 DOM + textContent 填充命中条与合集内层作品展开面板，杜绝 XSS 风险 */
+    function hydrateCollectionDrawers(list) {
+      const byId = new Map(list.map((it) => [it.id, it]));
+      listEl.querySelectorAll('[data-col-match]').forEach((elMatch) => {
+        const it = byId.get(elMatch.dataset.colMatch);
+        if (!it) return;
+        const matchedSub = resolveMatchedSubItem(it);
+        if (!matchedSub) return;
+        elMatch.textContent = '';
+        const icoSpan = document.createElement('span');
+        icoSpan.innerHTML = icon('search', 'sm');
+        elMatch.appendChild(icoSpan);
+        const txtSpan = document.createElement('span');
+        txtSpan.className = 'lib-sub-match-text';
+        txtSpan.textContent = `命中内层：${matchedSub}`;
+        elMatch.appendChild(txtSpan);
+        elMatch.title = `命中内层：${matchedSub}`;
+      });
+      listEl.querySelectorAll('[data-subitems-drawer]').forEach((drawer) => {
+        const it = byId.get(drawer.dataset.subitemsDrawer);
+        if (!it) return;
+        drawer.textContent = '';
+
+        const head = document.createElement('div');
+        head.className = 'row between';
+        head.style.gap = '8px';
+        head.style.flexWrap = 'wrap';
+        head.style.marginBottom = '8px';
+
+        const titleSpan = document.createElement('span');
+        titleSpan.className = 'tiny muted';
+        titleSpan.textContent = `全层深度递归索引（不限体积 · 共 ${it.subItems.length} 项${it.sizeText ? ` · ${it.sizeText}` : ''}）`;
+        head.appendChild(titleSpan);
+
+        const acts = document.createElement('div');
+        acts.className = 'row';
+        acts.style.gap = '6px';
+
+        const refreshBtn = document.createElement('button');
+        refreshBtn.type = 'button';
+        refreshBtn.className = 'btn xs ghost';
+        refreshBtn.dataset.act = 'refresh-index';
+        refreshBtn.dataset.iid = it.id;
+        const rIco = document.createElement('span');
+        rIco.innerHTML = icon('refresh', 'sm');
+        refreshBtn.appendChild(rIco);
+        refreshBtn.appendChild(document.createTextNode('刷新内层索引'));
+        acts.appendChild(refreshBtn);
+
+        const pushBtn = document.createElement('button');
+        pushBtn.type = 'button';
+        pushBtn.className = 'btn xs';
+        pushBtn.dataset.act = 'handoff-one';
+        pushBtn.dataset.iid = it.id;
+        const pIco = document.createElement('span');
+        pIco.innerHTML = icon('send', 'sm');
+        pushBtn.appendChild(pIco);
+        pushBtn.appendChild(document.createTextNode('推送至聚合站'));
+        acts.appendChild(pushBtn);
+
+        head.appendChild(acts);
+        drawer.appendChild(head);
+
+        const chipWrap = document.createElement('div');
+        chipWrap.className = 'row';
+        chipWrap.style.gap = '6px';
+        chipWrap.style.flexWrap = 'wrap';
+        chipWrap.style.maxHeight = '168px';
+        chipWrap.style.overflowY = 'auto';
+
+        const maxShow = 80;
+        const kwLow = mem.q.trim().toLowerCase();
+        const slice = it.subItems.slice(0, maxShow);
+        for (const subName of slice) {
+          const chip = document.createElement('span');
+          const isHit = kwLow && subName.toLowerCase().includes(kwLow);
+          chip.className = isHit ? 'badge accent' : 'badge muted plain';
+          chip.style.maxWidth = '240px';
+          chip.style.overflow = 'hidden';
+          chip.style.textOverflow = 'ellipsis';
+          chip.style.whiteSpace = 'nowrap';
+          chip.title = subName;
+          chip.textContent = subName;
+          chipWrap.appendChild(chip);
+        }
+        if (it.subItems.length > maxShow) {
+          const more = document.createElement('span');
+          more.className = 'tiny muted';
+          more.textContent = `其余 ${it.subItems.length - maxShow} 项可在详情中查看`;
+          chipWrap.appendChild(more);
+        }
+        drawer.appendChild(chipWrap);
+      });
+    }
+
     function cardHtml(it) {
       const c = catInfo(it.category);
       const sel = mem.selected.has(it.id);
@@ -271,7 +412,8 @@ export default {
             <div class="row-meta"><span>${esc(c.name)}</span>${it.isDemo ? '<span class="badge plain warn">演示</span>' : ''}${it.updatedAt ? `<span>${esc(fmtRel(it.updatedAt))}</span>` : ''}</div>
           </div>
         </div>
-        ${it.aliases.length ? `<div class="row-meta">${icon('tag', 'sm')}<span class="ellipsis">${esc(it.aliases.join(' / '))}</span></div>` : ''}
+        ${collectionMetaRowHtml(it)}
+        ${it.aliases.length && !it.subItems.length ? `<div class="row-meta">${icon('tag', 'sm')}<span class="ellipsis">${esc(it.aliases.join(' / '))}</span></div>` : ''}
         <div class="rc-pans">${pansHtml(it)}</div>
         <div class="rc-foot">
           <div class="rc-foot-badges">
@@ -280,9 +422,10 @@ export default {
           </div>
           <div class="rc-foot-ops">
             ${it.dead ? `<button type="button" class="btn xs warn" data-act="heal" data-iid="${esc(it.id)}">${icon('heal', 'sm')}补链</button>` : ''}
+            <button type="button" class="icon-btn sm bare" data-act="refresh-index" data-iid="${esc(it.id)}" title="全层深度递归刷新所有子目录与作品名索引（不限体积）" aria-label="刷新内层索引">${icon('refresh', 'sm')}</button>
             <button type="button" class="icon-btn sm bare" data-act="promo-one" data-iid="${esc(it.id)}" title="打开爆款推广文案工坊" aria-label="打开爆款推广文案工坊">${icon('wand', 'sm')}</button>
             <button type="button" class="icon-btn sm bare" data-act="detail" data-iid="${esc(it.id)}" title="编辑资料" aria-label="编辑资料">${icon('sliders', 'sm')}</button>
-            <button type="button" class="icon-btn sm bare" data-act="handoff-one" data-iid="${esc(it.id)}" title="推送外部站点（支持自定义 Webhook / 禾杨 OPC / 自建站）" aria-label="推送外部站点">${icon('send', 'sm')}</button>
+            <button type="button" class="icon-btn sm bare" data-act="handoff-one" data-iid="${esc(it.id)}" title="推送外部站点（支持自定义 Webhook / 聚合搜盘站 / 禾杨 OPC）" aria-label="推送外部站点">${icon('send', 'sm')}</button>
             <button type="button" class="icon-btn sm bare" data-act="remove" data-iid="${esc(it.id)}" title="删除资料" aria-label="删除资料">${icon('trash', 'sm')}</button>
           </div>
         </div>
@@ -298,7 +441,11 @@ export default {
         </tr></thead>
         <tbody>${list.map((it) => `<tr data-iid="${esc(it.id)}">
           <td>${checkbox({ checked: mem.selected.has(it.id), attrs: `data-pick="${esc(it.id)}"`, label: '选择' })}</td>
-          <td style="max-width:320px"><button class="row-title" data-act="detail" data-iid="${esc(it.id)}" style="text-align:left;max-width:100%">${esc(it.title)}</button>${it.aliases.length ? `<div class="tiny muted ellipsis">${esc(it.aliases.join(' / '))}</div>` : ''}</td>
+          <td style="max-width:340px">
+            <button class="row-title" data-act="detail" data-iid="${esc(it.id)}" style="text-align:left;max-width:100%">${esc(it.title)}</button>
+            ${collectionMetaRowHtml(it)}
+            ${it.aliases.length && !it.subItems.length ? `<div class="tiny muted ellipsis">${esc(it.aliases.join(' / '))}</div>` : ''}
+          </td>
           <td><span class="small">${esc(catInfo(it.category).name)}</span>${it.isDemo ? ' <span class="badge plain warn">演示</span>' : ''}</td>
           <td><div class="row" style="gap:4px">${pansHtml(it)}</div></td>
           <td>${deadBadgeHtml(it)}</td>
@@ -306,9 +453,10 @@ export default {
           <td class="small muted">${esc(fmtRel(it.updatedAt))}</td>
           <td style="text-align:right;white-space:nowrap">
             ${it.dead ? `<button type="button" class="btn xs warn" data-act="heal" data-iid="${esc(it.id)}">${icon('heal', 'sm')}补链</button>` : ''}
+            <button type="button" class="icon-btn sm bare" data-act="refresh-index" data-iid="${esc(it.id)}" title="刷新内层索引" aria-label="刷新内层索引">${icon('refresh', 'sm')}</button>
             <button type="button" class="icon-btn sm bare" data-act="promo-one" data-iid="${esc(it.id)}" title="打开爆款推广文案工坊" aria-label="打开爆款推广文案工坊">${icon('wand', 'sm')}</button>
             <button type="button" class="icon-btn sm bare" data-act="detail" data-iid="${esc(it.id)}" title="编辑" aria-label="编辑">${icon('sliders', 'sm')}</button>
-            <button type="button" class="icon-btn sm bare" data-act="handoff-one" data-iid="${esc(it.id)}" title="推送外部站点（支持自定义 Webhook / 禾杨 OPC / 自建站）" aria-label="推送外部站点">${icon('send', 'sm')}</button>
+            <button type="button" class="icon-btn sm bare" data-act="handoff-one" data-iid="${esc(it.id)}" title="推送外部站点（支持自定义 Webhook / 聚合搜盘站 / 禾杨 OPC）" aria-label="推送外部站点">${icon('send', 'sm')}</button>
             <button type="button" class="icon-btn sm bare" data-act="remove" data-iid="${esc(it.id)}" title="删除" aria-label="删除">${icon('trash', 'sm')}</button>
           </td>
         </tr>`).join('')}</tbody></table></div></div>`;
@@ -331,6 +479,7 @@ export default {
           : empty({ ic: 'library', title: '资料库还是空的', desc: '在「搜盘换链」中一键转存后会自动入库，也可以批量粘贴链接文本 / CSV / JSON 导入。', action: `<div class="row" style="justify-content:center"><button class="btn primary" data-act="import">${icon('importIco', 'sm')}批量导入链接</button><button class="btn ghost" data-act="go-pool">${icon('database', 'sm')}加载演示数据</button></div>` })}</div></div>`;
       } else {
         listEl.innerHTML = deadAlertBar + (mem.view === 'table' ? tableHtml(list) : `<div class="card-wall">${list.map(cardHtml).join('')}</div>`);
+        hydrateCollectionDrawers(list);
       }
       renderDock();
     }
@@ -350,20 +499,30 @@ export default {
     }
 
     async function load() {
+      loadSeq += 1;
+      const mySeq = loadSeq;
+      if (loadAbortCtrl) {
+        try { loadAbortCtrl.abort(); } catch { /* 忽略 */ }
+      }
+      const ctrl = new AbortController();
+      loadAbortCtrl = ctrl;
       loading = true;
       if (!mem.loaded) render();
       try {
-        const res = await get('/library', { q: mem.q || undefined, query: mem.q || undefined, category: mem.category !== 'all' ? mem.category : undefined, limit: 500 });
+        const res = await get('/library', { q: mem.q || undefined, query: mem.q || undefined, category: mem.category !== 'all' ? mem.category : undefined, limit: 500 }, { signal: ctrl.signal });
+        if (mySeq !== loadSeq || ctrl.signal.aborted) return;
         mem.items = asList(res, 'items', 'library').map(normItem);
         mem.total = Number(pick(res, 'total', 'count') || mem.items.length);
         mem.loaded = true;
         const ids = new Set(mem.items.map((x) => x.id));
         for (const id of [...mem.selected]) if (!ids.has(id)) mem.selected.delete(id);
       } catch (err) {
+        if (mySeq !== loadSeq || ctrl.signal.aborted) return;
         if (!mem.loaded) listEl.innerHTML = `<div class="panel"><div class="panel-body">${empty({ ic: 'alert', title: '资料库读取失败', desc: err.message })}</div></div>`;
         loading = false;
         return;
       }
+      if (mySeq !== loadSeq) return;
       loading = false;
       render();
     }
@@ -374,6 +533,24 @@ export default {
     function promo(items) {
       if (!items || !items.length) { toast('请先选择至少 1 份资料', '', 'warn'); return; }
       openPromoStudioModal(items, ctx);
+    }
+
+    async function refreshItemIndex(it, btn, { onUpdated } = {}) {
+      ctx.pulse({ kind: 'check', strength: 2 });
+      await busy(btn, async () => {
+        try {
+          const res = await post(`/library/${encodeURIComponent(it.id)}/refresh-index`, {}, { timeout: 90000, allowFail: true });
+          if (!res || res.ok === false) {
+            toast('刷新内层索引未成功', res?.message || '请确认源目录或公开分享链接可访问', 'warn', 4200);
+            return;
+          }
+          const cnt = Number(pick(res, 'subItemsCount', 'collectionCount') || 0);
+          toast('内层索引已刷新', res.message || `共收录 ${cnt} 项内层作品`, 'ok', 4200);
+          if (cnt > 0) mem.expandedSubItems.add(it.id);
+          await load();
+          if (typeof onUpdated === 'function') onUpdated(res);
+        } catch (err) { toastError(err, '刷新内层索引失败'); }
+      });
     }
 
     /* ---------- 详情 ---------- */
@@ -389,6 +566,10 @@ export default {
               <label class="field"><span>品类</span><select class="select" name="category">${CATEGORIES.filter((c) => c.id !== 'all').map((c) => `<option value="${c.id}" ${c.id === it.category ? 'selected' : ''}>${esc(c.name)}</option>`).join('')}<option value="other" ${it.category === 'other' ? 'selected' : ''}>其他</option></select></label>
             </div>
             <label class="field"><span>别名（逗号分隔，用于别名搜索）</span><input class="input" name="aliases" value="${esc(it.aliases.join('，'))}" /></label>
+            <label class="field">
+              <span>合集内层子作品清单（不限体积、全层深度递归索引所有子目录与作品名，每行一项${it.sizeText ? ` · 容量 ${esc(it.sizeText)}` : ''}）</span>
+              <textarea class="textarea" name="subItems" rows="5" placeholder="每行填写一个内层作品名，如：&#10;吞噬星空&#10;万妖图录传&#10;凡人修仙传"></textarea>
+            </label>
           </form>
           <div class="section-label">${icon('link', 'sm')}多盘链接 · ${it.links.length}</div>
           ${it.links.length ? `<div class="list" style="border:1px solid var(--line);border-radius:var(--radius)">${it.links.map((l) => {
@@ -400,22 +581,35 @@ export default {
             <div class="row-side">${l.sourceDeleted ? badge('原文件已删', 'danger') : sm ? badge(sm.badgeText, 'muted plain') : badge(linkStatus(l.status).text, linkStatus(l.status).cls)}${l.url ? `<button class="icon-btn sm bare" data-copy="${esc(l.url + (l.passcode ? ` 提取码：${l.passcode}` : ''))}" title="复制" aria-label="复制">${icon('copy', 'sm')}</button>` : ''}</div>
           </div>`;
           }).join('')}</div>` : '<div class="muted small">尚未铺设任何链接</div>'}`,
-        foot: `<button type="button" class="btn danger" data-del>${icon('trash', 'sm')}删除</button><button type="button" class="btn ghost" data-handoff title="推送外部站点（支持自定义 Webhook / 禾杨 OPC / 自建站）">${icon('send', 'sm')}推送外部站点</button><span class="spacer"></span>${it.dead ? `<button type="button" class="btn warn" data-heal>${icon('heal', 'sm')}一键补链</button>` : ''}<button type="button" class="btn ghost" data-close>关闭</button><button type="button" class="btn primary" data-save>${icon('check', 'sm')}保存</button>`,
+        foot: `<button type="button" class="btn danger" data-del>${icon('trash', 'sm')}删除</button><button type="button" class="btn ghost" data-refresh-idx title="重新扫描源目录或免登录钻取分享树刷新合集内层作品清单">${icon('refresh', 'sm')}刷新内层索引</button><button type="button" class="btn ghost" data-handoff title="推送外部站点（支持自定义 Webhook / 聚合搜盘站 / 禾杨 OPC）">${icon('send', 'sm')}推送至聚合站</button><span class="spacer"></span>${it.dead ? `<button type="button" class="btn warn" data-heal>${icon('heal', 'sm')}一键补链</button>` : ''}<button type="button" class="btn ghost" data-close>关闭</button><button type="button" class="btn primary" data-save>${icon('check', 'sm')}保存</button>`,
         onMount: (m, close) => {
+          const subTextarea = m.querySelector('textarea[name=subItems]');
+          if (subTextarea) subTextarea.value = it.subItems.join('\n');
           m.addEventListener('click', async (e) => {
             const c = e.target.closest('[data-copy]');
             if (c) { await copyText(c.dataset.copy); toast('已复制', '', 'ok', 1500); }
           });
           m.querySelector('[data-save]').addEventListener('click', (e) => busy(e.currentTarget, async () => {
             const d = formData(m.querySelector('[data-edit]'));
+            const subItems = String(subTextarea?.value || '').split(/\r?\n/).map((s) => s.trim()).filter(Boolean);
             try {
-              await patch(`/library/${encodeURIComponent(it.id)}`, { title: d.title, category: d.category, aliases: d.aliases.split(/[,，、]/).map((s) => s.trim()).filter(Boolean) });
+              await patch(`/library/${encodeURIComponent(it.id)}`, {
+                title: d.title,
+                category: d.category,
+                aliases: d.aliases.split(/[,，、]/).map((s) => s.trim()).filter(Boolean),
+                subItems,
+              });
               toast('已保存', d.title, 'ok');
               close();
               load();
             } catch (err) { toastError(err, '保存失败'); }
           }));
           m.querySelector('[data-del]').addEventListener('click', async () => { if (await removeItems([it])) close(); });
+          m.querySelector('[data-refresh-idx]').addEventListener('click', (e) => refreshItemIndex(it, e.currentTarget, {
+            onUpdated: (res) => {
+              if (subTextarea && Array.isArray(res?.subItems)) subTextarea.value = res.subItems.join('\n');
+            },
+          }));
           m.querySelector('[data-handoff]').addEventListener('click', (e) => handoff([it], e.currentTarget));
           m.querySelector('[data-heal]')?.addEventListener('click', (e) => heal(it, e.currentTarget).then(close));
         },
@@ -433,6 +627,209 @@ export default {
           load();
           ctx.refreshTasks();
         } catch (err) { toastError(err, '补链失败'); }
+      });
+    }
+
+    function openRefreshAllIndexModal() {
+      const totalKnown = mem.total || mem.items.length;
+      const emptyIdxCount = mem.items.filter((it) => !it.subItems.length).length;
+      openModal({
+        title: '批量刷新全库内层索引',
+        icon: 'layers',
+        wide: true,
+        body: `
+          <form class="stack" data-rai-form autocomplete="off">
+            <div class="notice">
+              ${icon('layers')}
+              <div>为资料库历史老资料<b>不限体积、全层深度递归</b>扫描源目录或公开分享树，补全内层全部子目录与作品名索引（如深层嵌套文件夹内的细分工具与剧集），并同步计算准确体积，便于全库与聚合站精准命中内层作品。</div>
+            </div>
+            <div class="lib-rai-stats">
+              <span class="badge muted plain">当前资料 ${totalKnown} 条</span>
+              ${emptyIdxCount > 0 ? `<span class="badge warn plain">待补全内层索引 ${emptyIdxCount} 条</span>` : '<span class="badge ok plain">全部资料均可重新深度刷新</span>'}
+            </div>
+            <div class="stack" style="gap:10px;padding-top:2px">
+              <label class="lib-rai-check">
+                <input type="checkbox" name="syncPushTargets" checked />
+                <div class="lib-rai-check-body">
+                  <div class="lib-rai-check-title">刷新完成后同步推送至已启用的聚合搜盘站（如禾杨智绘·聚合搜盘）</div>
+                  <div class="tiny muted">自动将最新补全的内层子作品清单同步更新至线上聚合站，搜任意内层作品即可直达合集</div>
+                </div>
+              </label>
+              <label class="lib-rai-check">
+                <input type="checkbox" name="onlyEmpty" />
+                <div class="lib-rai-check-body">
+                  <div class="lib-rai-check-title">仅刷新尚无内层索引的历史老资料</div>
+                  <div class="tiny muted">勾选后跳过已有内层索引的条目，可大幅加快补齐速度；取消勾选将全量重扫全部资料</div>
+                </div>
+              </label>
+            </div>
+            <div data-rai-result></div>
+          </form>`,
+        foot: `<button type="button" class="btn ghost" data-close>关闭</button><button type="button" class="btn primary" data-rai-go>${icon('layers', 'sm')}立即批量刷新内层索引</button>`,
+        onMount: (m, close) => {
+          const goBtn = m.querySelector('[data-rai-go]');
+          const resBox = m.querySelector('[data-rai-result]');
+          const syncCb = m.querySelector('input[name=syncPushTargets]');
+          const onlyEmptyCb = m.querySelector('input[name=onlyEmpty]');
+
+          const renderProgressDom = () => {
+            resBox.textContent = '';
+            const box = document.createElement('div');
+            box.className = 'lib-rai-progress';
+            const spin = document.createElement('span');
+            spin.className = 'fsb-ico is-spinning';
+            spin.innerHTML = icon('refresh', 'sm');
+            box.appendChild(spin);
+            const col = document.createElement('div');
+            col.className = 'stack';
+            col.style.gap = '4px';
+            const t1 = document.createElement('div');
+            t1.className = 'small';
+            t1.style.fontWeight = '600';
+            t1.textContent = '正在全层深度递归扫描资料库内层作品并计算体积…';
+            const t2 = document.createElement('div');
+            t2.className = 'tiny muted';
+            t2.textContent = syncCb?.checked
+              ? '完成后将自动同步推送至已启用的聚合搜盘站，请耐心等待数十秒。'
+              : '请耐心等待全层递归扫描完成，期间切勿关闭本机服务。';
+            col.appendChild(t1);
+            col.appendChild(t2);
+            box.appendChild(col);
+            resBox.appendChild(box);
+          };
+
+          const renderResultDom = (res, wantSync) => {
+            resBox.textContent = '';
+            const total = Number(pick(res, 'total', 'totalCount') ?? 0);
+            const refreshed = Number(pick(res, 'refreshed', 'refreshedCount', 'updated', 'succeeded') ?? 0);
+            const totalSubItems = Number(pick(res, 'totalSubItems', 'subItemsTotal', 'indexedSubItems') ?? 0);
+            const pushed = Number(pick(res, 'pushed', 'pushedCount', 'syncedCount') ?? 0);
+            const failed = Number(pick(res, 'failed', 'failedCount') ?? 0);
+            const details = asList(res, 'details', 'items', 'results');
+
+            const wrap = document.createElement('div');
+            wrap.className = 'stack mt-s';
+            wrap.style.gap = '10px';
+
+            const summaryNotice = document.createElement('div');
+            summaryNotice.className = `notice ${failed > 0 && refreshed === 0 ? 'warn' : ''}`;
+            const icoSpan = document.createElement('span');
+            icoSpan.innerHTML = icon(failed > 0 && refreshed === 0 ? 'alert' : 'okCircle');
+            summaryNotice.appendChild(icoSpan);
+
+            const bodyDiv = document.createElement('div');
+            const headB = document.createElement('b');
+            const syncTail = wantSync ? (pushed > 0 ? `并同步聚合站（${pushed} 条）` : '并已执行聚合站同步') : '';
+            headB.textContent = `已刷新 ${refreshed} 条资料、共索引 ${totalSubItems} 项内层作品${syncTail}`;
+            bodyDiv.appendChild(headB);
+
+            const subMeta = document.createElement('div');
+            subMeta.className = 'tiny muted mt-s';
+            const parts = [`扫描总计 ${total} 条`, `成功刷新 ${refreshed} 条`, `累计内层作品 ${totalSubItems} 项`];
+            if (wantSync) parts.push(`同步聚合站 ${pushed} 条`);
+            if (failed > 0) parts.push(`未命中/跳过 ${failed} 条`);
+            subMeta.textContent = parts.join(' · ');
+            bodyDiv.appendChild(subMeta);
+            summaryNotice.appendChild(bodyDiv);
+            wrap.appendChild(summaryNotice);
+
+            if (details.length > 0) {
+              const listBox = document.createElement('div');
+              listBox.className = 'list lib-rai-detail-list';
+              for (const d of details.slice(0, 30)) {
+                const row = document.createElement('div');
+                row.className = 'list-row';
+                row.style.padding = '8px 12px';
+
+                const dIco = document.createElement('div');
+                dIco.className = 'file-ico sm';
+                dIco.innerHTML = icon(d.ok === false ? 'alert' : 'layers', 'sm');
+                row.appendChild(dIco);
+
+                const mid = document.createElement('div');
+                mid.style.minWidth = '0';
+                const titleEl = document.createElement('div');
+                titleEl.className = 'row-title';
+                titleEl.textContent = String(d.title || d.name || d.id || '未命名资料');
+                mid.appendChild(titleEl);
+
+                const metaEl = document.createElement('div');
+                metaEl.className = 'tiny muted';
+                const cnt = Number(d.subItemsCount ?? d.count ?? (Array.isArray(d.subItems) ? d.subItems.length : 0));
+                if (d.ok === false) {
+                  metaEl.textContent = String(d.message || d.error || '未能获取内层清单');
+                } else {
+                  const segs = [`内层 ${cnt} 项`];
+                  if (d.sizeText) segs.push(String(d.sizeText));
+                  if (d.pushed) segs.push('已推聚合站');
+                  metaEl.textContent = segs.join(' · ');
+                }
+                mid.appendChild(metaEl);
+                row.appendChild(mid);
+
+                const side = document.createElement('div');
+                side.className = 'row-side';
+                const stBadge = document.createElement('span');
+                stBadge.className = `badge plain ${d.ok === false ? 'warn' : cnt > 0 ? 'ok' : 'muted'}`;
+                stBadge.textContent = d.ok === false ? '跳过' : cnt > 0 ? `${cnt} 项` : '无子项';
+                side.appendChild(stBadge);
+                row.appendChild(side);
+
+                listBox.appendChild(row);
+              }
+              if (details.length > 30) {
+                const moreRow = document.createElement('div');
+                moreRow.className = 'tiny muted';
+                moreRow.style.padding = '8px 12px';
+                moreRow.textContent = `其余 ${details.length - 30} 条已更新至资料库列表`;
+                listBox.appendChild(moreRow);
+              }
+              wrap.appendChild(listBox);
+            }
+
+            resBox.appendChild(wrap);
+          };
+
+          const run = () => busy(goBtn, async () => {
+            const syncPushTargets = Boolean(syncCb?.checked);
+            const onlyEmpty = Boolean(onlyEmptyCb?.checked);
+            ctx.pulse({ kind: 'check', strength: 3 });
+            renderProgressDom();
+            try {
+              const res = await refreshAllLibraryIndexApi({ syncPushTargets, onlyEmpty });
+              if (!res || res.ok === false) {
+                const msg = String(res?.message || res?.error || '批量刷新内层索引未成功');
+                resBox.textContent = '';
+                const errNotice = document.createElement('div');
+                errNotice.className = 'notice warn';
+                const errIco = document.createElement('span');
+                errIco.innerHTML = icon('alert');
+                errNotice.appendChild(errIco);
+                const errDiv = document.createElement('div');
+                errDiv.textContent = msg;
+                errNotice.appendChild(errDiv);
+                resBox.appendChild(errNotice);
+                toast('批量刷新内层索引未成功', msg, 'warn', 4600);
+                return;
+              }
+              const refreshed = Number(pick(res, 'refreshed', 'refreshedCount', 'updated', 'succeeded') ?? 0);
+              const totalSubItems = Number(pick(res, 'totalSubItems', 'subItemsTotal', 'indexedSubItems') ?? 0);
+              const pushed = Number(pick(res, 'pushed', 'pushedCount', 'syncedCount') ?? 0);
+              const toastSummary = syncPushTargets
+                ? `已刷新 ${refreshed} 条资料、共索引 ${totalSubItems} 项内层作品并同步聚合站${pushed > 0 ? `（${pushed} 条）` : ''}`
+                : `已刷新 ${refreshed} 条资料、共索引 ${totalSubItems} 项内层作品`;
+              toast('全库内层索引刷新完成', toastSummary, 'ok', 5200);
+              renderResultDom(res, syncPushTargets);
+              await load();
+              goBtn.innerHTML = `${icon('check', 'sm')}完成并关闭`;
+              goBtn.onclick = () => close();
+            } catch (err) {
+              resBox.textContent = '';
+              toastError(err, '批量刷新内层索引失败');
+            }
+          });
+          goBtn.onclick = run;
+        },
       });
     }
 
@@ -632,8 +1029,16 @@ export default {
     }
 
     /* ---------- 事件 ---------- */
-    const reload = debounce(load, 320);
-    el.querySelector('input[name=q]').addEventListener('input', (e) => { mem.q = e.target.value.trim(); reload(); });
+    const reload = debounce(load, 250);
+    const searchInputEl = el.querySelector('input[name=q]');
+    searchInputEl.addEventListener('input', (e) => { mem.q = e.target.value.trim(); reload(); });
+    searchInputEl.addEventListener('keydown', (e) => {
+      if (e.key === 'Enter') {
+        e.preventDefault();
+        mem.q = searchInputEl.value.trim();
+        load();
+      }
+    });
     el.querySelector('select[name=category]').addEventListener('change', (e) => { mem.category = e.target.value; load(); });
     el.querySelector('select[name=pan]').addEventListener('change', (e) => { mem.pan = e.target.value; render(); });
     el.querySelector('[data-status]').addEventListener('click', (e) => {
@@ -671,9 +1076,18 @@ export default {
       monetize: () => ctx.openMonetize && ctx.openMonetize(),
       'go-pool': () => ctx.navigate('settings', { drawer: 'engine', toastTitle: '已打开演示数据与引擎设置' }),
       'check-all': (b) => checkItems(undefined, b),
+      'refresh-all-index': openRefreshAllIndexModal,
       'check-sel': (b) => checkItems([...mem.selected], b),
       'cleanup-dead': openCleanupDeadModal,
       detail: (b) => { const it = findItem(b.dataset.iid); if (it) openDetail(it); },
+      'toggle-subitems': (b) => {
+        const id = String(b.dataset.iid || '');
+        if (!id) return;
+        if (mem.expandedSubItems.has(id)) mem.expandedSubItems.delete(id);
+        else mem.expandedSubItems.add(id);
+        render();
+      },
+      'refresh-index': (b) => { const it = findItem(b.dataset.iid); if (it) refreshItemIndex(it, b); },
       heal: (b) => { const it = findItem(b.dataset.iid); if (it) heal(it, b); },
       'promo-one': (b) => { const it = findItem(b.dataset.iid); if (it) promo([it], b); },
       'promo-sel': (b) => promo(selItems(), b),
@@ -690,7 +1104,12 @@ export default {
     if (mem.subtab === 'autopost') switchSubtab('autopost');
 
     return {
-      unmount() { off(); offRefresh(); autopostInst && autopostInst.destroy(); },
+      unmount() {
+        if (loadAbortCtrl) { try { loadAbortCtrl.abort(); } catch { /* 忽略 */ } loadAbortCtrl = null; }
+        off();
+        offRefresh();
+        autopostInst && autopostInst.destroy();
+      },
       refresh() { load(); autopostInst && autopostInst.reload(); },
       onEvent(type) { if (type === 'library.update') load(); },
     };

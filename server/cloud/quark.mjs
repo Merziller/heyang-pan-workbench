@@ -287,6 +287,102 @@ export class QuarkPanHttpProvider extends BaseNetdiskProvider {
     };
   }
 
+  /** 夸克原生全盘极速搜索：GET /1/clouddrive/file/search */
+  async searchFiles({ query = '', page = 1, limit = 100, sort = 'file_type:asc,updated_at:desc' } = {}) {
+    if (!this.hasCredential()) return unconfiguredResult('quark');
+    const keyword = String(query || '').trim();
+    if (!keyword) {
+      return { ok: true, code: 'OK', mode: 'live_http', provider: 'quark', query: '', files: [], total: 0 };
+    }
+    const safeLimit = Math.max(1, Math.min(200, Number(limit || 100)));
+    const res = await this._requestJson('GET', '/file/search', {
+      query: {
+        q: keyword,
+        _page: Math.max(1, Number(page || 1)),
+        _size: safeLimit,
+        _fetch_total: 1,
+        _sort: sort,
+        _is_hl: 0,
+      },
+    });
+    if (!res.ok) return res;
+    const list = Array.isArray(res.data?.list) ? res.data.list : [];
+    const files = list.map((f) => {
+      const cleanName = String(f.file_name || '').replace(/<\/?(?:em|hl)>/gi, '');
+      const pdirFid = String(f.pdir_fid ?? '0');
+      return {
+        fid: String(f.fid || ''),
+        file_name: cleanName,
+        pdir_fid: pdirFid,
+        path: String(f.path || f.file_path || ''),
+        parent_path: String(f.parent_path || ''),
+        dir: Boolean(f.dir || f.file_type === 0),
+        size: Number(f.size || 0),
+        format_type: String(f.format_type || ''),
+        ban: Boolean(f.ban),
+        category: Number(f.category || 0),
+        backup_source: Boolean(f.backup_source),
+        dir_init_lock: Boolean(f.dir_init_lock),
+        updated_at: Number(f.updated_at || 0),
+      };
+    });
+
+    // 最佳努力并发解析去重后的父目录真实路径（最多 15 个唯一 pdir_fid，失败静默忽略绝不阻塞搜索）
+    const uniquePdirs = [...new Set(
+      files
+        .filter((f) => !f.path && !f.parent_path && f.pdir_fid && f.pdir_fid !== '0')
+        .map((f) => f.pdir_fid)
+    )].slice(0, 15);
+
+    if (uniquePdirs.length > 0) {
+      const pathByFid = new Map();
+      const batchSize = 5;
+      for (let i = 0; i < uniquePdirs.length; i += batchSize) {
+        const chunk = uniquePdirs.slice(i, i + batchSize);
+        await Promise.all(
+          chunk.map(async (pid) => {
+            if (pathByFid.has(pid)) return;
+            try {
+              const pRes = await this._requestJson('GET', '/file/sort', {
+                query: { pdir_fid: pid, _page: 1, _size: 1, _fetch_full_path: 1, _fetch_total: 0 },
+                timeoutMs: Math.min(this.timeoutMs, 4000),
+              });
+              const chain = Array.isArray(pRes?.data?.full_path) ? pRes.data.full_path : [];
+              if (chain.length > 0) {
+                let acc = '';
+                for (const node of chain) {
+                  const seg = String(node.file_name || '').trim();
+                  if (!seg) continue;
+                  acc = `${acc}/${seg}`;
+                  if (node.fid) pathByFid.set(String(node.fid), acc);
+                }
+                if (acc) pathByFid.set(pid, acc);
+              }
+            } catch {
+              // ignore path enrichment errors
+            }
+          })
+        );
+      }
+      for (const f of files) {
+        if (!f.parent_path && f.pdir_fid && pathByFid.has(f.pdir_fid)) {
+          f.parent_path = pathByFid.get(f.pdir_fid);
+          if (!f.path) f.path = `${f.parent_path}/${f.file_name}`;
+        }
+      }
+    }
+
+    return {
+      ok: true,
+      code: 'OK',
+      mode: 'live_http',
+      provider: 'quark',
+      query: keyword,
+      files,
+      total: Number(res.metadata?._total ?? files.length),
+    };
+  }
+
   async pollTask(taskId, { maxAttempts = this.maxPollAttempts, intervalMs = this.pollIntervalMs } = {}) {
     const tid = String(taskId || '').trim();
     if (!tid) return { ok: false, code: 'BAD_REQUEST', mode: 'live_http', provider: 'quark', message: 'task_id 不能为空' };

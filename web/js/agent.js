@@ -10,6 +10,12 @@ import { pick, fmtRel, uid, agentToolInfo } from './domain.js';
 import { persist } from './store.js';
 
 const QUICK = [
+  {
+    icon: 'rocket',
+    label: '一键全自动：搜盘转存+推聚合站+写文案',
+    text: '帮我一键搜索 Python 自动化课件、转存分享、推聚合网页并生成小红书与 QQ 群推广文案',
+    highlight: true,
+  },
   { icon: 'activity', text: '巡检全部网盘空间与死链' },
   { icon: 'search', text: '搜 Python 自动化课件并测活' },
   { icon: 'layers', text: '帮我智能整理云盘根目录散落文件' },
@@ -20,22 +26,44 @@ const QUICK = [
 ];
 
 const TOOL_NAME = {
+  auto_monetize_pipeline: '一键全自动变现流水线',
   search_resources: '全网搜盘检索',
   check_links: '免登录批量测活',
+  inspect_share_tree: '钻取分享目录树',
+  manage_sources: '聚合搜索源管理',
+  get_bridge_policy: '跨盘缓存策略查询',
+  update_bridge_policy: '跨盘缓存策略更新',
+  get_folder_sizes: '网盘目录体积统计',
+  probe_pool_accounts: '多盘号池探活巡检',
+  list_tasks: '任务队列查询',
+  retry_failed_task: '失败盘增量补跑',
+  update_library_item: '资料库维护与死链清理',
+  heal_library_item: '资料库死链一键补链',
+  list_cloud_files: '在线云盘目录浏览',
+  share_cloud_files: '已有文件建链入库',
+  list_push_targets: '外部推送站点查询',
+  push_to_external_site: '推送至外部聚合站',
   relay_to_pool: '号池转存换链',
   scan_local_folder: '扫描本地目录',
+  clean_local_ads: '本地广告安全清洗',
   ingest_local_upload: '本地加工上传',
   merge_video_series: '多集视频合成',
   list_library: '查询资料库',
   check_library_health: '资料库健康巡检',
   generate_promo_copy: '生成爆款推广文案',
+  render_platform_promo: '7大平台高定排版文案',
   pool_overview: '号池总览',
   cleanup_temp_space: '清理临时转存区',
   toggle_hotfolder: '热文件夹开关',
   set_local_cleanup_policy: '本地删源策略',
   watch_and_cycle_folder: '边传边删循环接管',
+  batch_rename_cloud_files: '云端批量重命名',
   organize_cloud_folder: '云端目录智能整理',
   move_cloud_files: '云端文件归类移动',
+  configure_brand_kit: '品牌配套件配置',
+  batch_attach_brand_kit: '云端批量附带品牌件',
+  send_test_notification: '多渠道通知测试',
+  export_backup_summary: '备份快照摘要',
 };
 
 const PROMO_PLATFORM_LABELS = {
@@ -223,7 +251,7 @@ export function mountCockpit(el, ctx) {
     <div class="ck-quick-wrap" data-quick-wrap>
       <button type="button" class="ck-quick-arrow prev" data-quick-nav="-1" title="向左滑动快捷指令" aria-label="向左滑动快捷指令" hidden>${icon('chevronLeft', 'sm')}</button>
       <div class="ck-quick" data-quick role="region" aria-label="快捷指令">
-        ${QUICK.map((q) => `<button type="button" class="chip" data-quick-text="${esc(q.text)}" title="${esc(q.text)}">${icon(q.icon)}<span>${esc(q.text)}</span></button>`).join('')}
+        ${QUICK.map((q) => `<button type="button" class="chip${q.highlight ? ' primary' : ''}" data-quick-text="${esc(q.text)}" title="${esc(q.text)}">${icon(q.icon)}<span>${esc(q.label || q.text)}</span></button>`).join('')}
       </div>
       <button type="button" class="ck-quick-arrow next" data-quick-nav="1" title="向右滑动快捷指令" aria-label="向右滑动快捷指令" hidden>${icon('chevronRight', 'sm')}</button>
     </div>
@@ -354,7 +382,7 @@ export function mountCockpit(el, ctx) {
     return `<div class="ck-welcome">
       <div class="ck-welcome-mark">${icon('bot', 'xl')}</div>
       <div class="ck-welcome-title">领航调度官待命</div>
-      <div class="muted small">我能直接调用工坊的真实工具：多源搜盘、批量测活、号池转存换链、本地扫描加工上传、视频合成、资料库巡检补链、推广文案生成、临时区清理与热文件夹接管。</div>
+      <div class="muted small">我能直接调用工坊全量 38 项真实工具：一键全自动变现流水线（搜盘测活→跨盘转存入库→推聚合网页→写爆款文案）、目录树钻取、大合集体积统计、号池探活补跑与热文件夹循环接管。</div>
     </div>`;
   }
 

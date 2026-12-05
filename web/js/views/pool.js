@@ -4,7 +4,7 @@
 import { get, post, patch, del, asList, browserLoginApi } from '../api.js';
 import { icon } from '../icons.js';
 import { esc, delegate, toast, toastError, busy, empty, openModal, confirmDialog, badge, switchEl, formData, copyText } from '../ui.js';
-import { PANS, panInfo, fmtBytes, fmtRel, pick, pct } from '../domain.js';
+import { PANS, panId, panInfo, fmtBytes, fmtRel, pick, pct, isAccountOnline, isAccountLowSpace } from '../domain.js';
 
 const CAP_NAME = {
   direct_upload: '本地直传',
@@ -275,9 +275,14 @@ export default {
       const accs = accounts();
       const total = Number(t.quotaTotalBytes ?? accs.reduce((s, a) => s + Number(a.quotaTotalBytes || 0), 0));
       const used = Number(t.quotaUsedBytes ?? accs.reduce((s, a) => s + Number(a.quotaUsedBytes || 0), 0));
+      const onlineCount = accs.length ? accs.filter(isAccountOnline).length : Number(t.onlineAccounts ?? t.activeAccounts ?? 0);
+      const lowSpaceCount = accs.filter((a) => isAccountOnline(a) && isAccountLowSpace(a)).length;
+      const circuitCount = accs.length
+        ? accs.filter((a) => a.circuitOpen && !isAccountLowSpace(a)).length
+        : Number(t.circuitOpenAccounts || 0);
       $('[data-totals]').innerHTML = `<div class="stat-strip">
-        <div class="stat"><div class="stat-k">${icon('key', 'sm')}账号总数</div><div class="stat-v">${t.accountCount ?? accs.length}</div><div class="stat-foot">可用 ${t.activeAccounts ?? accs.filter((a) => a.enabled && a.hasCredential && !a.circuitOpen).length}</div></div>
-        <div class="stat"><div class="stat-k">${icon('zap', 'sm')}熔断中</div><div class="stat-v" style="color:${(t.circuitOpenAccounts || 0) > 0 ? 'var(--warn)' : 'inherit'}">${t.circuitOpenAccounts ?? accs.filter((a) => a.circuitOpen).length}</div><div class="stat-foot">容量低于阈值或 401/429 自动切换</div></div>
+        <div class="stat"><div class="stat-k">${icon('key', 'sm')}账号总数</div><div class="stat-v">${t.accountCount ?? accs.length}</div><div class="stat-foot">在线 ${onlineCount}${lowSpaceCount ? ` · 含 ${lowSpaceCount} 空间偏低` : ''}</div></div>
+        <div class="stat"><div class="stat-k">${icon('zap', 'sm')}异常熔断</div><div class="stat-v" style="color:${circuitCount > 0 ? 'var(--warn)' : 'inherit'}">${circuitCount}</div><div class="stat-foot">401/429 或凭据异常自动切换</div></div>
         <div class="stat"><div class="stat-k">${icon('drive', 'sm')}号池总容量</div><div class="stat-v">${total ? fmtBytes(total) : '—'}</div><div class="stat-foot">已用 ${total ? fmtBytes(used) : '—'}</div></div>
         <div class="stat"><div class="stat-k">${icon('drive', 'sm')}剩余空间</div><div class="stat-v">${total ? fmtBytes(Math.max(0, total - used)) : '—'}</div><div class="stat-foot">${total ? `${(100 - pct(used, total)).toFixed(1)}% 可用` : '探活后显示'}</div></div>
       </div>`;
@@ -285,6 +290,7 @@ export default {
 
     function renderMatrix() {
       const list = providers();
+      const accs = accounts();
       $('[data-matrix]').innerHTML = `<div class="card-wall" style="grid-template-columns:repeat(auto-fill,minmax(250px,1fr))">${list.map((pv) => {
         const info = panInfo(pv.id);
         const g = GROUP[pv.group] || GROUP.extended_probe;
@@ -294,7 +300,13 @@ export default {
         const caps = Array.isArray(pv.capabilities) ? pv.capabilities : [];
         const env = pv.environment;
         const probe = pv.group === 'extended_probe' || caps.includes('link_check_only');
-        const liquidCls = pv.group === 'cold_backup' ? 'cold' : usage > 92 ? 'danger' : usage > 80 ? 'warn' : '';
+        const pvAccs = accs.filter((a) => panId(a.provider) === panId(pv.id));
+        const onlineAccs = pvAccs.filter(isAccountOnline);
+        const onlineCnt = pvAccs.length ? onlineAccs.length : Number(pv.onlineCount ?? pv.activeCount ?? 0);
+        const allOnlineLowSpace = onlineCnt > 0 && (onlineAccs.length ? onlineAccs.every(isAccountLowSpace) : Boolean(pv.lowSpace));
+        const onlineFreeBytes = onlineAccs.reduce((s, a) => s + Math.max(0, Number(a.quotaFreeBytes || 0)), 0) || Math.max(0, total - used);
+        const lowSpaceTag = allOnlineLowSpace ? badge(onlineFreeBytes > 0 ? `余 ${fmtBytes(onlineFreeBytes)}` : '空间偏低', 'warn plain') : '';
+        const liquidCls = pv.group === 'cold_backup' ? 'cold' : (usage > 92 || allOnlineLowSpace) ? 'warn' : usage > 80 ? 'warn' : '';
         return `<article class="res-card matrix-card" style="--pan-c:${info.color}">
           <div class="rc-top">
             <span class="pan-dot-lg" style="--pan-c:${info.color}">${esc(info.mark)}</span>
@@ -302,15 +314,15 @@ export default {
               <div class="rc-title" style="-webkit-line-clamp:1">${esc(pv.name || info.name)}</div>
               <div class="row-meta">${badge(g.name, `${g.cls} plain`)}</div>
             </div>
-            ${probe ? badge('免登录', 'muted') : pv.activeCount > 0 ? badge('在线', 'ok') : pv.accountCount > 0 ? badge('不可用', 'warn') : badge('未接入', 'muted')}
+            <div class="acc-status-dual">${probe ? badge('免登录', 'muted') : onlineCnt > 0 ? `${badge('在线', 'ok')}${lowSpaceTag}` : pv.accountCount > 0 ? badge('不可用', 'warn') : badge('未接入', 'muted')}</div>
           </div>
           ${probe ? `<div class="muted small">${esc(pv.summary || '免登录链接识别、存活测活与资料库统一归集')}</div>` : `
           <div>
             <div class="row between small"><span class="muted">容量</span><span class="mono">${total ? `${fmtBytes(used)} / ${fmtBytes(total)}` : '待探活'}</span></div>
             <div class="liquid ${liquidCls} mt-s"><i style="--v:${total ? usage : 0}%"></i></div>
           </div>
-          <div class="row small muted" style="gap:14px"><span>账号 <b class="mono" style="color:var(--text)">${pv.activeCount ?? 0}</b>/${pv.accountCount ?? 0}</span>${pv.circuitOpenCount ? `<span style="color:var(--warn)">熔断 ${pv.circuitOpenCount}</span>` : ''}</div>`}
-          ${pv.group === 'cold_backup' ? `<div class="small ${pv.activeCount > 0 || pick(env, 'available', 'oauthAvailable', 'ok') ? '' : 'muted'}">${icon(pv.activeCount > 0 ? 'okCircle' : 'cloud', 'sm')} ${esc(pv.activeCount > 0 ? 'Google Drive 冷备通道在线 · 官方 OAuth 极简授权' : '大空间冷备 · 支持一键官方 OAuth 极简授权')}</div>` : ''}
+          <div class="row small muted" style="gap:14px"><span>账号 <b class="mono" style="color:var(--text)">${onlineCnt}</b>/${pv.accountCount ?? pvAccs.length}</span>${allOnlineLowSpace ? `<span style="color:var(--warn)">空间偏低 · 适合小资料</span>` : ''}${!allOnlineLowSpace && pv.circuitOpenCount ? `<span style="color:var(--warn)">熔断 ${pv.circuitOpenCount}</span>` : ''}</div>`}
+          ${pv.group === 'cold_backup' ? `<div class="small ${onlineCnt > 0 || pick(env, 'available', 'oauthAvailable', 'ok') ? '' : 'muted'}">${icon(onlineCnt > 0 ? 'okCircle' : 'cloud', 'sm')} ${esc(onlineCnt > 0 ? 'Google Drive 冷备通道在线 · 官方 OAuth 极简授权' : '大空间冷备 · 支持一键官方 OAuth 极简授权')}</div>` : ''}
           <div class="rc-pans">${caps.map((c) => `<span class="badge plain ${c === 'cold_backup' ? 'ok' : c === 'link_check_only' ? 'muted' : 'accent'}">${esc(CAP_NAME[c] || c)}</span>`).join('')}</div>
         </article>`;
       }).join('')}</div>`;
@@ -318,10 +330,18 @@ export default {
 
     function accountStatus(a) {
       if (!a.enabled) return badge('已停用', 'muted');
-      if (a.circuitOpen) return badge(a.status === 'low_space' ? '容量熔断' : '熔断中', 'warn');
       if (!a.hasCredential) return badge('未配置凭据', 'muted');
-      if (a.status === 'error' || a.status === 'auth_expired') return badge('凭据失效', 'danger');
-      return badge('就绪', 'ok');
+      const st = String(a.status || '').toLowerCase();
+      if (['error', 'auth_expired', 'invalid', 'failed'].includes(st)) return badge('凭据失效', 'danger');
+      if (a.circuitOpen && !isAccountLowSpace(a)) return badge('熔断中', 'warn');
+      if (isAccountOnline(a)) {
+        const low = isAccountLowSpace(a);
+        const lowLabel = Number(a.quotaFreeBytes || 0) > 0 ? `余 ${fmtBytes(a.quotaFreeBytes)}` : '空间偏低';
+        return low
+          ? `<span class="acc-status-dual">${badge('在线', 'ok')}${badge(lowLabel, 'warn plain')}</span>`
+          : badge('在线', 'ok');
+      }
+      return badge('不可用', 'warn');
     }
 
     function renderAccounts() {
@@ -342,7 +362,7 @@ export default {
             <td class="small">${esc(a.role === 'backup' ? '冷备' : a.role === 'promo' ? '推广' : a.role || '推广')} · T${esc(a.tier ?? 1)}</td>
             <td class="num">${esc(a.weight ?? 10)}</td>
             <td>${accountStatus(a)}${(() => {
-              const isReady = Boolean(a.enabled && !a.circuitOpen && a.hasCredential && a.status !== 'error' && a.status !== 'auth_expired');
+              const isReady = isAccountOnline(a);
               const quotaFallback = Boolean(pick(a, 'quotaFallback', 'probe.quotaFallback', 'meta.quotaFallback', 'lastProbe.quotaFallback'));
               const writeWarn = pick(a, 'writeWarning', 'probe.writeWarning', 'meta.writeWarning', 'lastProbe.writeWarning');
               const warnText = typeof writeWarn === 'string' && writeWarn.trim()

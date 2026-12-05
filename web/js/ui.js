@@ -201,24 +201,28 @@ export function targetPicker(pans, { name = 'targets', checked = [], disabled = 
   }).join('')}</div>`;
 }
 
-/** 仅展示「真正已登录且探活就绪」的网盘目标选择器（带账号数与合计可用空间） */
+/** 展示全部「已登录在线」的网盘目标选择器（带账号数、可用空间与空间偏低柔和提示，绝不隐藏 UC/移动） */
 export function readyTargetPicker(groups, { name = 'targets', checked = [], emptyActionAct = 'go-pool', compact = false } = {}) {
   if (!groups || !groups.length) {
     return `<div class="ready-targets-empty ${compact ? 'compact' : ''}">
       ${icon('key', 'sm')}
-      <span class="small muted">当前暂无已登录且探活就绪的网盘账号</span>
+      <span class="small muted">当前暂无已登录在线的网盘账号</span>
       <button type="button" class="btn xs primary" data-act="${esc(emptyActionAct)}">${icon('qrCode', 'sm')}前往号池扫码添加网盘</button>
     </div>`;
   }
   return `<div class="target-grid ready">${groups.map((g) => {
     const p = g.pan;
     const isChecked = checked.includes(g.id);
-    return `<label class="target target-ready" style="--pan-c:${p.color}" title="${esc(`${p.name} · ${g.subText}`)}">
+    const lowCls = g.lowSpace ? ' is-low-space' : '';
+    const tip = g.lowSpace
+      ? `${p.name} · 在线（${g.subText}，小资料可直接勾选一起转存）`
+      : `${p.name} · ${g.subText}`;
+    return `<label class="target target-ready${lowCls}" style="--pan-c:${p.color}" title="${esc(tip)}">
       <input type="checkbox" name="${esc(name)}" value="${esc(g.id)}" ${isChecked ? 'checked' : ''} />
       <span class="pan-dot">${esc(p.mark)}</span>
       <span class="target-meta">
         <span class="target-name ellipsis">${esc(p.short)}</span>
-        <span class="target-sub mono ellipsis">${esc(g.subText)}</span>
+        <span class="target-sub mono ellipsis${lowCls}">${esc(g.subText)}</span>
       </span>
       ${icon('check', 'tick')}
     </label>`;

@@ -14,6 +14,7 @@
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { execFile, spawn } from 'node:child_process';
 import { promisify } from 'node:util';
 import {
@@ -112,6 +113,10 @@ function tryParseJsonObject(raw) {
   }
 }
 
+const __gDriveFilename = fileURLToPath(import.meta.url);
+const __gDriveDirname = path.dirname(__gDriveFilename);
+const REPO_ROOT = path.resolve(__gDriveDirname, '..', '..');
+
 /** 计算工坊私有绿色 rclone 二进制路径（绝不修改系统 PATH 或全局环境变量） */
 export function getPrivateRcloneBinPath(dataDir = '') {
   const dir = String(dataDir || '').trim();
@@ -119,16 +124,37 @@ export function getPrivateRcloneBinPath(dataDir = '') {
   return path.join(path.resolve(dir), 'bin', process.platform === 'win32' ? 'rclone.exe' : 'rclone');
 }
 
-/** 探测 rclone 二进制：优先工坊私有目录 data/bin/rclone(.exe)，其次系统 PATH（绝不改系统环境变量） */
-export async function detectRcloneBinary({ explicitBin = '', dataDir = '', execFileFn = execFileAsync } = {}) {
+/** 计算随包内置绿色 rclone 二进制路径 (REPO_ROOT/bin/rclone[.exe]) */
+export function getBundledRcloneBinPath(rootDir = REPO_ROOT) {
+  return path.join(path.resolve(rootDir || REPO_ROOT), 'bin', process.platform === 'win32' ? 'rclone.exe' : 'rclone');
+}
+
+/** 探测 rclone 二进制：优先显式/环境变量 > 随包 bin/rclone(.exe) > 私有 data/bin/rclone(.exe) > deps-paths.json > 系统 PATH（绝不改系统环境变量） */
+export async function detectRcloneBinary({ explicitBin = '', dataDir = '', rootDir = REPO_ROOT, execFileFn = execFileAsync } = {}) {
   const candidates = [];
   const custom = String(explicitBin || process.env.RCLONE_BIN || '').trim();
   if (custom) candidates.push({ bin: custom, source: 'custom' });
+
+  const bundledBin = getBundledRcloneBinPath(rootDir);
+  if (bundledBin && fs.existsSync(bundledBin)) {
+    candidates.push({ bin: bundledBin, source: 'bundled' });
+  }
 
   const privateBin = getPrivateRcloneBinPath(dataDir);
   if (privateBin && fs.existsSync(privateBin)) {
     candidates.push({ bin: privateBin, source: 'private' });
   }
+
+  try {
+    const resolvedData = dataDir ? path.resolve(dataDir) : path.join(path.resolve(rootDir || REPO_ROOT), 'data');
+    const cfgPath = path.join(resolvedData, 'deps-paths.json');
+    if (fs.existsSync(cfgPath)) {
+      const saved = JSON.parse(fs.readFileSync(cfgPath, 'utf8'));
+      if (saved?.rclone && fs.existsSync(saved.rclone)) {
+        candidates.push({ bin: String(saved.rclone), source: 'saved' });
+      }
+    }
+  } catch {}
 
   candidates.push({ bin: process.platform === 'win32' ? 'rclone.exe' : 'rclone', source: 'path' });
   if (process.platform === 'win32') candidates.push({ bin: 'rclone', source: 'path' });
@@ -842,6 +868,251 @@ export class GoogleDriveColdBackupProvider extends BaseNetdiskProvider {
       return {
         ok: false,
         code: 'RCLONE_LIST_FAILED',
+        mode: 'rclone',
+        provider: 'google_drive',
+        message: errMsg,
+      };
+    }
+  }
+
+  /**
+   * Google Drive 原生全盘模糊搜索：
+   * - 原生 Drive API v3 模式（根作用域）：使用 `name contains '<escaped>' and trashed = false`；
+   * - rclone 兼容模式：执行 `rclone lsjson --recursive` 并按大小写不敏感子串过滤匹配，保留完整路径！
+   */
+  async searchFiles({ query = '', dirId = '', dirPath = '/', limit = 100 } = {}) {
+    const keyword = String(query || '').trim();
+    if (!keyword) {
+      return { ok: true, code: 'OK', mode: this._isNativeApiMode() ? this._resolveConfig().authMode : 'rclone', provider: 'google_drive', query: '', files: [], total: 0 };
+    }
+    const safeLimit = Math.max(1, Math.min(200, Number(limit || 100)));
+    const qLower = keyword.toLowerCase();
+    const rawSub = String(dirPath || '').replace(/^\/+|\/+$/g, '');
+    const rawDirId = String(dirId || '').trim();
+    const hasSubScope = Boolean(rawSub || (rawDirId && rawDirId !== '0' && rawDirId !== '/' && rawDirId !== 'root'));
+
+    if (this._isNativeApiMode()) {
+      if (hasSubScope) {
+        return { ok: false, code: 'USE_BFS_FALLBACK', provider: 'google_drive', message: '子目录搜索交由 BFS 递归遍历' };
+      }
+      const res = await this._driveApiJson('GET', '/files', {
+        query: {
+          q: `name contains '${escapeDriveQueryLiteral(keyword)}' and trashed = false`,
+          fields: 'files(id,name,mimeType,size,modifiedTime,parents)',
+          pageSize: safeLimit,
+          orderBy: 'folder,modifiedTime desc',
+          spaces: 'drive',
+        },
+      });
+      if (!res.ok) return res;
+      const list = Array.isArray(res.data?.files) ? res.data.files : [];
+      const files = list
+        .filter((f) => String(f.name || '').toLowerCase().includes(qLower))
+        .slice(0, safeLimit)
+        .map((f) => ({
+          id: String(f.id || ''),
+          fid: String(f.id || ''),
+          file_name: String(f.name || ''),
+          pdir_fid: Array.isArray(f.parents) && f.parents[0] ? String(f.parents[0]) : 'root',
+          path: `/${String(f.name || '')}`,
+          dir: f.mimeType === GOOGLE_DRIVE_FOLDER_MIME,
+          size: Number(f.size || 0),
+          mod_time: String(f.modifiedTime || ''),
+        }));
+      return { ok: true, code: 'OK', mode: res.mode, provider: 'google_drive', query: keyword, files, total: files.length };
+    }
+
+    const env = await this.probeEnvironment();
+    if (!env.ok) return env;
+    const cfg = this._resolveConfig();
+    const targetSub = !rawSub || rawSub === '/' || rawSub === '0' ? '' : rawSub;
+    const targetSpec = targetSub ? `${env.configuredRemote}:${targetSub}` : `${env.configuredRemote}:`;
+    try {
+      const { stdout } = await this.execFileFn(
+        env.binary,
+        this._withConfigArgs(['lsjson', '--recursive', targetSpec], cfg.configPath),
+        { shell: false, windowsHide: true, timeout: Math.max(this.timeoutMs, 25000) }
+      );
+      const list = JSON.parse(String(stdout || '[]'));
+      const matched = [];
+      for (const f of Array.isArray(list) ? list : []) {
+        const name = String(f.Name || '');
+        if (!name.toLowerCase().includes(qLower)) continue;
+        const rel = String(f.Path || name).replace(/^\/+/, '');
+        const fullRel = targetSub ? `${targetSub}/${rel}` : rel;
+        const fullPath = `/${fullRel.replace(/^\/+/, '')}`;
+        const slashIdx = fullPath.lastIndexOf('/');
+        const parentPath = slashIdx > 0 ? fullPath.slice(0, slashIdx) : '/';
+        matched.push({
+          id: String(f.ID || fullPath),
+          fid: String(f.ID || fullPath),
+          file_name: name,
+          path: fullPath,
+          parent_path: parentPath,
+          pdir_fid: parentPath,
+          dir: Boolean(f.IsDir),
+          size: Number(f.Size || 0),
+          mod_time: String(f.ModTime || ''),
+        });
+        if (matched.length >= safeLimit) break;
+      }
+      return {
+        ok: true,
+        code: 'OK',
+        mode: 'rclone',
+        provider: 'google_drive',
+        query: keyword,
+        files: matched,
+        total: matched.length,
+      };
+    } catch (err) {
+      return {
+        ok: false,
+        code: 'RCLONE_SEARCH_FAILED',
+        mode: 'rclone',
+        provider: 'google_drive',
+        message: sanitizeDiagnosticMessage(err?.stderr || err?.message || 'rclone 递归搜索失败'),
+      };
+    }
+  }
+
+  /**
+   * Google Drive 文件夹体积快速统计快车道：
+   * - rclone 模式：优先单次调用 `rclone size --json <remote>:<path>`，无论嵌套多深均精确返回 bytes 与 count；
+   * - 原生 Drive API v3 模式：使用 pageSize=1000 分页 BFS 汇总。
+   */
+  async getFolderSize({ folderId = '', folderPath = '', deep = false, maxDepth = 4, maxApiCalls = 18, timeoutMs = 6000 } = {}) {
+    if (this._isNativeApiMode()) {
+      const rawPid = String(folderId || '').trim();
+      const rawDir = String(folderPath || '').replace(/^\/+|\/+$/g, '');
+      let rootId = 'root';
+      if (rawPid && rawPid !== '0' && rawPid !== '/' && rawPid !== 'root' && !rawPid.includes('/')) {
+        rootId = rawPid;
+      } else if (rawDir) {
+        const resolved = await this._resolveOrCreateDriveFolderPath(rawDir, { createIfMissing: false });
+        if (!resolved.ok) {
+          if (resolved.code === 'DIR_NOT_FOUND') {
+            return { ok: true, code: 'OK', mode: this._resolveConfig().authMode, provider: 'google_drive', sizeBytes: 0, fileCount: 0, dirCount: 0, partial: false };
+          }
+          return resolved;
+        }
+        rootId = resolved.id;
+      }
+
+      const deadline = Date.now() + Math.max(1500, Number(timeoutMs || (deep ? 25000 : 6000)));
+      const depthLimit = Math.max(1, Number(maxDepth || (deep ? 10 : 4)));
+      const callLimit = Math.max(1, Number(maxApiCalls || (deep ? 80 : 18)));
+      const queue = [{ id: rootId, depth: 0 }];
+      const visited = new Set([rootId]);
+      let sizeBytes = 0;
+      let fileCount = 0;
+      let dirCount = 0;
+      let apiCalls = 0;
+      let partial = false;
+
+      while (queue.length > 0) {
+        if (Date.now() >= deadline || apiCalls >= callLimit) {
+          partial = true;
+          break;
+        }
+        const cur = queue.shift();
+        let pageToken = '';
+        do {
+          if (Date.now() >= deadline || apiCalls >= callLimit) {
+            partial = true;
+            break;
+          }
+          apiCalls += 1;
+          const res = await this._driveApiJson('GET', '/files', {
+            query: {
+              q: `'${escapeDriveQueryLiteral(cur.id)}' in parents and trashed = false`,
+              fields: 'nextPageToken,files(id,mimeType,size)',
+              pageSize: 1000,
+              pageToken: pageToken || undefined,
+              spaces: 'drive',
+            },
+          });
+          if (!res.ok) {
+            if (cur.depth === 0 && apiCalls === 1) return res;
+            partial = true;
+            break;
+          }
+          const list = Array.isArray(res.data?.files) ? res.data.files : [];
+          for (const f of list) {
+            if (f.mimeType === GOOGLE_DRIVE_FOLDER_MIME) {
+              dirCount += 1;
+              const subId = String(f.id || '');
+              if (subId && !visited.has(subId)) {
+                if (cur.depth + 1 < depthLimit) {
+                  visited.add(subId);
+                  queue.push({ id: subId, depth: cur.depth + 1 });
+                } else {
+                  partial = true;
+                }
+              }
+            } else {
+              fileCount += 1;
+              sizeBytes += Math.max(0, Number(f.size || 0));
+            }
+          }
+          pageToken = String(res.data?.nextPageToken || '').trim();
+        } while (pageToken);
+        if (partial && (Date.now() >= deadline || apiCalls >= callLimit)) break;
+      }
+
+      return {
+        ok: true,
+        code: 'OK',
+        mode: this._resolveConfig().authMode,
+        provider: 'google_drive',
+        sizeBytes,
+        fileCount,
+        dirCount,
+        partial,
+      };
+    }
+
+    const env = await this.probeEnvironment();
+    if (!env.ok) return env;
+    const cfg = this._resolveConfig();
+    const rawTarget = String(folderPath || folderId || '').trim();
+    const targetSub = !rawTarget || rawTarget === '/' || rawTarget === '0' ? '' : rawTarget.replace(/^\/+|\/+$/g, '');
+    const targetSpec = targetSub ? `${env.configuredRemote}:${targetSub}` : `${env.configuredRemote}:`;
+    const rcloneTimeout = Math.max(Number(timeoutMs || 6000), deep ? 25000 : 12000);
+    try {
+      const { stdout } = await this.execFileFn(
+        env.binary,
+        this._withConfigArgs(['size', '--json', targetSpec], cfg.configPath),
+        { shell: false, windowsHide: true, timeout: rcloneTimeout }
+      );
+      const data = JSON.parse(String(stdout || '{}'));
+      return {
+        ok: true,
+        code: 'OK',
+        mode: 'rclone',
+        provider: 'google_drive',
+        sizeBytes: Math.max(0, Number(data.bytes || 0)),
+        fileCount: Math.max(0, Number(data.count || 0)),
+        dirCount: 0,
+        partial: false,
+      };
+    } catch (err) {
+      const errMsg = sanitizeDiagnosticMessage(err?.stderr || err?.message || 'rclone size 统计失败');
+      if (/directory not found|not found/i.test(errMsg)) {
+        return {
+          ok: true,
+          code: 'OK',
+          mode: 'rclone',
+          provider: 'google_drive',
+          sizeBytes: 0,
+          fileCount: 0,
+          dirCount: 0,
+          partial: false,
+        };
+      }
+      return {
+        ok: false,
+        code: 'RCLONE_SIZE_FAILED',
         mode: 'rclone',
         provider: 'google_drive',
         message: errMsg,

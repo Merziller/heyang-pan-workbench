@@ -190,6 +190,51 @@ export class UcPanHttpProvider extends BaseNetdiskProvider {
     };
   }
 
+  /** UC 原生全盘极速搜索：GET /1/clouddrive/file/search */
+  async searchFiles({ query = '', page = 1, limit = 100, sort = 'file_type:asc,updated_at:desc' } = {}) {
+    if (!this.hasCredential()) return unconfiguredResult('uc');
+    const keyword = String(query || '').trim();
+    if (!keyword) {
+      return { ok: true, code: 'OK', mode: 'live_http', provider: 'uc', query: '', files: [], total: 0 };
+    }
+    const safeLimit = Math.max(1, Math.min(200, Number(limit || 100)));
+    const res = await this._requestJson('GET', '/file/search', {
+      query: {
+        q: keyword,
+        _page: Math.max(1, Number(page || 1)),
+        _size: safeLimit,
+        _fetch_total: 1,
+        _sort: sort,
+        _is_hl: 0,
+      },
+    });
+    if (!res.ok) return res;
+    const list = Array.isArray(res.data?.list) ? res.data.list : [];
+    const files = list.map((f) => ({
+      fid: String(f.fid || ''),
+      file_name: String(f.file_name || '').replace(/<\/?(?:em|hl)>/gi, ''),
+      pdir_fid: String(f.pdir_fid ?? '0'),
+      path: String(f.path || f.file_path || ''),
+      parent_path: String(f.parent_path || ''),
+      dir: Boolean(f.dir || f.file_type === 0),
+      size: Number(f.size || 0),
+      format_type: String(f.format_type || ''),
+      category: Number(f.category || 0),
+      backup_source: Boolean(f.backup_source),
+      dir_init_lock: Boolean(f.dir_init_lock),
+      updated_at: Number(f.updated_at || 0),
+    }));
+    return {
+      ok: true,
+      code: 'OK',
+      mode: 'live_http',
+      provider: 'uc',
+      query: keyword,
+      files,
+      total: Number(res.metadata?._total ?? files.length),
+    };
+  }
+
   async pollTask(taskId, { maxAttempts = this.maxPollAttempts, intervalMs = this.pollIntervalMs } = {}) {
     const tid = String(taskId || '').trim();
     if (!tid) return { ok: false, code: 'BAD_REQUEST', mode: 'live_http', provider: 'uc', message: 'task_id 不能为空' };

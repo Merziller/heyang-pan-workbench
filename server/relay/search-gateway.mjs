@@ -2225,8 +2225,10 @@ export const OFFICIAL_DEFAULT_HUB_SOURCE = Object.freeze({
   name: '禾杨智绘 · 聚合搜盘（官方默认·可随时关闭/改删）',
   type: 'pansou_json',
   baseUrl: 'https://so.heyangai.com',
-  priority: 100,
+  priority: 1,
   timeoutMs: 12000,
+  isOfficialDefault: true,
+  recommended: true,
 });
 
 export class SearchGateway {
@@ -2241,36 +2243,46 @@ export class SearchGateway {
 
   /**
    * 仅首次启动预置官方公开合规聚合源（开源透明：一旦用户主动删除或关闭，重启绝不自动复活）。
+   * 幂等迁移：若老库中现存 src_heyang_official_hub 的 priority 仍为旧默认 100，仅将其提升为 1（绝不触碰 enabled 或其他源）。
    */
   ensureOfficialDefaultSource() {
     if (!this.db) return false;
-    if (this.db.getPreference('officialDefaultSourceSeeded') === true) {
-      return false;
+    let seeded = false;
+    if (this.db.getPreference('officialDefaultSourceSeeded') !== true) {
+      const existing = this.db.db
+        .prepare('SELECT id FROM search_sources WHERE id = ? OR base_url = ? LIMIT 1')
+        .get(OFFICIAL_DEFAULT_HUB_SOURCE.id, OFFICIAL_DEFAULT_HUB_SOURCE.baseUrl);
+      if (!existing) {
+        const ts = nowIso();
+        this.db.db
+          .prepare(
+            `INSERT INTO search_sources
+             (id, name, type, base_url, api_key_enc, api_key_hint, headers_json, mapping_json, enabled, priority, timeout_ms, last_status, last_message, created_at, updated_at)
+             VALUES (?, ?, ?, ?, '', '', '{}', '{"officialDefault":true}', 1, ?, ?, 'idle', '官方公共合规资料聚合源（可随时停用、编辑或删除）', ?, ?)`
+          )
+          .run(
+            OFFICIAL_DEFAULT_HUB_SOURCE.id,
+            OFFICIAL_DEFAULT_HUB_SOURCE.name,
+            OFFICIAL_DEFAULT_HUB_SOURCE.type,
+            OFFICIAL_DEFAULT_HUB_SOURCE.baseUrl,
+            OFFICIAL_DEFAULT_HUB_SOURCE.priority,
+            OFFICIAL_DEFAULT_HUB_SOURCE.timeoutMs,
+            ts,
+            ts
+          );
+        seeded = true;
+      }
+      this.db.setPreference('officialDefaultSourceSeeded', true);
     }
-    const existing = this.db.db
-      .prepare('SELECT id FROM search_sources WHERE id = ? OR base_url = ? LIMIT 1')
-      .get(OFFICIAL_DEFAULT_HUB_SOURCE.id, OFFICIAL_DEFAULT_HUB_SOURCE.baseUrl);
-    if (!existing) {
-      const ts = nowIso();
+
+    if (this.db.getPreference('officialDefaultSourcePriorityV2Migrated') !== true) {
       this.db.db
-        .prepare(
-          `INSERT INTO search_sources
-           (id, name, type, base_url, api_key_enc, api_key_hint, headers_json, mapping_json, enabled, priority, timeout_ms, last_status, last_message, created_at, updated_at)
-           VALUES (?, ?, ?, ?, '', '', '{}', '{"officialDefault":true}', 1, ?, ?, 'idle', '官方公共合规资料聚合源（可随时停用、编辑或删除）', ?, ?)`
-        )
-        .run(
-          OFFICIAL_DEFAULT_HUB_SOURCE.id,
-          OFFICIAL_DEFAULT_HUB_SOURCE.name,
-          OFFICIAL_DEFAULT_HUB_SOURCE.type,
-          OFFICIAL_DEFAULT_HUB_SOURCE.baseUrl,
-          OFFICIAL_DEFAULT_HUB_SOURCE.priority,
-          OFFICIAL_DEFAULT_HUB_SOURCE.timeoutMs,
-          ts,
-          ts
-        );
+        .prepare('UPDATE search_sources SET priority = ?, updated_at = ? WHERE id = ? AND priority = 100')
+        .run(OFFICIAL_DEFAULT_HUB_SOURCE.priority, nowIso(), OFFICIAL_DEFAULT_HUB_SOURCE.id);
+      this.db.setPreference('officialDefaultSourcePriorityV2Migrated', true);
     }
-    this.db.setPreference('officialDefaultSourceSeeded', true);
-    return !existing;
+
+    return seeded;
   }
 
   setLibrary(library) {
@@ -2315,11 +2327,19 @@ export class SearchGateway {
           ? { channels, proxyUrl }
           : safeMapping;
 
+    const isOfficialDefault =
+      row.id === OFFICIAL_DEFAULT_HUB_SOURCE.id ||
+      Boolean(safeMapping?.officialDefault) ||
+      trimTrailingSlash(String(row.base_url || '')).toLowerCase() === OFFICIAL_DEFAULT_HUB_SOURCE.baseUrl;
+    const recommended = isOfficialDefault || Boolean(safeMapping?.recommended);
+
     return {
       id: row.id,
       name: row.name,
       type: row.type,
       baseUrl: row.base_url,
+      isOfficialDefault,
+      recommended,
       hasApiKey: Boolean(row.api_key_enc),
       apiKeyHint: row.api_key_hint || '',
       hasCookie,

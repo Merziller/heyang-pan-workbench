@@ -7,10 +7,129 @@
  */
 import fs from 'node:fs';
 import path from 'node:path';
-import { cleanResourceTitle, sanitizeDiagnosticMessage } from './base.mjs';
+import { cleanResourceTitle, isCloudAdFileName, sanitizeDiagnosticMessage } from './base.mjs';
+import { formatShareBytesHuman, inspectShareContents } from './link-checker.mjs';
 import { classifyFileCategory, extractSeriesBaseName } from '../media/processor.mjs';
 
 const ILLEGAL_FILENAME_RE = /[<>:"/\\|?*\x00-\x1f]/;
+
+const SUBITEM_SYSTEM_OR_AUX_NAMES = new Set([
+  '.ds_store',
+  'thumbs.db',
+  'desktop.ini',
+  '__macosx',
+  '@eadir',
+  'system volume information',
+  '$recycle.bin',
+  'sub',
+  'subs',
+  'subtitle',
+  'subtitles',
+  '字幕',
+  '中文字幕',
+  '外挂字幕',
+  'poster',
+  'posters',
+  'cover',
+  'covers',
+  '封面',
+  '海报',
+  'image',
+  'images',
+  'img',
+  'imgs',
+  'pic',
+  'pics',
+  'font',
+  'fonts',
+  '字体',
+  'sample',
+  'samples',
+  'extra',
+  'extras',
+  '花絮',
+  '预告',
+  '预告片',
+  '先导片',
+  '彩蛋',
+  '特典',
+  '附件',
+  '素材',
+  '00_官方说明与福利',
+]);
+
+const SUBITEM_BRAND_KIT_RE = /^00[_-].*(?:说明|福利|二维码|进群|海报|关注|防失联|推广)/i;
+
+const SUBITEM_MEANINGLESS_FRAGMENT_RE =
+  /^(?:(?:\d{1,4}(?:[-_~]\d{1,4})?)|(?:(?:ep?|episode|vol|part|pt|cd|disc|disk|ch|chapter|season|s|p|sp|ova|oad|op|ed|pv|cm|ncop|nced)\s*[-_.#]?\s*\d{0,4}(?:\s*[-_~]\s*\d{1,4})?)|(?:s\d{1,2}\s*e\d{1,4}(?:\s*[-_~]\s*e?\d{1,4})?)|(?:第?\s*[0-9一二三四五六七八九十百千万零两]+\s*[-_~至到]?\s*[0-9一二三四五六七八九十百千万零两]*\s*[集话期讲课章部季卷回节篇册番])|(?:上集|下集|中集|全集|合集|完结|大结局|番外\d*|特别篇\d*|剧场版|正片|未删减|蓝光|原盘|高码率|国语|粤语|日语|英语|中字|双语|简中|繁中|4k|2k|1080p|720p|2160p|hdr|hdr10|60fps|120fps|hevc|x265|x264|h264|h265|aac|flac|mp4|mkv|avi|ts))$/i;
+
+const SUBITEM_STRIP_EXT_RE =
+  /\.(?:mp4|mkv|avi|mov|flv|wmv|ts|m4v|webm|rmvb|iso|pdf|docx?|xlsx?|pptx?|txt|md|epub|mobi|azw3|zip|rar|7z|tar|gz|bz2|xz|mp3|flac|wav|m4a|aac|ogg|srt|ass|ssa|vtt|jpg|jpeg|png|webp|gif|bmp|nfo|sfv|torrent|apk|dmg|exe|msi)$/i;
+
+/**
+ * 清洗并筛选合集内层子作品名：
+ * - 自动过滤广告垃圾文件、系统隐藏文件、纯字幕/海报辅助目录与纯分集碎片（如 01.mp4 / 第1集.mp4 / EP02 / 4K）；
+ * - 若文件名带剧名+分集号（如 "吞噬星空 第01集.mp4"），提炼出核心作品名 "吞噬星空" 方便去重检索；
+ * - 无效碎片返回空字符串 ''。
+ */
+const SUBITEM_INSTALLER_EXT_RE = /\.(?:exe|msi|dmg|apk)$/i;
+
+export function cleanSubItemName(rawName = '', { isDir = false } = {}) {
+  const original = String(rawName || '').trim();
+  if (!original) return '';
+  if (original.startsWith('.') && original.length <= 24) return '';
+  if (SUBITEM_BRAND_KIT_RE.test(original)) return '';
+  if (!isDir) {
+    // 工具软件合集内的正常安装包（如 xxx-setup.exe/.dmg/.apk/.msi）不能被当作高危执行广告误杀，仅检查去后缀后的名称是否命中引流广告词
+    if (SUBITEM_INSTALLER_EXT_RE.test(original)) {
+      const stemCheck = original.replace(SUBITEM_INSTALLER_EXT_RE, '').trim();
+      if (isCloudAdFileName(`${stemCheck}.txt`)) return '';
+    } else if (isCloudAdFileName(original)) {
+      return '';
+    }
+  }
+  if (isDir && isCloudAdFileName(`${original}.txt`)) return '';
+
+  const origLower = original.toLowerCase();
+  if (SUBITEM_SYSTEM_OR_AUX_NAMES.has(origLower)) return '';
+
+  let candidate = original;
+  if (!isDir) {
+    // 先尝试从带分集号的文件名提取核心作品名（如 "吞噬星空 第01集.mp4" -> "吞噬星空"）
+    const seriesName = extractSeriesBaseName(original, { isDir: false });
+    if (seriesName && seriesName.length >= 2) {
+      candidate = seriesName;
+    } else {
+      candidate = original.replace(SUBITEM_STRIP_EXT_RE, '').trim();
+    }
+  }
+
+  // 剔除引流广告噪音（但不让 cleanResourceTitle 把合法短作品名替换成占位词）
+  const adCleaned = cleanResourceTitle(candidate);
+  if (adCleaned && adCleaned !== '未命名资料包') {
+    candidate = adCleaned;
+  }
+
+  candidate = candidate
+    .replace(/^[\s\-_·•]+|[\s\-_·•]+$/g, '')
+    .replace(/\s{2,}/g, ' ')
+    .trim();
+
+  if (!candidate || candidate.length < 2) return '';
+  const candLower = candidate.toLowerCase();
+  if (SUBITEM_SYSTEM_OR_AUX_NAMES.has(candLower)) return '';
+  if (SUBITEM_MEANINGLESS_FRAGMENT_RE.test(candidate)) return '';
+  // 纯数字或标点组合视为碎片
+  if (/^[\d\s\-_.#()（）[\]【】]+$/.test(candidate)) return '';
+  return candidate.slice(0, 120);
+}
+
+const FOLDER_SIZE_CACHE_TTL_MS = 5 * 60 * 1000;
+const FOLDER_SIZE_CACHE_MAX_ENTRIES = 2000;
+const FOLDER_SIZE_MAX_BATCH = 30;
+const FOLDER_SIZE_CONCURRENCY = 3;
+const FOLDER_SIZE_NORMAL_LIMITS = Object.freeze({ maxDepth: 4, maxApiCalls: 18, timeoutMs: 6000 });
+const FOLDER_SIZE_DEEP_LIMITS = Object.freeze({ maxDepth: 10, maxApiCalls: 80, timeoutMs: 25000 });
 
 const PINYIN_COLLATOR = new Intl.Collator('zh-Hans-CN-u-co-pinyin', { sensitivity: 'base' });
 
@@ -426,7 +545,7 @@ function sanitizeLocalBaseName(raw = '', fallback = 'download_file') {
 }
 
 export class CloudFileManager {
-  constructor({ db, pool, tasks, brandKit = null, library = null, pushTargets = null, eventBus = null } = {}) {
+  constructor({ db, pool, tasks, brandKit = null, library = null, pushTargets = null, eventBus = null, httpClient = null } = {}) {
     this.db = db;
     this.pool = pool;
     this.tasks = tasks;
@@ -434,6 +553,8 @@ export class CloudFileManager {
     this.library = library;
     this.pushTargets = pushTargets;
     this.eventBus = eventBus;
+    this.httpClient = typeof httpClient === 'function' ? httpClient : null;
+    this._folderSizeCache = new Map();
 
     if (this.tasks && typeof this.tasks.registerExecutor === 'function') {
       this.tasks.registerExecutor('cloud_batch_download', (payload, ctx) => this._executeBatchDownload(payload, ctx));
@@ -563,6 +684,341 @@ export class CloudFileManager {
     };
   }
 
+  /**
+   * 05 云盘管理「全盘深度模糊搜索」：
+   * 1. 优先调用各网盘原生搜索 API（夸克/UC /file/search、百度 /api/search?recursion=1、阿里 /adrive/v3/file/search、Google Drive /files 或 rclone lsjson --recursive 等）；
+   * 2. 若某网盘原生搜索失败、暂不支持或需要在指定子目录范围下精确搜索，自动优雅降级为受控 BFS 多层递归遍历搜索（默认最高 8 层深度）；
+   * 3. 全链路严格大小写不敏感模糊匹配（toLowerCase().includes(q.toLowerCase())），并标准化返回 id/name/isDir/size/path/parentId/parentPath/updatedAt。
+   */
+  async searchFiles({
+    accountId,
+    query = '',
+    dirId = '',
+    dirPath = '/',
+    limit = 100,
+    maxDepth = 8,
+    maxApiCalls = 80,
+    timeoutMs = 15000,
+  } = {}) {
+    const resolved = this._resolveAccountAndClient(accountId);
+    if (!resolved.ok) return resolved;
+    const { row, account, client } = resolved;
+    const provider = row.provider;
+    const aid = String(account.id || row.id || accountId || '').trim();
+    const cleanQuery = String(query || '').trim();
+    const safeLimit = Math.max(1, Math.min(200, Number(limit || 100)));
+
+    if (!cleanQuery) {
+      return {
+        ok: true,
+        accountId: aid,
+        provider,
+        query: '',
+        strategy: 'native_search',
+        entries: [],
+        items: [],
+        total: 0,
+        truncated: false,
+      };
+    }
+
+    const qLower = cleanQuery.toLowerCase();
+    const qTokens = qLower.split(/\s+/).filter(Boolean);
+    const matchesQuery = (name) => {
+      const low = String(name || '').toLowerCase();
+      if (!low) return false;
+      if (low.includes(qLower)) return true;
+      return qTokens.length > 1 && qTokens.every((tok) => low.includes(tok));
+    };
+
+    const rawDirId = String(dirId ?? '').trim();
+    const rawDirPath = String(dirPath || '/').trim() || '/';
+    const cleanDirPath = rawDirPath === '/' ? '/' : `/${rawDirPath.replace(/^\/+|\/+$/g, '')}`;
+    const isRootDirId = rawDirId === '' || rawDirId === '0' || rawDirId === '/' || rawDirId === 'root';
+    const isRootDirPath = cleanDirPath === '/';
+    const isRootScope = isRootDirId && isRootDirPath;
+
+    const rootDirIdForProvider =
+      provider === 'baidu'
+        ? '/'
+        : provider === 'aliyun'
+          ? 'root'
+          : provider === 'caiyun'
+            ? '/'
+            : provider === 'xunlei'
+              ? ''
+              : provider === 'google_drive'
+                ? 'root'
+                : '0';
+
+    const startDirId =
+      provider === 'baidu'
+        ? cleanDirPath
+        : isRootDirId
+          ? rootDirIdForProvider
+          : rawDirId;
+
+    const formatEntry = (f, { fallbackParentId = '', fallbackParentPath = '/' } = {}) => {
+      const fid = String(f.fid || f.file_id || f.id || f.fs_id || f.path || '').trim();
+      const name = String(f.file_name || f.server_filename || f.name || '').trim();
+      const isDir = Boolean(f.dir || f.isdir || f.isDir);
+      const sizeBytes = Math.max(0, Number(f.size ?? f.sizeBytes ?? 0));
+      let fullPath = String(f.path || '').trim();
+      let parentPath = String(f.parent_path || f.parentPath || '').trim();
+      const parentId = String(f.pdir_fid ?? f.parent_file_id ?? f.parent_id ?? f.parentId ?? fallbackParentId ?? '').trim();
+
+      if (fullPath) {
+        if (!fullPath.startsWith('/')) fullPath = `/${fullPath}`;
+        if (!parentPath) {
+          const idx = fullPath.lastIndexOf('/');
+          parentPath = idx > 0 ? fullPath.slice(0, idx) : '/';
+        }
+      } else {
+        if (!parentPath) {
+          if (fallbackParentPath) {
+            parentPath = fallbackParentPath;
+          } else if (!parentId || parentId === '0' || parentId === 'root' || parentId === '/') {
+            parentPath = '/';
+          } else {
+            parentPath = '';
+          }
+        }
+        const normalizedParent = parentPath === '/' ? '' : parentPath.replace(/\/+$/, '');
+        fullPath = parentPath ? `${normalizedParent}/${name}` : `/${name}`;
+      }
+
+      const rawTs = Number(f.updated_at || 0);
+      const updatedAt = rawTs
+        ? new Date(rawTs < 1e12 ? rawTs * 1000 : rawTs).toISOString()
+        : String(f.mod_time || f.updatedAt || '');
+
+      const isRootParent = !parentId || parentId === '0' || parentId === 'root' || parentId === '/';
+      const prot = detectSystemProtectedEntry(
+        { ...f, path: fullPath, isDir, dir: isDir },
+        { provider, isRoot: parentPath === '/' || isRootParent }
+      );
+
+      return {
+        id: fid,
+        fid,
+        fileId: fid,
+        fsId: f.fs_id ?? null,
+        name,
+        isDir,
+        size: sizeBytes,
+        sizeBytes,
+        path: fullPath,
+        parentId: parentId || (parentPath === '/' ? rootDirIdForProvider : ''),
+        parentPath: parentPath || (isRootParent ? '/' : ''),
+        updatedAt,
+        formatType: String(f.format_type || ''),
+        systemProtected: prot.systemProtected,
+        renameDisabled: prot.renameDisabled,
+        deleteDisabled: prot.deleteDisabled,
+        protectedReason: prot.protectedReason,
+      };
+    };
+
+    const sortEntries = (list) => {
+      list.sort((a, b) => {
+        const aExact = a.name.toLowerCase() === qLower ? 1 : 0;
+        const bExact = b.name.toLowerCase() === qLower ? 1 : 0;
+        if (aExact !== bExact) return bExact - aExact;
+        if (a.isDir !== b.isDir) return Number(b.isDir) - Number(a.isDir);
+        const aDepth = (a.path.match(/\//g) || []).length;
+        const bDepth = (b.path.match(/\//g) || []).length;
+        if (aDepth !== bDepth) return aDepth - bDepth;
+        return a.name.localeCompare(b.name, 'zh-CN');
+      });
+      return list;
+    };
+
+    // 1. 优先尝试原生搜索（根目录全盘搜索，或百度/Google Drive rclone 支持指定目录作用域原生搜索）
+    const nativeSupportsScope = isRootScope || provider === 'baidu' || provider === 'google_drive';
+    if (typeof client.searchFiles === 'function' && nativeSupportsScope) {
+      let nativeRes = null;
+      try {
+        nativeRes = await client.searchFiles({
+          query: cleanQuery,
+          dirId: startDirId,
+          dirPath: cleanDirPath,
+          limit: safeLimit,
+        });
+      } catch (err) {
+        nativeRes = { ok: false, code: 'NATIVE_SEARCH_EXCEPTION', message: sanitizeDiagnosticMessage(err?.message || err) };
+      }
+
+      if (nativeRes?.ok) {
+        const rawList = Array.isArray(nativeRes.files) ? nativeRes.files : Array.isArray(nativeRes.entries) ? nativeRes.entries : [];
+        const dedup = new Set();
+        const entries = [];
+        for (const f of rawList) {
+          const name = String(f.file_name || f.server_filename || f.name || '').trim();
+          if (!matchesQuery(name)) continue;
+          const entry = formatEntry(f, { fallbackParentId: '', fallbackParentPath: '' });
+          const key = `${entry.id || ''}::${entry.path}`;
+          if (dedup.has(key)) continue;
+          dedup.add(key);
+          entries.push(entry);
+          if (entries.length >= safeLimit) break;
+        }
+        sortEntries(entries);
+        return {
+          ok: true,
+          accountId: aid,
+          provider,
+          query: cleanQuery,
+          strategy: 'native_search',
+          entries,
+          items: entries,
+          total: entries.length,
+          upstreamTotal: Number(nativeRes.total ?? entries.length),
+          truncated: entries.length >= safeLimit,
+        };
+      }
+
+      // 凭据本身失效直接透传错误，避免无效降级扫描
+      if (nativeRes?.code === 'AUTH_EXPIRED' || nativeRes?.code === 'CREDENTIAL_MISSING') {
+        return {
+          ok: false,
+          status: 400,
+          code: nativeRes.code,
+          message: nativeRes.message || '网盘账号登录态已失效，无法执行全盘搜索',
+        };
+      }
+    }
+
+    // 2. 自动优雅降级：受控 BFS 多层递归遍历搜索（默认最深 8 层、大小写不敏感子串模糊匹配）
+    const depthLimit = Math.max(1, Math.min(12, Number(maxDepth || 8)));
+    const callLimit = Math.max(6, Math.min(200, Number(maxApiCalls || 80)));
+    const deadline = Date.now() + Math.max(2000, Number(timeoutMs || 15000));
+
+    const rootVisitKey =
+      provider === 'baidu' || provider === 'google_drive'
+        ? cleanDirPath || startDirId || '/'
+        : startDirId || cleanDirPath || '0';
+    const queue = [{ id: startDirId, path: cleanDirPath, depth: 0 }];
+    const visited = new Set([rootVisitKey]);
+    const entries = [];
+    const seenResult = new Set();
+    let apiCalls = 0;
+    let scannedDirs = 0;
+    let truncated = false;
+
+    while (queue.length > 0 && entries.length < safeLimit) {
+      if (Date.now() >= deadline || apiCalls >= callLimit) {
+        truncated = true;
+        break;
+      }
+      const cur = queue.shift();
+      scannedDirs += 1;
+      let page = 1;
+      let marker = '';
+      let pageCursor = '';
+      let keepPaging = true;
+
+      while (keepPaging && entries.length < safeLimit) {
+        if (Date.now() >= deadline || apiCalls >= callLimit) {
+          truncated = true;
+          break;
+        }
+        apiCalls += 1;
+        let pageRes;
+        try {
+          pageRes = await this._listPageForFolderSize({
+            client,
+            provider,
+            dirId: cur.id,
+            dirPath: cur.path,
+            page,
+            marker,
+            pageCursor,
+          });
+        } catch (err) {
+          pageRes = { ok: false, message: sanitizeDiagnosticMessage(err?.message || err) };
+        }
+
+        if (!pageRes?.ok) {
+          if (cur.depth === 0 && page === 1 && apiCalls === 1) {
+            return {
+              ok: false,
+              status: 400,
+              code: pageRes?.code || 'SEARCH_FAILED',
+              message: pageRes?.message || '全盘深度搜索失败',
+            };
+          }
+          truncated = true;
+          break;
+        }
+
+        const files = Array.isArray(pageRes.files) ? pageRes.files : [];
+        for (const f of files) {
+          const isDir = Boolean(f.dir || f.isdir);
+          const childName = String(f.file_name || f.server_filename || f.name || '').trim();
+          const childId = String(f.fid || f.file_id || f.id || f.fs_id || f.path || '').trim();
+          const parentBase = cur.path === '/' ? '' : cur.path.replace(/\/+$/, '');
+          const rawChildPath = String(f.path || '').trim();
+          const childPath = rawChildPath
+            ? (rawChildPath.startsWith('/') ? rawChildPath : `/${rawChildPath}`)
+            : `${parentBase}/${childName}`;
+
+          if (matchesQuery(childName)) {
+            const entry = formatEntry(
+              { ...f, path: childPath, pdir_fid: cur.id, parent_path: cur.path },
+              { fallbackParentId: cur.id, fallbackParentPath: cur.path }
+            );
+            const rKey = `${entry.id || ''}::${entry.path}`;
+            if (!seenResult.has(rKey)) {
+              seenResult.add(rKey);
+              entries.push(entry);
+              if (entries.length >= safeLimit) {
+                truncated = true;
+                break;
+              }
+            }
+          }
+
+          if (isDir) {
+            const prot = detectSystemProtectedEntry({ ...f, path: childPath, isDir: true }, { provider, isRoot: cur.path === '/' });
+            if (prot.systemProtected) continue;
+            const visitKey = provider === 'baidu' || provider === 'google_drive' ? childPath || childId : childId || childPath;
+            if (visitKey && !visited.has(visitKey)) {
+              if (cur.depth + 1 < depthLimit) {
+                visited.add(visitKey);
+                queue.push({ id: childId, path: childPath, depth: cur.depth + 1 });
+              } else {
+                truncated = true;
+              }
+            }
+          }
+        }
+
+        if (pageRes.hasMore && entries.length < safeLimit) {
+          page = pageRes.nextPage;
+          marker = pageRes.nextMarker;
+          pageCursor = pageRes.nextCursor;
+        } else {
+          keepPaging = false;
+        }
+      }
+    }
+
+    sortEntries(entries);
+    return {
+      ok: true,
+      accountId: aid,
+      provider,
+      query: cleanQuery,
+      strategy: 'deep_bfs',
+      entries,
+      items: entries,
+      total: entries.length,
+      scannedDirs,
+      maxDepth: depthLimit,
+      truncated,
+    };
+  }
+
   /** 在网盘当前目录下新建子文件夹 */
   async createDirectory({ accountId, parentDirId = '', parentDirPath = '/', name = '' } = {}) {
     const safeName = String(name || '').trim();
@@ -596,6 +1052,7 @@ export class CloudFileManager {
     if (!res?.ok) {
       return { ok: false, status: 400, code: res?.code || 'MKDIR_FAILED', message: res?.message || '新建文件夹失败' };
     }
+    this.invalidateFolderSizeCache(accountId);
     this.db.logAudit({ actor: 'user', action: 'files.mkdir', target: accountId, detail: { provider, name: safeName } });
     return {
       ok: true,
@@ -661,6 +1118,7 @@ export class CloudFileManager {
     if (!res?.ok) {
       return { ok: false, status: 400, code: res?.code || 'DELETE_FAILED', message: res?.message || '删除远端文件失败' };
     }
+    this.invalidateFolderSizeCache(accountId);
     this.db.logAudit({ actor: 'user', action: 'files.delete', target: accountId, detail: { provider, count: deletable.length, skippedProtected: skippedProtectedNames.length } });
     return {
       ok: true,
@@ -747,6 +1205,9 @@ export class CloudFileManager {
       }
     }
 
+    if (succeeded > 0) {
+      this.invalidateFolderSizeCache(accountId);
+    }
     this.db.logAudit({
       actor: 'user',
       action: 'files.batch_rename',
@@ -1049,6 +1510,9 @@ export class CloudFileManager {
     }
 
     const succeededFolders = results.filter((r) => r.ok).length;
+    if (totalAttachedCount > 0) {
+      this.invalidateFolderSizeCache(payload.accountId);
+    }
     this.db.logAudit({
       actor: 'user',
       action: 'files.batch_attach_brand_kit',
@@ -1154,6 +1618,7 @@ export class CloudFileManager {
       };
     }
 
+    this.invalidateFolderSizeCache(accountId);
     this.db.logAudit({
       actor: 'user',
       action: 'files.move',
@@ -1396,7 +1861,665 @@ export class CloudFileManager {
   }
 
   /**
-   * 为网盘中已存在的历史文件或文件夹直接生成分享链接，并自动收录写入「03 资料库」（可选顺手推送外部聚合站）。
+   * 全层深度递归采集合集文件夹（或多选目录/文件集合）下每一层的子目录名、有效作品文件名与总容量：
+   * - 不限文件体积大小（1 KB 到 10 TB 全量递归），支持最深 maxDepth（默认 12 层）全层遍历，严格用 visitedIds 防环路；
+   * - 自动过滤广告垃圾文件与纯分集碎片（如 01.mp4 / 第1集.mp4），按层级由浅入深去重汇总，默认上限 3000 项；
+   * - 兼容单文件夹对象或「合集模式」多选条目数组。
+   */
+  async collectCollectionSubItems(
+    accountId,
+    folderEntry,
+    { maxDepth = 12, maxItems = 3000, maxApiCalls = 120, timeoutMs = 25000, includeRootDirs = false } = {}
+  ) {
+    const resolved = this._resolveAccountAndClient(accountId);
+    if (!resolved.ok) {
+      return {
+        ok: false,
+        code: resolved.code,
+        message: resolved.message,
+        subItems: [],
+        totalSizeBytes: 0,
+        sizeText: '',
+        scannedDirs: 0,
+        scannedFiles: 0,
+        maxDepthReached: 0,
+        partial: false,
+      };
+    }
+
+    const { row, client } = resolved;
+    const provider = row.provider;
+    const aid = String(row.id || accountId || '').trim();
+    const depthLimit = Math.max(1, Math.min(20, Number(maxDepth || 12)));
+    const itemLimit = Math.max(1, Math.min(5000, Number(maxItems || 3000)));
+    const callLimit = Math.max(4, Math.min(300, Number(maxApiCalls || 120)));
+    const deadline = Date.now() + Math.max(2000, Number(timeoutMs || 25000));
+
+    const rawEntries = Array.isArray(folderEntry) ? folderEntry : folderEntry ? [folderEntry] : [];
+    const dirsByDepth = [];
+    const filesByDepth = [];
+    const pushBucket = (buckets, depth, val) => {
+      if (!buckets[depth]) buckets[depth] = [];
+      buckets[depth].push(val);
+    };
+
+    const queue = [];
+    const visitedIds = new Set();
+
+    let totalSizeBytes = 0;
+    let cachedFloorBytes = 0;
+    let scannedDirs = 0;
+    let scannedFiles = 0;
+    let maxDepthReached = 0;
+    let apiCalls = 0;
+    let partial = false;
+
+    for (const raw of rawEntries) {
+      if (!raw || typeof raw !== 'object') continue;
+      const fid = String(raw.fid || raw.fileId || raw.id || '').trim();
+      const rawPath = String(raw.path || '').trim();
+      const name = String(raw.name || raw.file_name || raw.server_filename || '').trim();
+      const isDir = Boolean(raw.isDir ?? raw.dir ?? raw.isdir);
+      const entryBytes = Math.max(0, Number(raw.sizeBytes || raw.size || 0));
+
+      if (!isDir) {
+        scannedFiles += 1;
+        totalSizeBytes += entryBytes;
+        const cleaned = cleanSubItemName(name, { isDir: false });
+        if (cleaned) pushBucket(filesByDepth, 0, cleaned);
+        continue;
+      }
+
+      if (includeRootDirs) {
+        const cleanedDir = cleanSubItemName(name, { isDir: true });
+        if (cleanedDir) pushBucket(dirsByDepth, 0, cleanedDir);
+      }
+
+      const folderKey = fid || rawPath;
+      const cached = folderKey ? this._readFolderSizeCache(aid, folderKey, false) : null;
+      if (cached && Number(cached.sizeBytes || 0) > 0) {
+        cachedFloorBytes += Number(cached.sizeBytes || 0);
+      } else if (entryBytes > 0) {
+        cachedFloorBytes += entryBytes;
+      }
+
+      const visitKey = provider === 'baidu' || provider === 'google_drive' ? rawPath || fid : fid || rawPath;
+      if (visitKey && !visitedIds.has(visitKey)) {
+        visitedIds.add(visitKey);
+        queue.push({ id: fid, path: rawPath, depth: 0 });
+      }
+    }
+
+    while (queue.length > 0) {
+      if (Date.now() >= deadline || apiCalls >= callLimit) {
+        partial = true;
+        break;
+      }
+      const cur = queue.shift();
+      if (cur.depth + 1 > maxDepthReached) maxDepthReached = cur.depth + 1;
+      let page = 1;
+      let marker = '';
+      let pageCursor = '';
+      let keepPaging = true;
+
+      while (keepPaging) {
+        if (Date.now() >= deadline || apiCalls >= callLimit) {
+          partial = true;
+          break;
+        }
+        apiCalls += 1;
+        let pageRes;
+        try {
+          pageRes = await this._listPageForFolderSize({
+            client,
+            provider,
+            dirId: cur.id,
+            dirPath: cur.path,
+            page,
+            marker,
+            pageCursor,
+          });
+        } catch (err) {
+          pageRes = { ok: false, message: err?.message || String(err) };
+        }
+        if (!pageRes?.ok) {
+          partial = true;
+          break;
+        }
+
+        const files = Array.isArray(pageRes.files) ? pageRes.files : [];
+        if (pageRes.truncatedNoNextToken) partial = true;
+
+        for (const f of files) {
+          const isDir = Boolean(f.dir || f.isdir);
+          const childName = String(f.file_name || f.server_filename || f.name || '').trim();
+          const childId = String(f.fid || f.file_id || f.id || f.fs_id || f.path || '').trim();
+          const childPath =
+            String(f.path || '').trim() ||
+            (provider === 'baidu' || provider === 'google_drive'
+              ? `${String(cur.path || '/').replace(/\/+$/, '')}/${childName}`
+              : '');
+
+          if (!isDir) {
+            scannedFiles += 1;
+            totalSizeBytes += Math.max(0, Number(f.size || 0));
+            const cleaned = cleanSubItemName(childName, { isDir: false });
+            if (cleaned) pushBucket(filesByDepth, cur.depth, cleaned);
+            continue;
+          }
+
+          scannedDirs += 1;
+          const prot = detectSystemProtectedEntry({ ...f, path: childPath }, { provider, isRoot: false });
+          if (prot.systemProtected) continue;
+
+          const cleanedDir = cleanSubItemName(childName, { isDir: true });
+          if (cleanedDir) pushBucket(dirsByDepth, cur.depth, cleanedDir);
+
+          const visitKey = provider === 'baidu' || provider === 'google_drive' ? childPath || childId : childId || childPath;
+          if (visitKey && !visitedIds.has(visitKey) && cur.depth + 1 < depthLimit) {
+            visitedIds.add(visitKey);
+            queue.push({ id: childId, path: childPath, depth: cur.depth + 1 });
+          } else if (visitKey && !visitedIds.has(visitKey) && cur.depth + 1 >= depthLimit) {
+            partial = true;
+          }
+        }
+
+        if (pageRes.hasMore) {
+          page = pageRes.nextPage;
+          marker = pageRes.nextMarker;
+          pageCursor = pageRes.nextCursor;
+        } else {
+          keepPaging = false;
+        }
+      }
+    }
+
+    // 由浅入深汇总全部层级（优先各层子目录名，再各层有效作品文件名，确保深层子作品绝不丢失）
+    const subItems = [];
+    const seenNames = new Set();
+    const appendFrom = (arr) => {
+      if (!Array.isArray(arr)) return;
+      for (const name of arr) {
+        const key = name.toLowerCase();
+        if (seenNames.has(key)) continue;
+        seenNames.add(key);
+        subItems.push(name);
+        if (subItems.length >= itemLimit) return;
+      }
+    };
+    const totalLevels = Math.max(dirsByDepth.length, filesByDepth.length);
+    for (let d = 0; d < totalLevels && subItems.length < itemLimit; d++) {
+      appendFrom(dirsByDepth[d]);
+    }
+    for (let d = 0; d < totalLevels && subItems.length < itemLimit; d++) {
+      appendFrom(filesByDepth[d]);
+    }
+
+    const finalBytes = Math.max(totalSizeBytes, cachedFloorBytes);
+    return {
+      ok: true,
+      subItems,
+      totalSizeBytes: finalBytes,
+      sizeText: finalBytes > 0 ? formatShareBytesHuman(finalBytes) : '',
+      scannedDirs,
+      scannedFiles,
+      maxDepthReached,
+      partial,
+    };
+  }
+
+  /**
+   * 通过免登录分享目录树全层深度递归钻取（inspectShareContents）采集分享链下全部层级的子作品名与总容量（不限体积，默认 maxDepth=12 / maxItems=3000 / maxApiCalls=120 / timeoutMs=25000）。
+   */
+  async _collectSubItemsFromShareLink(
+    link,
+    { maxDepth = 12, maxItems = 3000, maxApiCalls = 120, timeoutMs = 25000 } = {}
+  ) {
+    const shareUrl = String(link?.shareUrl || link?.url || '').trim();
+    if (!shareUrl) return { ok: false, subItems: [], totalSizeBytes: 0, scannedDirs: 0, scannedFiles: 0, maxDepthReached: 0 };
+
+    const depthLimit = Math.max(1, Math.min(20, Number(maxDepth || 12)));
+    const itemLimit = Math.max(1, Math.min(5000, Number(maxItems || 3000)));
+    const callLimit = Math.max(2, Math.min(300, Number(maxApiCalls || 120)));
+    const deadline = Date.now() + Math.max(2000, Number(timeoutMs || 25000));
+
+    const rootRes = await inspectShareContents({
+      shareUrl,
+      passcode: link.passcode || '',
+      provider: link.provider || '',
+      dirId: '',
+      dirPath: '',
+      pool: this.pool,
+      httpClient: this.httpClient,
+    });
+    if (!rootRes?.ok) {
+      return { ok: false, message: rootRes?.message || '分享目录树读取失败', subItems: [], totalSizeBytes: 0, scannedDirs: 0, scannedFiles: 0, maxDepthReached: 0 };
+    }
+
+    let apiCalls = 1;
+    let totalSizeBytes = Math.max(0, Number(rootRes.totalSizeBytes || 0));
+    let scannedBytes = 0;
+    let scannedDirs = 0;
+    let scannedFiles = 0;
+    let maxDepthReached = 1;
+
+    const rootItems = Array.isArray(rootRes.items) ? rootRes.items : [];
+    const dirsByDepth = [];
+    const filesByDepth = [];
+    const pushBucket = (buckets, depth, val) => {
+      if (!buckets[depth]) buckets[depth] = [];
+      buckets[depth].push(val);
+    };
+
+    const queue = [];
+    const visitedIds = new Set();
+
+    // 若分享根下只有 1 个外层总文件夹（最常见的大合集分享结构），自动将其视为深度 0 穿透展开全层子树
+    const singleWrapperDir = rootItems.length === 1 && rootItems[0].isDir ? rootItems[0] : null;
+    if (singleWrapperDir) {
+      const wKey = singleWrapperDir.fid || singleWrapperDir.path;
+      if (wKey) {
+        visitedIds.add(wKey);
+        queue.push({ dirId: singleWrapperDir.fid, dirPath: singleWrapperDir.path, depth: 0 });
+      }
+    } else {
+      for (const it of rootItems) {
+        if (!it.isDir) {
+          scannedFiles += 1;
+          scannedBytes += Math.max(0, Number(it.sizeBytes || 0));
+          const c = cleanSubItemName(it.name, { isDir: false });
+          if (c) pushBucket(filesByDepth, 0, c);
+        } else {
+          scannedDirs += 1;
+          const c = cleanSubItemName(it.name, { isDir: true });
+          if (c) pushBucket(dirsByDepth, 0, c);
+          const k = it.fid || it.path;
+          if (k && !visitedIds.has(k) && depthLimit > 1) {
+            visitedIds.add(k);
+            queue.push({ dirId: it.fid, dirPath: it.path, depth: 1 });
+          }
+        }
+      }
+    }
+
+    while (queue.length > 0 && apiCalls < callLimit && Date.now() < deadline) {
+      const cur = queue.shift();
+      if (cur.depth + 1 > maxDepthReached) maxDepthReached = cur.depth + 1;
+      apiCalls += 1;
+      const subRes = await inspectShareContents({
+        shareUrl,
+        passcode: link.passcode || '',
+        provider: link.provider || rootRes.provider || '',
+        dirId: cur.dirId,
+        dirPath: cur.dirPath,
+        pool: this.pool,
+        httpClient: this.httpClient,
+      });
+      if (!subRes?.ok) continue;
+      for (const it of subRes.items || []) {
+        if (!it.isDir) {
+          scannedFiles += 1;
+          scannedBytes += Math.max(0, Number(it.sizeBytes || 0));
+          const c = cleanSubItemName(it.name, { isDir: false });
+          if (c) pushBucket(filesByDepth, cur.depth, c);
+        } else {
+          scannedDirs += 1;
+          const c = cleanSubItemName(it.name, { isDir: true });
+          if (c) pushBucket(dirsByDepth, cur.depth, c);
+          const k = it.fid || it.path;
+          if (k && !visitedIds.has(k) && cur.depth + 1 < depthLimit) {
+            visitedIds.add(k);
+            queue.push({ dirId: it.fid, dirPath: it.path, depth: cur.depth + 1 });
+          }
+        }
+      }
+    }
+
+    const subItems = [];
+    const seen = new Set();
+    const appendFrom = (arr) => {
+      if (!Array.isArray(arr)) return;
+      for (const name of arr) {
+        const key = name.toLowerCase();
+        if (seen.has(key)) continue;
+        seen.add(key);
+        subItems.push(name);
+        if (subItems.length >= itemLimit) return;
+      }
+    };
+    const totalLevels = Math.max(dirsByDepth.length, filesByDepth.length);
+    for (let d = 0; d < totalLevels && subItems.length < itemLimit; d++) {
+      appendFrom(dirsByDepth[d]);
+    }
+    for (let d = 0; d < totalLevels && subItems.length < itemLimit; d++) {
+      appendFrom(filesByDepth[d]);
+    }
+
+    const finalBytes = Math.max(totalSizeBytes, scannedBytes);
+    return {
+      ok: true,
+      provider: rootRes.provider || link.provider || '',
+      subItems,
+      totalSizeBytes: finalBytes,
+      sizeText: finalBytes > 0 ? formatShareBytesHuman(finalBytes) : '',
+      scannedDirs,
+      scannedFiles,
+      maxDepthReached,
+    };
+  }
+
+  /**
+   * 手动刷新资料库已有合集条目的全层内层子作品索引与容量（不限体积，默认全层递归 maxDepth=12 / maxItems=3000）：
+   * 1. 优先复用建链时记录的云盘源目录 (meta.sourceAccountId + meta.sourceEntries) 全层递归扫描；
+   * 2. 无源目录或源目录失效时，自动免登录递归钻取资料库公开分享链树 (inspectShareContents) 采集全部嵌套子作品；
+   * 3. 同步写回 library_items.sub_items_json / size_bytes / aliases（并入前 30 核心作品名），可选立即推送外部聚合站。
+   */
+  async refreshLibraryItemIndex(
+    itemId,
+    { maxDepth = 12, maxItems = 3000, maxApiCalls = 120, timeoutMs = 25000, autoPush = false, pushTargetIds = [] } = {}
+  ) {
+    if (!this.library || typeof this.library.getItem !== 'function') {
+      return { ok: false, status: 500, code: 'LIBRARY_UNAVAILABLE', message: '资料库模块未就绪' };
+    }
+    const cleanId = String(itemId || '').trim();
+    const item = this.library.getItem(cleanId);
+    if (!item) {
+      return { ok: false, status: 404, code: 'ITEM_NOT_FOUND', message: '资料不存在' };
+    }
+
+    let collected = null;
+    let indexSource = '';
+    const errors = [];
+
+    const meta = item.meta && typeof item.meta === 'object' ? item.meta : {};
+    if (meta.sourceAccountId && Array.isArray(meta.sourceEntries) && meta.sourceEntries.length > 0) {
+      const dirRes = await this.collectCollectionSubItems(meta.sourceAccountId, meta.sourceEntries, {
+        maxDepth,
+        maxItems,
+        maxApiCalls,
+        timeoutMs,
+        includeRootDirs: meta.sourceEntries.length > 1,
+      });
+      if (dirRes.ok && (dirRes.subItems.length > 0 || dirRes.totalSizeBytes > 0)) {
+        collected = dirRes;
+        indexSource = 'cloud_source_dir';
+      } else if (dirRes.message) {
+        errors.push(`源目录扫描：${dirRes.message}`);
+      }
+    }
+
+    if (!collected) {
+      const shareLinks = (item.links || []).filter(
+        (l) => l.status !== 'dead' && !l.isVoid && l.status !== 'saved_no_share' && Boolean(String(l.shareUrl || '').trim())
+      );
+      for (const lnk of shareLinks) {
+        const treeRes = await this._collectSubItemsFromShareLink(lnk, { maxDepth, maxItems, maxApiCalls, timeoutMs });
+        if (treeRes.ok && (treeRes.subItems.length > 0 || treeRes.totalSizeBytes > 0)) {
+          collected = treeRes;
+          indexSource = `share_tree:${treeRes.provider || lnk.provider || 'unknown'}`;
+          break;
+        }
+        if (treeRes.message) errors.push(`${lnk.provider || '分享链'}：${treeRes.message}`);
+      }
+    }
+
+    if (!collected) {
+      return {
+        ok: false,
+        status: 400,
+        code: 'REFRESH_INDEX_FAILED',
+        message: errors.length > 0
+          ? `刷新内层索引未获取到子作品列表（${errors.join('；')}）`
+          : '该资料缺少可访问的云盘源目录或公开分享链，无法刷新内层索引',
+      };
+    }
+
+    const titleLower = String(item.title || '').trim().toLowerCase();
+    const cleanedSubItems = (collected.subItems || []).filter((s) => String(s || '').trim().toLowerCase() !== titleLower);
+    const nextSizeBytes = Math.max(Number(item.sizeBytes || 0), Number(collected.totalSizeBytes || 0));
+    const nextSizeText = nextSizeBytes > 0 ? formatShareBytesHuman(nextSizeBytes) : String(item.sizeText || '');
+    const mergedAliases = [...new Set([...(Array.isArray(item.aliases) ? item.aliases : []), ...cleanedSubItems.slice(0, 30)])];
+
+    const updatedItem = this.library.updateItem(cleanId, {
+      subItems: cleanedSubItems,
+      aliases: mergedAliases,
+      sizeBytes: nextSizeBytes,
+      sizeText: nextSizeText,
+      fileCount: Math.max(Number(item.fileCount || 0), Number(collected.scannedFiles || 0)),
+      meta: {
+        ...meta,
+        sizeText: nextSizeText,
+        collectionCount: cleanedSubItems.length,
+        maxDepthReached: Number(collected.maxDepthReached || 0),
+        lastIndexedAt: new Date().toISOString(),
+        indexSource,
+      },
+    });
+
+    if (this.eventBus) {
+      this.eventBus.emit('library.update', {
+        action: 'index_refreshed',
+        itemId: cleanId,
+        subItemsCount: cleanedSubItems.length,
+      });
+    }
+
+    let pushResult = null;
+    if (autoPush && this.pushTargets && typeof this.pushTargets.pushLibraryItem === 'function') {
+      try {
+        pushResult = await this.pushTargets.pushLibraryItem(cleanId, {
+          targetIds: Array.isArray(pushTargetIds) ? pushTargetIds : [],
+        });
+      } catch (err) {
+        pushResult = { ok: false, message: sanitizeDiagnosticMessage(err?.message || err) };
+      }
+    }
+
+    return {
+      ok: true,
+      itemId: cleanId,
+      source: indexSource,
+      subItems: cleanedSubItems,
+      subItemsCount: cleanedSubItems.length,
+      collectionCount: cleanedSubItems.length,
+      maxDepthReached: Number(collected.maxDepthReached || 0),
+      sizeBytes: nextSizeBytes,
+      sizeText: nextSizeText,
+      pushed: Boolean(pushResult?.ok),
+      pushMessage: pushResult?.message || '',
+      item: updatedItem,
+      message: `已完成全层深度索引刷新：共收录 ${cleanedSubItems.length} 项子作品${nextSizeText ? `（总容量 ${nextSizeText}）` : ''}${pushResult?.ok ? ' · 已同步推送聚合站' : ''}`,
+    };
+  }
+
+  /**
+   * 一键全库刷新资料库条目的全层内层子作品索引与体积，并可选批量推送同步外部聚合站：
+   * - onlyEmpty=false（默认）刷新全部条目；onlyEmpty=true 仅补全尚无内层索引的历史老条目；
+   * - syncPushTargets=true 时，自动将刷新出内层索引的条目批量推送同步至默认已启用的外部聚合站（如 https://so.heyangai.com）。
+   */
+  async refreshAllLibraryIndexes({
+    syncPushTargets = false,
+    onlyEmpty = false,
+    itemIds = [],
+    pushTargetIds = [],
+    maxDepth = 12,
+    maxItems = 3000,
+    maxApiCalls = 120,
+    timeoutMs = 25000,
+  } = {}) {
+    if (!this.library || typeof this.library.listItems !== 'function') {
+      return { ok: false, status: 500, code: 'LIBRARY_UNAVAILABLE', message: '资料库模块未就绪' };
+    }
+
+    const wantOnlyEmpty = Boolean(onlyEmpty);
+    const wantSyncPush = Boolean(syncPushTargets);
+    const allItems = this.library.listItems({ limit: 5000 }).items || [];
+    const allowIds = Array.isArray(itemIds) && itemIds.length > 0 ? new Set(itemIds.map((x) => String(x || '').trim()).filter(Boolean)) : null;
+    const scopedItems = allowIds ? allItems.filter((it) => allowIds.has(it.id)) : allItems;
+
+    const total = scopedItems.length;
+    let refreshed = 0;
+    let skipped = 0;
+    let failed = 0;
+    let pushed = 0;
+    let totalSubItems = 0;
+    const details = [];
+    const refreshedEntriesForPush = [];
+
+    for (const it of scopedItems) {
+      const existingCount = Array.isArray(it.subItems) ? it.subItems.length : 0;
+      if (wantOnlyEmpty && existingCount > 0) {
+        skipped += 1;
+        details.push({
+          itemId: it.id,
+          title: it.title,
+          ok: true,
+          skipped: true,
+          subItemsCount: existingCount,
+          sizeBytes: Number(it.sizeBytes || 0),
+          sizeText: String(it.sizeText || ''),
+          source: 'existing',
+          pushed: false,
+          pushMessage: '',
+          message: `已有 ${existingCount} 项内层索引，按 onlyEmpty 策略跳过`,
+        });
+        continue;
+      }
+
+      try {
+        const r = await this.refreshLibraryItemIndex(it.id, {
+          maxDepth,
+          maxItems,
+          maxApiCalls,
+          timeoutMs,
+          autoPush: false,
+        });
+        if (r?.ok) {
+          refreshed += 1;
+          const cnt = Number(r.subItemsCount || 0);
+          totalSubItems += cnt;
+          const detailRow = {
+            itemId: it.id,
+            title: it.title,
+            ok: true,
+            skipped: false,
+            subItemsCount: cnt,
+            sizeBytes: Number(r.sizeBytes || 0),
+            sizeText: String(r.sizeText || ''),
+            source: String(r.source || ''),
+            pushed: false,
+            pushMessage: '',
+            message: r.message || `已收录 ${cnt} 项内层作品`,
+          };
+          details.push(detailRow);
+          if (wantSyncPush && cnt > 0) {
+            refreshedEntriesForPush.push(detailRow);
+          }
+        } else {
+          failed += 1;
+          details.push({
+            itemId: it.id,
+            title: it.title,
+            ok: false,
+            skipped: false,
+            subItemsCount: existingCount,
+            sizeBytes: Number(it.sizeBytes || 0),
+            sizeText: String(it.sizeText || ''),
+            source: '',
+            pushed: false,
+            pushMessage: '',
+            message: r?.message || '刷新内层索引失败',
+          });
+        }
+      } catch (err) {
+        failed += 1;
+        details.push({
+          itemId: it.id,
+          title: it.title,
+          ok: false,
+          skipped: false,
+          subItemsCount: existingCount,
+          sizeBytes: Number(it.sizeBytes || 0),
+          sizeText: String(it.sizeText || ''),
+          source: '',
+          pushed: false,
+          pushMessage: '',
+          message: sanitizeDiagnosticMessage(err?.message || err || '刷新内层索引异常'),
+        });
+      }
+    }
+
+    let pushWarning = '';
+    if (wantSyncPush && refreshedEntriesForPush.length > 0) {
+      if (!this.pushTargets || typeof this.pushTargets.pushLibraryItem !== 'function') {
+        pushWarning = '外部推送模块未就绪，已跳过聚合站同步';
+      } else {
+        const configuredTargets = typeof this.pushTargets.listTargets === 'function'
+          ? this.pushTargets.listTargets().filter((t) => t.enabled !== false)
+          : [];
+        if (configuredTargets.length === 0 && (!Array.isArray(pushTargetIds) || pushTargetIds.length === 0)) {
+          pushWarning = '尚未配置已启用的外部推送站点，已完成本地索引刷新';
+        } else {
+          for (const row of refreshedEntriesForPush) {
+            try {
+              const pRes = await this.pushTargets.pushLibraryItem(row.itemId, {
+                targetIds: Array.isArray(pushTargetIds) ? pushTargetIds : [],
+              });
+              row.pushed = Boolean(pRes?.ok);
+              row.pushMessage = String(pRes?.message || '');
+              if (pRes?.ok) pushed += 1;
+            } catch (err) {
+              row.pushed = false;
+              row.pushMessage = sanitizeDiagnosticMessage(err?.message || err || '推送聚合站异常');
+            }
+          }
+        }
+      }
+    }
+
+    if (this.db && typeof this.db.logAudit === 'function') {
+      this.db.logAudit({
+        actor: 'user',
+        action: 'library.refresh_all_index',
+        target: 'library',
+        detail: { total, refreshed, skipped, failed, totalSubItems, pushed, onlyEmpty: wantOnlyEmpty, syncPushTargets: wantSyncPush },
+      });
+    }
+    if (this.eventBus) {
+      this.eventBus.emit('library.update', {
+        action: 'batch_index_refreshed',
+        total,
+        refreshed,
+        skipped,
+        failed,
+        totalSubItems,
+        pushed,
+      });
+    }
+
+    return {
+      ok: true,
+      total,
+      refreshed,
+      skipped,
+      totalSubItems,
+      pushed,
+      failed,
+      syncPushTargets: wantSyncPush,
+      onlyEmpty: wantOnlyEmpty,
+      ...(pushWarning ? { pushWarning } : {}),
+      details,
+      message: `全库索引刷新完成：共扫描 ${total} 条，成功刷新 ${refreshed} 条（累计收录 ${totalSubItems} 项内层作品）${skipped ? `，跳过已有 ${skipped} 条` : ''}${wantSyncPush ? `，已同步推送聚合站 ${pushed} 条` : ''}${failed ? `，${failed} 条暂无法提取` : ''}`,
+    };
+  }
+
+  /** 兼容命名别名：createShareAndIngest -> shareAndIndexEntries */
+  async createShareAndIngest(options = {}) {
+    return this.shareAndIndexEntries(options);
+  }
+
+  /**
+   * 为网盘中已存在的历史文件或文件夹直接生成分享链接，并自动收录写入「03 资料库」（默认不限体积全层深度递归采集子作品名并可选推送外部聚合站）。
    * 彻底补齐“用户自行保存/历史存量资料无法一键生成分享链并纳入拉新资料库”的闭环！
    */
   async shareAndIndexEntries({
@@ -1408,6 +2531,9 @@ export class CloudFileManager {
     summary = '',
     passcode = '',
     addToLibrary = true,
+    indexSubItems = true,
+    maxIndexDepth = 12,
+    maxIndexItems = 3000,
     autoPush = false,
     pushTargetIds = [],
   } = {}) {
@@ -1463,6 +2589,7 @@ export class CloudFileManager {
     }
 
     const shareMode = mode === 'bundle' && validItems.length > 1 ? 'bundle' : 'each';
+    const shouldIndexSubItems = indexSubItems !== false;
     const groups =
       shareMode === 'bundle'
         ? [
@@ -1483,12 +2610,13 @@ export class CloudFileManager {
     let succeededCount = 0;
     let indexedCount = 0;
     let pushedCount = 0;
+    let totalSubItemsIndexed = 0;
 
     for (const grp of groups) {
       const fids = grp.entries.map((e) => e.fid);
       const fsIds = grp.entries.map((e) => e.fsId || e.fid);
       const paths = grp.entries.map((e) => e.path || e.name).filter(Boolean);
-      const totalBytes = grp.entries.reduce((s, e) => s + Number(e.sizeBytes || 0), 0);
+      const baseBytes = grp.entries.reduce((s, e) => s + Number(e.sizeBytes || 0), 0);
       const cleanPwd = String(passcode || '').trim().slice(0, 8);
       const singleIsDir = grp.entries.length === 1 ? grp.entries[0].isDir : undefined;
 
@@ -1517,18 +2645,61 @@ export class CloudFileManager {
         }
 
         succeededCount += 1;
+        let subItems = [];
+        let finalBytes = baseBytes;
+        let finalFileCount = grp.entries.length;
+        const hasDirOrMulti = grp.entries.some((e) => e.isDir) || grp.entries.length > 1;
+
+        if (shouldIndexSubItems && hasDirOrMulti) {
+          try {
+            const idxRes = await this.collectCollectionSubItems(account.id, grp.entries, {
+              maxDepth: maxIndexDepth,
+              maxItems: maxIndexItems,
+              includeRootDirs: shareMode === 'bundle',
+            });
+            if (idxRes?.ok) {
+              const grpTitleLow = String(grp.title || '').trim().toLowerCase();
+              subItems = (idxRes.subItems || []).filter((s) => String(s || '').trim().toLowerCase() !== grpTitleLow);
+              finalBytes = Math.max(baseBytes, Number(idxRes.totalSizeBytes || 0));
+              finalFileCount = Math.max(grp.entries.length, Number(idxRes.scannedFiles || 0));
+            }
+          } catch {
+            // 内层索引扫描异常绝不阻断主建链与入库流程
+          }
+        }
+        const finalSizeText = finalBytes > 0 ? formatShareBytesHuman(finalBytes) : '';
+        totalSubItemsIndexed += subItems.length;
+
         let libraryItem = null;
         let pushResult = null;
 
         if (addToLibrary !== false && this.library && typeof this.library.createItem === 'function') {
           const itemCategory = String(category || '').trim() || classifyFileCategory(grp.title) || 'other';
+          const coreAliases = subItems.slice(0, 30);
           libraryItem = this.library.createItem({
             title: grp.title,
+            aliases: coreAliases,
+            subItems,
             category: itemCategory,
             summary: String(summary || '').trim(),
             sourceType: 'cloud_existing',
-            sizeBytes: totalBytes,
-            fileCount: grp.entries.length,
+            sizeBytes: finalBytes,
+            sizeText: finalSizeText,
+            fileCount: finalFileCount,
+            meta: {
+              sourceAccountId: account.id,
+              sourceProvider: provider,
+              sourceEntries: grp.entries.map((e) => ({
+                fid: e.fid,
+                path: e.path,
+                name: e.name,
+                isDir: Boolean(e.isDir),
+                sizeBytes: Number(e.sizeBytes || 0),
+              })),
+              sizeText: finalSizeText,
+              collectionCount: subItems.length,
+              lastIndexedAt: shouldIndexSubItems && hasDirOrMulti ? new Date().toISOString() : null,
+            },
             links: [
               {
                 provider,
@@ -1562,6 +2733,10 @@ export class CloudFileManager {
           shareUrl,
           passcode: finalPwd,
           libraryItemId: libraryItem?.id || '',
+          subItemsCount: subItems.length,
+          subItemsPreview: subItems.slice(0, 10),
+          sizeBytes: finalBytes,
+          sizeText: finalSizeText,
           pushed: Boolean(pushResult?.ok),
           pushMessage: pushResult?.message || '',
         });
@@ -1594,13 +2769,524 @@ export class CloudFileManager {
       succeededCount,
       failedCount,
       indexedCount,
+      totalSubItemsIndexed,
       pushedCount,
       skippedProtectedCount: skippedProtected.length,
       results,
       message:
         succeededCount > 0
-          ? `已成功生成 ${succeededCount}/${results.length} 条真实分享链接${indexedCount ? `并收录入资料库` : ''}${pushedCount ? ` · 已自动推送 ${pushedCount} 条上架外部聚合站` : ''}${failedCount ? `（${failedCount} 项失败）` : ''}`
+          ? `已成功生成 ${succeededCount}/${results.length} 条真实分享链接${indexedCount ? `并收录入资料库` : ''}${totalSubItemsIndexed ? `（自动索引 ${totalSubItemsIndexed} 项内层作品）` : ''}${pushedCount ? ` · 已自动推送 ${pushedCount} 条上架外部聚合站` : ''}${failedCount ? `（${failedCount} 项失败）` : ''}`
           : results[0]?.message || '生成分享链接失败，请检查该网盘登录态或文件分享权限',
+    };
+  }
+
+  /** 按 accountId 清理文件夹体积内存缓存（建目录/删除/重命名/移动/投放品牌件后自动调用） */
+  invalidateFolderSizeCache(accountId = '') {
+    if (!this._folderSizeCache) return 0;
+    const aid = String(accountId || '').trim();
+    if (!aid) {
+      const count = this._folderSizeCache.size;
+      this._folderSizeCache.clear();
+      return count;
+    }
+    const prefix = `${aid}:`;
+    let removed = 0;
+    for (const key of this._folderSizeCache.keys()) {
+      if (key.startsWith(prefix)) {
+        this._folderSizeCache.delete(key);
+        removed += 1;
+      }
+    }
+    return removed;
+  }
+
+  _readFolderSizeCache(accountId, folderKey, deep) {
+    if (!this._folderSizeCache) return null;
+    const now = Date.now();
+    const readValid = (k) => {
+      const hit = this._folderSizeCache.get(k);
+      if (!hit) return null;
+      if (hit.expiresAt <= now) {
+        this._folderSizeCache.delete(k);
+        return null;
+      }
+      return hit.value;
+    };
+
+    const primaryKey = `${accountId}:${folderKey}:${deep ? 1 : 0}`;
+    const primary = readValid(primaryKey);
+    if (primary) return { ...primary, cached: true };
+
+    if (!deep) {
+      const deepHit = readValid(`${accountId}:${folderKey}:1`);
+      if (deepHit) return { ...deepHit, cached: true };
+    } else {
+      const normalHit = readValid(`${accountId}:${folderKey}:0`);
+      if (normalHit && normalHit.partial === false) {
+        return { ...normalHit, cached: true };
+      }
+    }
+    return null;
+  }
+
+  _writeFolderSizeCache(accountId, folderKey, deep, value) {
+    if (!this._folderSizeCache || !value || value.error) return;
+    const now = Date.now();
+    if (this._folderSizeCache.size >= FOLDER_SIZE_CACHE_MAX_ENTRIES) {
+      let pruned = 0;
+      for (const [k, v] of this._folderSizeCache.entries()) {
+        if (v.expiresAt <= now || pruned < 200) {
+          this._folderSizeCache.delete(k);
+          pruned += 1;
+        }
+        if (this._folderSizeCache.size < FOLDER_SIZE_CACHE_MAX_ENTRIES - 100) break;
+      }
+    }
+    const cacheKey = `${accountId}:${folderKey}:${deep ? 1 : 0}`;
+    this._folderSizeCache.set(cacheKey, {
+      expiresAt: now + FOLDER_SIZE_CACHE_TTL_MS,
+      value: { ...value, cached: false },
+    });
+  }
+
+  async _listPageForFolderSize({ client, provider, dirId = '', dirPath = '/', page = 1, marker = '', pageCursor = '' } = {}) {
+    if (provider === 'baidu') {
+      const targetDir = String(dirPath || dirId || '/').startsWith('/')
+        ? String(dirPath || dirId || '/')
+        : `/${String(dirPath || dirId || '')}`;
+      const res = await client.listDir({ dir: targetDir, page, num: 200 });
+      if (!res?.ok) return res;
+      const files = Array.isArray(res.files) ? res.files : [];
+      return {
+        ok: true,
+        files,
+        hasMore: files.length >= 200,
+        nextPage: page + 1,
+        nextMarker: '',
+        nextCursor: '',
+        truncatedNoNextToken: false,
+      };
+    }
+    if (provider === 'aliyun') {
+      const pid = !dirId || dirId === '0' || dirId === '/' ? 'root' : dirId;
+      const res = await client.listDir({ parentFileId: pid, limit: 200, marker });
+      if (!res?.ok) return res;
+      const files = Array.isArray(res.files) ? res.files : [];
+      const nextMarker = String(res.next_marker || '').trim();
+      return {
+        ok: true,
+        files,
+        hasMore: Boolean(nextMarker && nextMarker !== marker),
+        nextPage: page + 1,
+        nextMarker,
+        nextCursor: '',
+        truncatedNoNextToken: false,
+      };
+    }
+    if (provider === 'caiyun') {
+      const pid = !dirId || dirId === '0' || dirId === 'root' ? '/' : dirId;
+      const res = await client.listDir({ parentFileId: pid, pageSize: 200, pageCursor });
+      if (!res?.ok) return res;
+      const files = Array.isArray(res.files) ? res.files : [];
+      const nextCursor = String(res.next_cursor || '').trim();
+      return {
+        ok: true,
+        files,
+        hasMore: Boolean(nextCursor && nextCursor !== pageCursor),
+        nextPage: page + 1,
+        nextMarker: '',
+        nextCursor,
+        truncatedNoNextToken: false,
+      };
+    }
+    if (provider === 'xunlei') {
+      const pid = dirId === '0' || dirId === '/' || dirId === 'root' ? '' : dirId;
+      const res = await client.listDir({ parentId: pid, limit: 200 });
+      if (!res?.ok) return res;
+      const files = Array.isArray(res.files) ? res.files : [];
+      return {
+        ok: true,
+        files,
+        hasMore: false,
+        nextPage: page + 1,
+        nextMarker: '',
+        nextCursor: '',
+        truncatedNoNextToken: files.length >= 200,
+      };
+    }
+    if (provider === 'google_drive') {
+      const cleanPath = String(dirPath || '').replace(/^\/+|\/+$/g, '');
+      const res = await client.listDir({ remoteDir: cleanPath, parentId: dirId, pageSize: 200 });
+      if (!res?.ok) return res;
+      const files = Array.isArray(res.files) ? res.files : [];
+      return {
+        ok: true,
+        files,
+        hasMore: false,
+        nextPage: page + 1,
+        nextMarker: '',
+        nextCursor: '',
+        truncatedNoNextToken: files.length >= 200,
+      };
+    }
+    // quark / uc
+    const pid = !dirId || dirId === '/' || dirId === 'root' ? '0' : dirId;
+    const res = await client.listDir({ pdirFid: pid, page, size: 200 });
+    if (!res?.ok) return res;
+    const files = Array.isArray(res.files) ? res.files : [];
+    const total = Number(res.total ?? files.length);
+    const hasMore = files.length >= 200 && page * 200 < total;
+    return {
+      ok: true,
+      files,
+      hasMore,
+      nextPage: page + 1,
+      nextMarker: '',
+      nextCursor: '',
+      truncatedNoNextToken: false,
+    };
+  }
+
+  async _computeSingleFolderSize({ client, provider, folder, deep = false, limits = FOLDER_SIZE_NORMAL_LIMITS } = {}) {
+    const id = String(folder?.id || folder?.fid || folder?.fileId || '').trim();
+    const rawPath = String(folder?.path || '').trim();
+    const resultBase = {
+      id: id || rawPath,
+      path: rawPath,
+      sizeBytes: 0,
+      sizeText: '0 B',
+      fileCount: 0,
+      dirCount: 0,
+      partial: false,
+      cached: false,
+      error: '',
+    };
+
+    if (!id && !rawPath) {
+      return { ...resultBase, error: '缺少目录标识 (id/path)' };
+    }
+
+    // 1. Google Drive 专属快车道（优先 rclone size --json，原生 Drive API v3 走 pageSize=1000 批量统计）
+    if (provider === 'google_drive' && typeof client.getFolderSize === 'function') {
+      try {
+        const gd = await client.getFolderSize({
+          folderId: id,
+          folderPath: rawPath,
+          deep,
+          maxDepth: limits.maxDepth,
+          maxApiCalls: limits.maxApiCalls,
+          timeoutMs: limits.timeoutMs,
+        });
+        if (gd?.ok) {
+          const bytes = Math.max(0, Number(gd.sizeBytes || 0));
+          return {
+            ...resultBase,
+            sizeBytes: bytes,
+            sizeText: formatShareBytesHuman(bytes),
+            fileCount: Math.max(0, Number(gd.fileCount || 0)),
+            dirCount: Math.max(0, Number(gd.dirCount || 0)),
+            partial: Boolean(gd.partial),
+          };
+        }
+        return {
+          ...resultBase,
+          error: sanitizeDiagnosticMessage(gd?.message || 'Google Drive 目录体积统计失败'),
+        };
+      } catch (err) {
+        return {
+          ...resultBase,
+          error: sanitizeDiagnosticMessage(err?.message || err || 'Google Drive 目录体积统计异常'),
+        };
+      }
+    }
+
+    const deadline = Date.now() + Math.max(1500, Number(limits.timeoutMs || 6000));
+
+    // 2. 百度网盘专属快车道：优先 /api/listall?recursion=1 一次分页拉扁平后代列表
+    if (provider === 'baidu' && typeof client.listAllRecursive === 'function') {
+      const targetDir = `/${String(rawPath || id || '/').replace(/^\/+|\/+$/g, '')}`;
+      let start = 0;
+      let calls = 0;
+      let sizeBytes = 0;
+      let fileCount = 0;
+      let dirCount = 0;
+      let partial = false;
+      let fastOk = true;
+      let fatalError = '';
+
+      while (true) {
+        if (Date.now() >= deadline || calls >= limits.maxApiCalls) {
+          partial = true;
+          break;
+        }
+        calls += 1;
+        let res;
+        try {
+          res = await client.listAllRecursive({ dir: targetDir, limit: 1000, start });
+        } catch (err) {
+          res = { ok: false, code: 'NETWORK_ERROR', message: err?.message || String(err) };
+        }
+        if (!res?.ok) {
+          if (calls === 1) {
+            if (res?.code === 'AUTH_EXPIRED' || res?.code === 'RATE_LIMITED' || res?.code === 'CREDENTIAL_MISSING') {
+              fatalError = sanitizeDiagnosticMessage(res?.message || '百度目录统计失败');
+            }
+            fastOk = false;
+          } else {
+            partial = true;
+          }
+          break;
+        }
+        const list = Array.isArray(res.files) ? res.files : [];
+        for (const f of list) {
+          const isDir = Boolean(f.dir || f.isdir);
+          if (isDir) {
+            if (String(f.path || '').replace(/\/+$/, '') !== targetDir.replace(/\/+$/, '')) {
+              dirCount += 1;
+            }
+          } else {
+            fileCount += 1;
+            sizeBytes += Math.max(0, Number(f.size || 0));
+          }
+        }
+        if (!res.has_more || list.length === 0) break;
+        const nextStart = Number(res.cursor || start + list.length);
+        if (!Number.isFinite(nextStart) || nextStart <= start) {
+          partial = true;
+          break;
+        }
+        start = nextStart;
+      }
+
+      if (fatalError) {
+        return { ...resultBase, error: fatalError };
+      }
+      if (fastOk) {
+        return {
+          ...resultBase,
+          path: rawPath || targetDir,
+          sizeBytes,
+          sizeText: formatShareBytesHuman(sizeBytes),
+          fileCount,
+          dirCount,
+          partial,
+        };
+      }
+      // 第一页非鉴权类错误时，无缝回退到下方通用 listDir BFS 统计
+    }
+
+    // 3. 通用轻量 BFS 并发统计（夸克 / UC / 百度回退 / 阿里 / 移动 / 迅雷）
+    const rootNode = {
+      id,
+      path: rawPath || (provider === 'baidu' ? `/${id.replace(/^\/+|\/+$/g, '')}` : ''),
+      depth: 0,
+    };
+    const rootVisitKey = provider === 'baidu' || provider === 'google_drive' ? rootNode.path || rootNode.id : rootNode.id || rootNode.path;
+    const queue = [rootNode];
+    const visited = new Set([rootVisitKey]);
+    let sizeBytes = 0;
+    let fileCount = 0;
+    let dirCount = 0;
+    let apiCalls = 0;
+    let partial = false;
+
+    while (queue.length > 0) {
+      if (Date.now() >= deadline || apiCalls >= limits.maxApiCalls) {
+        partial = true;
+        break;
+      }
+      const cur = queue.shift();
+      let page = 1;
+      let marker = '';
+      let pageCursor = '';
+      let keepPaging = true;
+
+      while (keepPaging) {
+        if (Date.now() >= deadline || apiCalls >= limits.maxApiCalls) {
+          partial = true;
+          break;
+        }
+        apiCalls += 1;
+        let pageRes;
+        try {
+          pageRes = await this._listPageForFolderSize({
+            client,
+            provider,
+            dirId: cur.id,
+            dirPath: cur.path,
+            page,
+            marker,
+            pageCursor,
+          });
+        } catch (err) {
+          pageRes = { ok: false, message: err?.message || String(err) };
+        }
+
+        if (!pageRes?.ok) {
+          // 根目标目录首请求失败直接返回该目录错误；子目录异常单点容错不中断整体统计
+          if (cur.depth === 0 && page === 1 && apiCalls === 1) {
+            return {
+              ...resultBase,
+              error: sanitizeDiagnosticMessage(pageRes?.message || '读取目录列表失败'),
+            };
+          }
+          partial = true;
+          break;
+        }
+
+        const files = Array.isArray(pageRes.files) ? pageRes.files : [];
+        if (pageRes.truncatedNoNextToken) partial = true;
+
+        for (const f of files) {
+          const isDir = Boolean(f.dir || f.isdir);
+          if (!isDir) {
+            fileCount += 1;
+            sizeBytes += Math.max(0, Number(f.size || 0));
+            continue;
+          }
+          dirCount += 1;
+          const childName = String(f.file_name || f.server_filename || f.name || '').trim();
+          const childId = String(f.fid || f.file_id || f.id || f.fs_id || f.path || '').trim();
+          const childPath =
+            String(f.path || '').trim() ||
+            (provider === 'baidu' || provider === 'google_drive'
+              ? `${String(cur.path || '/').replace(/\/+$/, '')}/${childName}`
+              : '');
+          const visitKey = provider === 'baidu' || provider === 'google_drive' ? childPath || childId : childId || childPath;
+
+          // 系统受保护目录单点跳过，不阻断正常统计
+          const prot = detectSystemProtectedEntry({ ...f, path: childPath }, { provider, isRoot: false });
+          if (prot.systemProtected) {
+            partial = true;
+            continue;
+          }
+
+          if (visitKey && !visited.has(visitKey)) {
+            if (cur.depth + 1 < limits.maxDepth) {
+              visited.add(visitKey);
+              queue.push({ id: childId, path: childPath, depth: cur.depth + 1 });
+            } else {
+              partial = true;
+            }
+          }
+        }
+
+        if (pageRes.hasMore) {
+          page = pageRes.nextPage;
+          marker = pageRes.nextMarker;
+          pageCursor = pageRes.nextCursor;
+        } else {
+          keepPaging = false;
+        }
+      }
+
+      if (partial && (Date.now() >= deadline || apiCalls >= limits.maxApiCalls)) {
+        break;
+      }
+    }
+
+    return {
+      ...resultBase,
+      sizeBytes,
+      sizeText: formatShareBytesHuman(sizeBytes),
+      fileCount,
+      dirCount,
+      partial,
+    };
+  }
+
+  /**
+   * 批量异步统计多个云盘文件夹的真实大小与文件数量（全部 7 大网盘通用）：
+   * - 5 分钟 TTL 内存缓存（增删改移动自动失效）；
+   * - 并发度限流 3，单次最多处理 30 个目录；
+   * - Google Drive 优先 rclone size --json 快车道；百度优先 /api/listall?recursion=1 快车道；
+   * - 常规模式 (maxDepth=4, maxApiCalls=18, 6000ms) 与深度模式 deep=true (maxDepth=10, maxApiCalls=80, 25000ms)。
+   */
+  async computeFolderSizes({ accountId = '', folders = [], deep = false } = {}) {
+    const resolved = this._resolveAccountAndClient(accountId);
+    if (!resolved.ok) return resolved;
+    const { row, client } = resolved;
+    const provider = row.provider;
+    const aid = String(row.id || accountId || '').trim();
+    const isDeep = Boolean(deep);
+    const limits = isDeep ? FOLDER_SIZE_DEEP_LIMITS : FOLDER_SIZE_NORMAL_LIMITS;
+
+    const rawList = Array.isArray(folders) ? folders : [];
+    const normalized = [];
+    const seenKeys = new Set();
+    for (const f of rawList) {
+      if (!f || typeof f !== 'object') continue;
+      const id = String(f.id || f.fid || f.fileId || '').trim();
+      const folderPath = String(f.path || '').trim();
+      const name = String(f.name || f.file_name || '').trim();
+      const key = id || folderPath;
+      if (!key || seenKeys.has(key)) continue;
+      seenKeys.add(key);
+      normalized.push({ key, id, path: folderPath, name });
+      if (normalized.length >= FOLDER_SIZE_MAX_BATCH) break;
+    }
+
+    const results = {};
+    const pending = [];
+
+    for (const item of normalized) {
+      const cached = this._readFolderSizeCache(aid, item.key, isDeep);
+      if (cached) {
+        results[item.key] = {
+          ...cached,
+          id: item.id || cached.id || item.key,
+          path: item.path || cached.path || '',
+          cached: true,
+        };
+      } else {
+        pending.push(item);
+      }
+    }
+
+    if (pending.length > 0) {
+      let cursor = 0;
+      const workerCount = Math.min(FOLDER_SIZE_CONCURRENCY, pending.length);
+      const workers = Array.from({ length: workerCount }, async () => {
+        while (cursor < pending.length) {
+          const idx = cursor;
+          cursor += 1;
+          const target = pending[idx];
+          try {
+            const stat = await this._computeSingleFolderSize({
+              client,
+              provider,
+              folder: target,
+              deep: isDeep,
+              limits,
+            });
+            results[target.key] = stat;
+            if (!stat.error) {
+              this._writeFolderSizeCache(aid, target.key, isDeep, stat);
+            }
+          } catch (err) {
+            results[target.key] = {
+              id: target.id || target.key,
+              path: target.path,
+              sizeBytes: 0,
+              sizeText: '0 B',
+              fileCount: 0,
+              dirCount: 0,
+              partial: false,
+              cached: false,
+              error: sanitizeDiagnosticMessage(err?.message || err || '统计文件夹体积失败'),
+            };
+          }
+        }
+      });
+      await Promise.all(workers);
+    }
+
+    return {
+      ok: true,
+      accountId: aid,
+      provider,
+      deep: isDeep,
+      results,
     };
   }
 }

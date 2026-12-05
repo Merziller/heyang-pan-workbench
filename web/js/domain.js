@@ -127,20 +127,41 @@ export function isTaskActive(t) {
   return ['queued', 'pending', 'waiting', 'running', 'processing', 'uploading', 'transferring', 'paused'].includes(s);
 }
 
-/** 统一判定账号是否已登录、探活就绪且健康可用（与顶栏「在线网盘」/ Tab 1 / Tab 2 / Tab 5 同口径） */
-export function isAccountReady(a) {
-  if (!a || a.enabled === false || a.hasCredential === false || a.circuitOpen) return false;
+/** 判定账号是否处于「空间偏低」提示态（与在线状态解耦：仍可浏览、仍可转存小资料） */
+export function isAccountLowSpace(a) {
+  if (!a || typeof a !== 'object') return false;
+  if (a.lowSpace === true) return true;
   const st = String(a.status || '').toLowerCase();
-  if (['error', 'auth_expired', 'invalid', 'failed', 'low_space', 'disabled'].includes(st)) return false;
+  if (st === 'quota_low' || st === 'low_space') return true;
+  const total = Number(a.quotaTotalBytes || 0);
+  const free = Number(a.quotaFreeBytes || 0);
+  const minFree = Number(a.minFreeBytes || 0);
+  if (total > 0 && free >= 0 && minFree > 0 && free < minFree) return true;
+  return false;
+}
+
+/** 统一判定账号是否已启用且鉴权在线（与顶栏「在线网盘 7/7」/ 04 号池 / 05 云盘管理 / 01 / 02 同口径；绝不因空间偏低踢出在线列表） */
+export function isAccountOnline(a) {
+  if (!a || a.enabled === false || a.hasCredential === false) return false;
+  const st = String(a.status || '').toLowerCase();
+  if (['error', 'auth_expired', 'invalid', 'failed', 'disabled'].includes(st)) return false;
+  if (a.isOnline === true || ['ready', 'active', 'quota_low', 'low_space'].includes(st)) return true;
+  if (a.isOnline === false) return false;
+  if (a.circuitOpen && !isAccountLowSpace(a)) return false;
   return true;
 }
 
-/** 从号池总览聚合全部「真正已登录且探活就绪」的目标网盘分组（支持同盘多账号与合计余量） */
+/** 统一判定账号是否可用（与 isAccountOnline 保持 100% 同口径，空间偏低仍允许用户勾选小资料转存） */
+export function isAccountReady(a) {
+  return isAccountOnline(a);
+}
+
+/** 从号池总览聚合全部「已登录在线」的目标网盘分组（支持同盘多账号、合计余量与空间偏低柔和提示） */
 export function getReadyTargetGroups(poolOverview) {
   const accounts = Array.isArray(poolOverview?.accounts) ? poolOverview.accounts : [];
   const byPan = new Map();
   for (const a of accounts) {
-    if (!isAccountReady(a)) continue;
+    if (!isAccountOnline(a)) continue;
     const pid = panId(pick(a, 'provider', 'pan', 'type'));
     if (!pid) continue;
     if (!byPan.has(pid)) byPan.set(pid, []);
@@ -152,9 +173,14 @@ export function getReadyTargetGroups(poolOverview) {
     const totalFreeBytes = list.reduce((s, a) => s + Math.max(0, Number(a.quotaFreeBytes || 0)), 0);
     const totalQuotaBytes = list.reduce((s, a) => s + Math.max(0, Number(a.quotaTotalBytes || 0)), 0);
     const count = list.length;
-    const subText = count > 1
-      ? `${count}号就绪${totalFreeBytes ? ` · ${fmtBytes(totalFreeBytes)}` : ''}`
-      : (totalFreeBytes ? fmtBytes(totalFreeBytes) : '已就绪');
+    const lowSpace = list.every((a) => isAccountLowSpace(a));
+    const freeStr = totalFreeBytes > 0 ? fmtBytes(totalFreeBytes) : '';
+    const lowSpaceLabel = freeStr ? `余 ${freeStr}` : '空间偏低';
+    const subText = lowSpace
+      ? (freeStr ? `余 ${freeStr} · 适合小资料` : '空间偏低 · 适合小资料')
+      : (count > 1
+        ? `${count}号在线${freeStr ? ` · ${freeStr}` : ''}`
+        : (freeStr || '在线就绪'));
     return {
       id: pan.id,
       apiId: apiPanId(pan.id),
@@ -163,6 +189,8 @@ export function getReadyTargetGroups(poolOverview) {
       count,
       totalFreeBytes,
       totalQuotaBytes,
+      lowSpace,
+      lowSpaceLabel,
       subText,
     };
   };
@@ -432,11 +460,76 @@ export function agentToolInfo(toolName, fallbackLabel = '') {
   return { label: fallbackLabel || (key ? `工具 ${key}` : '指令推演规划'), code: key || 'agent_plan', stage: 0, kind: 'agent' };
 }
 
-/** 跨盘传输模式元信息（零落盘优先，诚实呈现本机落盘峰值） */
+/** 智能跨盘双模缓存策略预设（与后端 GET/PUT /api/settings/bridge 保持 100% 对齐） */
+export const BRIDGE_MODES = [
+  {
+    id: 'smart',
+    name: '智能双模（推荐）',
+    short: '智能双模',
+    icon: 'zap',
+    desc: '≤ 阈值整包高速暂存并多盘独立全速并发上传（传完自动清空），超出自动切回零落盘引擎',
+  },
+  {
+    id: 'staged_disk',
+    name: '始终整包高速暂存',
+    short: '整包暂存',
+    icon: 'hardDrive',
+    desc: '全部跨盘任务优先整包缓存到本地并多盘独立全速并发（硬盘余量不足时自动保护降级）',
+  },
+  {
+    id: 'zero_disk',
+    name: '始终零落盘纯内存',
+    short: '零落盘',
+    icon: 'route',
+    desc: '0 B 硬盘占用，适合极小硬盘或纯内存环境',
+  },
+];
+
+export const BRIDGE_THRESHOLD_PRESETS = [2, 10, 50, 100, 200];
+
+export function normalizeBridgeSettings(raw) {
+  const src = (raw && typeof raw === 'object') ? (raw.bridge || raw.settings || raw) : {};
+  const rawMode = String(src.bridgeCacheMode || src.cacheMode || 'smart').trim().toLowerCase();
+  const bridgeCacheMode = ['smart', 'staged_disk', 'zero_disk'].includes(rawMode) ? rawMode : 'smart';
+  const rawGb = Number(src.bridgeDiskThresholdGb ?? src.diskThresholdGb ?? 50);
+  const bridgeDiskThresholdGb = Number.isFinite(rawGb) ? Math.max(0.5, Math.min(2000, Math.round(rawGb * 10) / 10)) : 50;
+  const bridgeTempDir = String(src.bridgeTempDir ?? src.tempDir ?? '').trim();
+  const resolvedTempDir = String(src.resolvedTempDir || bridgeTempDir || '').trim();
+  const freeDiskBytes = Number(src.freeDiskBytes ?? 0);
+  const safeFreeBytes = Number.isFinite(freeDiskBytes) && freeDiskBytes > 0 ? freeDiskBytes : 0;
+  const freeDiskText = String(src.freeDiskText || (safeFreeBytes > 0 ? fmtBytes(safeFreeBytes) : '')).trim();
+  return {
+    bridgeCacheMode,
+    bridgeDiskThresholdGb,
+    bridgeTempDir,
+    resolvedTempDir,
+    freeDiskBytes: safeFreeBytes,
+    freeDiskText,
+  };
+}
+
+export function formatBridgeStrategyText(cfg, overrideMode = '') {
+  const norm = normalizeBridgeSettings(cfg);
+  const mode = ['smart', 'staged_disk', 'zero_disk'].includes(overrideMode) ? overrideMode : norm.bridgeCacheMode;
+  const gbText = Number.isInteger(norm.bridgeDiskThresholdGb)
+    ? `${norm.bridgeDiskThresholdGb} GB`
+    : `${norm.bridgeDiskThresholdGb.toFixed(1)} GB`;
+  if (mode === 'staged_disk') {
+    return `始终整包高速暂存（多盘独立并发 · 传完自动删）`;
+  }
+  if (mode === 'zero_disk') {
+    return `始终零落盘纯内存（0 B 本地硬盘占用）`;
+  }
+  return `智能双模（≤ ${gbText} 整包高速暂存 · 传完自动删）`;
+}
+
+/** 跨盘传输模式元信息（双模整包暂存并发 / 零落盘流式 / 跨盘秒传） */
 export const TRANSFER_MODE_META = {
   same_disk_instant: { id: 'same_disk_instant', label: '同盘云端秒转 · 0 流量', short: '同盘秒转', cls: 'ok', icon: 'zap' },
+  staged_disk_parallel: { id: 'staged_disk_parallel', label: '整包暂存 · 独立多盘并发', short: '整包并发', cls: 'accent', icon: 'zap' },
   zero_disk_instant: { id: 'zero_disk_instant', label: '跨盘秒传 · 0 B 落盘', short: '跨盘秒传', cls: 'ok', icon: 'zap' },
-  zero_disk_stream: { id: 'zero_disk_stream', label: '零落盘内存流式 · 0 B 落盘', short: '零落盘流式', cls: 'accent', icon: 'route' },
+  zero_disk_stream: { id: 'zero_disk_stream', label: '零落盘流式 · 0 B 落盘', short: '零落盘流式', cls: 'accent', icon: 'route' },
+  zero_disk_ram: { id: 'zero_disk_ram', label: '零落盘流式 · 0 B 落盘', short: '零落盘流式', cls: 'accent', icon: 'route' },
   rolling_file_cache: { id: 'rolling_file_cache', label: '逐文件滚动缓存', short: '滚动缓存', cls: 'warn', icon: 'drive' },
 };
 
@@ -448,9 +541,9 @@ export function transferModeInfo(mode) {
 /** 跨盘桥接 5 阶段定义 */
 export const CROSS_DISK_STAGES = [
   { id: 'source_relay', label: '源盘秒转' },
-  { id: 'stream_pull', label: '内存哈希/流式拉取' },
-  { id: 'target_upload', label: '异构目标盘直传' },
-  { id: 'clean_cache', label: '释放内存/零残留' },
+  { id: 'stream_pull', label: '高速拉取/哈希' },
+  { id: 'target_upload', label: '多盘独立并发上传' },
+  { id: 'clean_cache', label: '清空缓存/零残留' },
   { id: 'links_ready', label: '产出多盘链接' },
 ];
 
@@ -460,10 +553,11 @@ export function resolveCrossDiskStage(task) {
   if (['done', 'completed', 'success', 'succeeded'].includes(st)) return 4;
   const raw = `${task?.stage || ''} ${task?.step || ''} ${task?.message || ''}`.toLowerCase();
   const prog = Number(task?.progress || 0);
+  if (/bridge_target_done_/.test(raw)) return 2;
   if (/links?_ready|library|done|completed|finish|多盘链接|已入库|产出/.test(raw)) return 4;
-  if (/clean|tmp|cache|purge|删除.*缓存|清理.*缓存|清理临时|释放内存|零残留/.test(raw)) return 3;
-  if (/upload|cold_backup|target|instant|目标盘|上传|冷备|秒传/.test(raw)) return 2;
-  if (/download|pull|fetch|stream|hash|拉取|下载|哈希/.test(raw)) return 1;
+  if (/staged_cleanup|clean|tmp|cache|purge|删除.*缓存|清理.*缓存|清理临时|释放内存|零残留/.test(raw)) return 3;
+  if (/staged_uploading|upload|cold_backup|target|instant|目标盘|上传|冷备|秒传/.test(raw)) return 2;
+  if (/staged_downloading|download|pull|fetch|stream|hash|拉取|下载|哈希/.test(raw)) return 1;
   if (/source|relay|save|转存|秒转|prepare|init/.test(raw)) return 0;
   if (prog >= 95) return 4;
   if (prog >= 82) return 3;
@@ -480,13 +574,15 @@ export function formatStageText(stage, fallback = '') {
   if (/[\u4e00-\u9fa5]/.test(s)) return s;
   const low = s.toLowerCase();
   const upMatch = /^(?:bridge_)?uploading_(.+)$/.exec(low);
-  if (upMatch) return `正在零落盘流式上传至 ${panInfo(upMatch[1]).name}`;
+  if (upMatch) return `正在上传至 ${panInfo(upMatch[1]).name}`;
+  const doneMatch = /^bridge_target_done_(.+)$/.exec(low);
+  if (doneMatch) return `${panInfo(doneMatch[1]).name}已完成上传并建链`;
   const dlSeqMatch = /^downloading_(\d+)_of_(\d+)$/.exec(low);
   if (dlSeqMatch) return `正在下载第 ${dlSeqMatch[1]} / ${dlSeqMatch[2]} 个文件`;
   const dlMatch = /^(?:bridge_)?downloading_(.+)$/.exec(low);
   if (dlMatch) {
     const known = PANS.some((p) => p.id === panId(dlMatch[1]));
-    return known ? `正在从 ${panInfo(dlMatch[1]).name} 内存流式拉取` : `正在读取 ${s.replace(/^(?:bridge_)?downloading_/i, '')}`;
+    return known ? `正在从 ${panInfo(dlMatch[1]).name} 高速拉取` : `正在读取 ${s.replace(/^(?:bridge_)?downloading_/i, '')}`;
   }
   const rlMatch = /^relaying_(\d+)_of_(\d+)$/.exec(low);
   if (rlMatch) return `正在同步第 ${rlMatch[1]} / ${rlMatch[2]} 项资源`;
@@ -501,19 +597,25 @@ export function formatStageText(stage, fallback = '') {
     source_relay: '源盘云端秒转至临时中转区',
     relay_source: '源盘云端秒转至临时中转区',
     bridge_source_relay: '源盘云端秒转至临时中转区',
+    staged_downloading: '源盘整包高速并发拉取中（传完自动清空）',
+    staged_uploading: '整包已就绪 · 多盘独立全速并发上传中',
+    staged_disk_parallel: '整包高速暂存 · 多盘独立全速并发',
+    staged_cleanup: '同步完成，正在清空本地暂存缓存（0 残留）',
+    bridge_fallback_zero_disk: '当前磁盘可用空间不足整包暂存，已自动切回零落盘流式引擎',
     bridge_hashing: '纯内存流式计算文件哈希（0 B 落盘 · 尝试跨盘秒传）',
     zero_disk_hash: '纯内存流式计算文件哈希（0 B 落盘 · 尝试跨盘秒传）',
     zero_disk_instant: '命中目标盘跨盘秒传（0 B 上传 · 0 B 落盘）',
     zero_disk_stream: '零落盘纯内存滑动分片直传目标盘（0 B 本地硬盘占用）',
+    zero_disk_ram: '零落盘纯内存滑动分片直传目标盘（0 B 本地硬盘占用）',
     rolling_file_cache: '逐文件滚动缓存搬运中（单文件校验后秒删）',
     bridge_downloading: '正在从源盘内存流式拉取（0 B 落盘优先）',
     downloading: '正在从源盘流式拉取',
     stream_pull: '正在从源盘内存流式拉取',
-    bridge_uploading: '正在向异构目标网盘零落盘流式直传并生成分享链',
+    bridge_uploading: '正在向异构目标网盘全速直传并生成分享链',
     uploading: '正在向目标网盘上传',
-    bridge_cleanup: '同步校验完成，清理源盘中转区与临时残留',
-    cleaning_cache: '同步校验完成，清理源盘中转区与临时残留',
-    cleanup_cache: '同步校验完成，清理源盘中转区与临时残留',
+    bridge_cleanup: '同步校验完成，清理临时中转区与缓存残留',
+    cleaning_cache: '同步校验完成，清理临时中转区与缓存残留',
+    cleanup_cache: '同步校验完成，清理临时中转区与缓存残留',
     links_ready: '多盘链接已聚合写入资料库',
     completed: '任务已完成',
     done: '任务已完成',

@@ -48,6 +48,7 @@ export const state = {
   agentConfig: null,
   brandKit: null,
   pushTargets: null,
+  bridgeSettings: null,
   stageCompact: LS.get('heyang-pan.stageCompact', '0') === '1',
   cockpitOpen: LS.get('heyang-pan.cockpitOpen', '1') !== '0',
   cockpitFull: false,

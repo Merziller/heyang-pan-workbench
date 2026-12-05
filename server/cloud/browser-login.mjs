@@ -574,26 +574,31 @@ export function extractProviderCredential({ provider, cookies = [], storage = nu
   }
 
   if (pid === 'xunlei') {
-    // 一并提取官方网页已合法签发的 captcha_token（localStorage.captcha_* 或请求头 X-Captcha-Token）
+    // 一并提取官方网页已合法签发的 captcha_token（优先取有效截止时间最新的：/v1/shield/captcha/init 响应体、请求头 X-Captcha-Token 或 localStorage.captcha_*）
     let captchaToken = String(headers['x-captcha-token'] || '').trim();
-    let captchaExpiresAtMs = captchaToken ? Date.now() + 25 * 60 * 1000 : 0;
+    const headerCapExp = Number(headers['x-xl-captcha-expires-at-ms'] || 0);
+    // 迅雷 captcha_token 真实有效期为 300s，缺失显式过期时间时按 240s 保守估算以便提前自动续签（绝不再误设 25 分钟）
+    let captchaExpiresAtMs = captchaToken ? (headerCapExp > Date.now() ? headerCapExp : Date.now() + 240 * 1000) : 0;
     for (const store of [ls, ss]) {
       for (const [ck, cv] of Object.entries(store)) {
         if (!/^captcha_/i.test(ck)) continue;
         const capObj = safeParseJsonObject(cv);
         const tok = String(capObj?.token || capObj?.captcha_token || '').trim();
         if (tok.length >= 12) {
-          captchaToken = tok;
-          const expRaw = Number(capObj?.expires_at || 0);
+          const expRaw = Number(capObj?.expires_at || capObj?.expires_at_ms || 0);
           const expIn = Number(capObj?.expires_in || 0);
-          if (expRaw > 1e12) captchaExpiresAtMs = expRaw;
-          else if (expRaw > 1e9) captchaExpiresAtMs = expRaw * 1000;
-          else if (expIn > 0) captchaExpiresAtMs = Date.now() + expIn * 1000;
-          else captchaExpiresAtMs = Date.now() + 25 * 60 * 1000;
+          let expMs = Date.now() + 240 * 1000;
+          if (expRaw > 1e12) expMs = expRaw;
+          else if (expRaw > 1e9) expMs = expRaw * 1000;
+          else if (expIn > 0) expMs = Date.now() + expIn * 1000;
+          // 若 storage 中拿到更新的未过期令牌则优先采用，否则保留网络层刚抓到的更新令牌
+          if (!captchaToken || expMs >= captchaExpiresAtMs) {
+            captchaToken = tok;
+            captchaExpiresAtMs = expMs;
+          }
           break;
         }
       }
-      if (captchaToken) break;
     }
 
     for (const [k, raw] of Object.entries(ls)) {
@@ -604,8 +609,8 @@ export function extractProviderCredential({ provider, cookies = [], storage = nu
       const accessToken = String(parsed.access_token || '').trim();
       if (refreshToken.length >= 12 || (force && accessToken.length >= 12)) {
         const clientMatch = /^credentials_([A-Za-z0-9_-]+)$/.exec(k);
-        const deviceId = String(ls.deviceid || headers['x-device-id'] || parsed.device_id || '').trim();
-        const rawCid = String(parsed.client_id || headers['x-client-id'] || clientMatch?.[1] || 'Xqp0kJBXWhwaTpB6').trim();
+        const deviceId = String(headers['x-device-id'] || ls.deviceid || ls.xl_device_id || parsed.device_id || '').trim();
+        const rawCid = String(headers['x-client-id'] || parsed.client_id || clientMatch?.[1] || 'Xqp0kJBXWhwaTpB6').trim();
         const clientId = rawCid === 'Xqp0kJBXWhwatpB6' ? 'Xqp0kJBXWhwaTpB6' : rawCid;
         let expiresAtMs = 0;
         const parsedExpAt = Number(parsed.expires_at || parsed.expires_at_ms || 0);
@@ -617,12 +622,25 @@ export function extractProviderCredential({ provider, cookies = [], storage = nu
 
         const captchaSign = String(headers['x-xl-captcha-sign'] || '').trim();
         const captchaTimestamp = String(headers['x-xl-captcha-timestamp'] || '').trim();
-        const clientVersion = String(headers['x-xl-client-version'] || '').trim();
-        const packageName = String(headers['x-xl-package-name'] || '').trim();
+        const clientVersion = String(headers['x-xl-client-version'] || headers['x-client-version'] || '').trim();
+        const packageName = String(headers['x-xl-package-name'] || headers['x-package-name'] || '').trim();
+        let algorithms = [];
+        if (Array.isArray(storage?.xunleiAlgorithms)) {
+          algorithms = storage.xunleiAlgorithms.map((s) => String(s || '')).filter(Boolean);
+        } else if (typeof headers['x-xl-captcha-algorithms'] === 'string' && headers['x-xl-captcha-algorithms'].startsWith('[')) {
+          try {
+            const arr = JSON.parse(headers['x-xl-captcha-algorithms']);
+            if (Array.isArray(arr)) algorithms = arr.map((s) => String(s || '')).filter(Boolean);
+          } catch {
+            // ignore malformed algorithms JSON
+          }
+        }
+        const hasWriteSession = Boolean(captchaToken && (captchaSign || algorithms.length > 0));
 
         return {
           detected: true,
           provider: 'xunlei',
+          hasWriteSession,
           credential: {
             refresh_token: refreshToken,
             access_token: accessToken,
@@ -633,6 +651,7 @@ export function extractProviderCredential({ provider, cookies = [], storage = nu
             ...(captchaToken ? { captcha_token: captchaToken, captcha_expires_at_ms: captchaExpiresAtMs } : {}),
             ...(captchaSign ? { captcha_sign: captchaSign } : {}),
             ...(captchaTimestamp ? { captcha_timestamp: captchaTimestamp } : {}),
+            ...(algorithms.length > 0 ? { algorithms } : {}),
             ...(clientVersion ? { client_version: clientVersion } : {}),
             ...(packageName ? { package_name: packageName } : {}),
           },
@@ -640,8 +659,13 @@ export function extractProviderCredential({ provider, cookies = [], storage = nu
             refreshToken ? 'refresh_token' : 'access_token',
             ...(captchaToken ? ['captcha_token'] : []),
             ...(captchaSign ? ['captcha_sign'] : []),
+            ...(algorithms.length > 0 ? ['algorithms'] : []),
           ],
-          summary: captchaToken ? '已捕获迅雷云盘 OAuth 与会话风控令牌' : '已捕获迅雷云盘 OAuth 令牌',
+          summary: hasWriteSession
+            ? '已捕获迅雷云盘 OAuth 与完整可续签写入会话令牌'
+            : captchaToken
+              ? '已捕获迅雷云盘 OAuth 与会话风控令牌'
+              : '已捕获迅雷云盘 OAuth 令牌',
         };
       }
     }
@@ -2133,6 +2157,9 @@ export class BrowserLoginManager {
       session._netSnifferWs = ws;
       session._netSnifferTargetId = target.id || target.webSocketDebuggerUrl;
       if (!session._capturedHeaders) session._capturedHeaders = {};
+      const captchaInitReqIds = new Set();
+      let nextSnifferCmdId = 10;
+      const pendingBodyCmdIds = new Set();
 
       ws.addEventListener('open', () => {
         try {
@@ -2144,6 +2171,35 @@ export class BrowserLoginManager {
       ws.addEventListener('message', (ev) => {
         try {
           const msg = JSON.parse(String(ev.data || '{}'));
+          // 解析 Network.getResponseBody 回执：从官方 /v1/shield/captcha/init 响应体精准提取最新 captcha_token 与真实 expires_in
+          if (msg.id && pendingBodyCmdIds.has(msg.id)) {
+            pendingBodyCmdIds.delete(msg.id);
+            const rawBody = msg.result?.base64Encoded
+              ? Buffer.from(String(msg.result?.body || ''), 'base64').toString('utf8')
+              : String(msg.result?.body || '');
+            const respObj = safeParseJsonObject(rawBody);
+            const respTok = String(respObj?.captcha_token || '').trim();
+            if (respTok.length >= 12) {
+              const expSec = Math.max(60, Number(respObj?.expires_in || 300));
+              session._capturedHeaders['x-captcha-token'] = respTok;
+              session._capturedHeaders['x-xl-captcha-expires-at-ms'] = String(Date.now() + expSec * 1000);
+            }
+            return;
+          }
+          if (msg.method === 'Network.loadingFinished' && session.provider === 'xunlei') {
+            const rid = String(msg.params?.requestId || '');
+            if (rid && captchaInitReqIds.has(rid)) {
+              captchaInitReqIds.delete(rid);
+              const cmdId = nextSnifferCmdId++;
+              pendingBodyCmdIds.add(cmdId);
+              try {
+                ws.send(JSON.stringify({ id: cmdId, method: 'Network.getResponseBody', params: { requestId: rid } }));
+              } catch {
+                pendingBodyCmdIds.delete(cmdId);
+              }
+            }
+            return;
+          }
           if (msg.method !== 'Network.requestWillBeSent') return;
           const req = msg.params?.request;
           if (!req || !req.headers) return;
@@ -2161,19 +2217,23 @@ export class BrowserLoginManager {
               if (lowered[hk]) session._capturedHeaders[hk] = lowered[hk];
             }
           } else if (session.provider === 'xunlei' && reqUrl.includes('xunlei.com')) {
-            for (const hk of ['x-captcha-token', 'x-device-id', 'x-client-id']) {
+            for (const hk of ['x-captcha-token', 'x-device-id', 'x-client-id', 'x-client-version', 'x-package-name']) {
               if (lowered[hk]) session._capturedHeaders[hk] = lowered[hk];
             }
-            if (reqUrl.includes('/v1/shield/captcha/init') && typeof req.postData === 'string' && req.postData.trim().startsWith('{')) {
-              const initBody = safeParseJsonObject(req.postData);
-              const meta = initBody?.meta && typeof initBody.meta === 'object' ? initBody.meta : {};
-              if (meta.captcha_sign) session._capturedHeaders['x-xl-captcha-sign'] = String(meta.captcha_sign).trim();
-              if (meta.timestamp) session._capturedHeaders['x-xl-captcha-timestamp'] = String(meta.timestamp).trim();
-              if (meta.client_version) session._capturedHeaders['x-xl-client-version'] = String(meta.client_version).trim();
-              if (meta.package_name) session._capturedHeaders['x-xl-package-name'] = String(meta.package_name).trim();
-              if (initBody?.device_id) session._capturedHeaders['x-device-id'] = String(initBody.device_id).trim();
-              if (initBody?.client_id) session._capturedHeaders['x-client-id'] = String(initBody.client_id).trim();
-              if (initBody?.captcha_token) session._capturedHeaders['x-captcha-token'] = String(initBody.captcha_token).trim();
+            if (reqUrl.includes('/v1/shield/captcha/init')) {
+              const rid = String(msg.params?.requestId || '');
+              if (rid) captchaInitReqIds.add(rid);
+              if (typeof req.postData === 'string' && req.postData.trim().startsWith('{')) {
+                const initBody = safeParseJsonObject(req.postData);
+                const meta = initBody?.meta && typeof initBody.meta === 'object' ? initBody.meta : {};
+                if (meta.captcha_sign) session._capturedHeaders['x-xl-captcha-sign'] = String(meta.captcha_sign).trim();
+                if (meta.timestamp) session._capturedHeaders['x-xl-captcha-timestamp'] = String(meta.timestamp).trim();
+                if (meta.client_version) session._capturedHeaders['x-xl-client-version'] = String(meta.client_version).trim();
+                if (meta.package_name) session._capturedHeaders['x-xl-package-name'] = String(meta.package_name).trim();
+                if (initBody?.device_id) session._capturedHeaders['x-device-id'] = String(initBody.device_id).trim();
+                if (initBody?.client_id) session._capturedHeaders['x-client-id'] = String(initBody.client_id).trim();
+                if (initBody?.captcha_token) session._capturedHeaders['x-captcha-token'] = String(initBody.captcha_token).trim();
+              }
             }
           }
         } catch {
@@ -2457,6 +2517,42 @@ export class BrowserLoginManager {
         session.message = extracted.reason || `等待 ${session.providerName} 扫码登录…`;
         session.updatedAt = nowIso();
         return { ok: false, code: 'LOGIN_NOT_DETECTED_YET', message: extracted.reason };
+      }
+
+      // 迅雷扫码防早退补抓：
+      // 刚扫码拿到 refresh_token 的瞬间，官方主页往往尚未完成首次 /v1/shield/captcha/init 签发；
+      // 在真实本机浏览器模式下，若尚未抓齐 captcha_token 与 captcha_sign，短暂等待最多 8 秒并温和触发一次主页加载，
+      // 确保捕获 100% 可执行写入与长任务自动续签的完整会话凭据后再关闭临时浏览器！
+      if (
+        !force &&
+        session.provider === 'xunlei' &&
+        !this._customSpawnFn &&
+        session._port &&
+        !extracted.hasWriteSession
+      ) {
+        if (!session._xunleiLoginDetectedAt) {
+          session._xunleiLoginDetectedAt = Date.now();
+        }
+        const waitedMs = Date.now() - session._xunleiLoginDetectedAt;
+        if (waitedMs < 8000) {
+          await this._ensureNetworkHeaderSniffer(session);
+          if (!session._xunleiWriteRefreshTriggered && waitedMs >= 1800) {
+            session._xunleiWriteRefreshTriggered = true;
+            try {
+              const { pageTargets } = await fetchCdpTargets(session._port, 2000);
+              const target = selectPrimaryPageTarget(pageTargets, 'xunlei');
+              if (target?.webSocketDebuggerUrl) {
+                await sendCdpCommand(target.webSocketDebuggerUrl, 'Page.reload', { ignoreCache: false }, 3500).catch(() => {});
+              }
+            } catch {
+              // ignore gentle reload failure
+            }
+          }
+          session.status = 'waiting_login';
+          session.message = '已检测到迅雷登录成功，正在同步完整写入会话令牌与签名元数据…';
+          session.updatedAt = nowIso();
+          return { waiting: true };
+        }
       }
 
       session.status = 'extracting';

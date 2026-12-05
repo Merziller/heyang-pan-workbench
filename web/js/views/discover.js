@@ -1,10 +1,10 @@
 /**
  * 工作舱 01 · 全网搜盘进货 & 一键换链
  */
-import { get, post, asList } from '../api.js';
+import { get, post, asList, bridgeSettingsApi } from '../api.js';
 import { icon } from '../icons.js';
 import { esc, delegate, toast, toastError, busy, panTag, statusBadge, checkbox, empty, copyText, openModal, $$, readChecks, readyTargetPicker, accountScheduleHtml, badge } from '../ui.js';
-import { CATEGORIES, FILTER_PANS, PANS, catInfo, normResult, apiPanId, panInfo, pick, linkStatus, safeHttpUrl, sanitizeText, getReadyTargetGroups, buildTargetAccountIds, fmtBytes, fmtDateShort, transferModeInfo } from '../domain.js';
+import { CATEGORIES, FILTER_PANS, PANS, BRIDGE_MODES, catInfo, normResult, apiPanId, panInfo, pick, linkStatus, safeHttpUrl, sanitizeText, getReadyTargetGroups, buildTargetAccountIds, fmtBytes, fmtDateShort, transferModeInfo, normalizeBridgeSettings, formatBridgeStrategyText } from '../domain.js';
 import { openSourcesModal } from '../sources.js';
 import { getBrandKitSummary } from '../brand-kit.js';
 import { openShareInspectorModal, summarizeSelectedFiles, LARGE_SHARE_BYTES } from '../share-inspector.js';
@@ -71,7 +71,7 @@ function analyzeDualTrack(pickedItems, targets, cold) {
   };
 }
 
-function dualTrackHtml(plan) {
+function dualTrackHtml(plan, bridgeCfg = null, overrideMode = '') {
   if (!plan.valid) {
     return `<div class="dual-track-bar warn">
       ${icon('alert', 'sm')}
@@ -83,7 +83,15 @@ function dualTrackHtml(plan) {
     parts.push(`<span class="dt-seg same">${icon('zap', 'sm')}<b>同盘云端秒转：</b>${esc(plan.sameNames.join('、'))}（0 流量）</span>`);
   }
   if (plan.hasCross) {
-    parts.push(`<span class="dt-seg cross">${icon('route', 'sm')}<b>跨盘零落盘内存流式：</b>${esc(plan.crossNames.join('、'))}（0 B 本地硬盘占用 · 优先跨盘秒传 · 保原目录结构）</span>`);
+    const norm = normalizeBridgeSettings(bridgeCfg);
+    const mode = ['smart', 'staged_disk', 'zero_disk'].includes(overrideMode) ? overrideMode : norm.bridgeCacheMode;
+    const crossDesc = mode === 'zero_disk'
+      ? '0 B 本地硬盘占用 · 优先跨盘秒传 · 保原目录结构'
+      : mode === 'staged_disk'
+        ? '整包高速暂存 · 多盘独立全速并发 · 传完自动删'
+        : `≤ ${norm.bridgeDiskThresholdGb} GB 整包高速暂存独立并发 · 超出自动切零落盘`;
+    const crossTitle = mode === 'zero_disk' ? '跨盘零落盘纯内存：' : mode === 'staged_disk' ? '跨盘整包高速暂存：' : '跨盘智能双模引擎：';
+    parts.push(`<span class="dt-seg cross">${icon('route', 'sm')}<b>${esc(crossTitle)}</b>${esc(plan.crossNames.join('、'))}（${esc(crossDesc)}）</span>`);
   }
   return `<div class="dual-track-bar ${plan.hasCross ? 'hybrid' : 'fast'}">${parts.join('<span class="dt-sep" aria-hidden="true">｜</span>')}</div>`;
 }
@@ -715,7 +723,9 @@ export default {
       const validIds = new Set(ready.relayGroups.map((g) => g.id));
       mem.targets = mem.targets.filter((id) => validIds.has(id));
       if (!mem.targetsTouched && !mem.targets.length && ready.relayGroups.length) {
-        mem.targets = ready.relayGroups.slice(0, 2).map((g) => g.id);
+        const roomy = ready.relayGroups.filter((g) => !g.lowSpace);
+        const preferred = roomy.length ? roomy : ready.relayGroups;
+        mem.targets = preferred.slice(0, 2).map((g) => g.id);
       }
       const effectiveCold = Boolean(ready.googleGroup && mem.cold);
       return { ready, effectiveCold };
@@ -762,7 +772,7 @@ export default {
             <button type="button" class="btn primary" data-act="relay" data-relay-btn ${plan.valid ? '' : 'disabled'}>${icon('route', 'sm')}<span>${esc(btnText)}</span></button>
           </div>
           ${scheduleHtml ? `<div data-dock-schedule style="flex-basis:100%">${scheduleHtml}</div>` : '<div data-dock-schedule style="flex-basis:100%" hidden></div>'}
-          <div data-dual-track style="flex-basis:100%">${ready.totalReadyPans > 0 ? dualTrackHtml(plan) : ''}</div>
+          <div data-dual-track style="flex-basis:100%">${ready.totalReadyPans > 0 ? dualTrackHtml(plan, state.bridgeSettings) : ''}</div>
         </div>`;
     }
 
@@ -771,7 +781,7 @@ export default {
       const slot = dockEl.querySelector('[data-dual-track]');
       const picked = mem.results.filter((r) => mem.selected.has(r.id));
       const plan = analyzeDualTrack(picked, mem.targets, effectiveCold);
-      if (slot) slot.innerHTML = ready.totalReadyPans > 0 ? dualTrackHtml(plan) : '';
+      if (slot) slot.innerHTML = ready.totalReadyPans > 0 ? dualTrackHtml(plan, state.bridgeSettings) : '';
       const schedSlot = dockEl.querySelector('[data-dock-schedule]');
       if (schedSlot) {
         const selectedAllIds = [...mem.targets, ...(effectiveCold ? ['google'] : [])];
@@ -1072,7 +1082,7 @@ export default {
       });
     }
 
-    async function submitRelay(picked, targets, cold, btn, { clearSelection = true, attachBrandKit = undefined, targetAccountIds = undefined, overrideSelectedFiles = null } = {}) {
+    async function submitRelay(picked, targets, cold, btn, { clearSelection = true, attachBrandKit = undefined, targetAccountIds = undefined, overrideSelectedFiles = null, bridgeCacheMode = '', bridgeDiskThresholdGb = undefined } = {}) {
       const plan = analyzeDualTrack(picked, targets, cold);
       if (!plan.valid) {
         toast('请选择已就绪的目标网盘', '请先在号池扫码添加至少 1 个就绪网盘并勾选', 'warn');
@@ -1134,6 +1144,12 @@ export default {
             cleanAds: true,
             async: plan.hasCross || picked.length > 3,
           };
+          if (bridgeCacheMode && ['smart', 'staged_disk', 'zero_disk'].includes(bridgeCacheMode)) {
+            reqBody.bridgeCacheMode = bridgeCacheMode;
+          }
+          if (Number.isFinite(Number(bridgeDiskThresholdGb)) && Number(bridgeDiskThresholdGb) >= 0.5) {
+            reqBody.bridgeDiskThresholdGb = Number(bridgeDiskThresholdGb);
+          }
           if (targetAccountIds && Object.keys(targetAccountIds).length) {
             reqBody.targetAccountIds = targetAccountIds;
           }
@@ -1173,10 +1189,15 @@ export default {
     function openSingleRelayModal(r) {
       const { ready, effectiveCold } = syncReadyTargets();
       let localTargets = [...mem.targets];
-      if (!localTargets.length && ready.relayGroups.length) localTargets = ready.relayGroups.slice(0, 2).map((g) => g.id);
+      if (!localTargets.length && ready.relayGroups.length) {
+        const roomy = ready.relayGroups.filter((g) => !g.lowSpace);
+        localTargets = (roomy.length ? roomy : ready.relayGroups).slice(0, 2).map((g) => g.id);
+      }
       let localCold = effectiveCold;
       let localAccMap = { ...mem.targetAccountIds };
       let localPickedFiles = [...(mem.selectedFilesMap.get(r.id) || [])];
+      let localBridgeCfg = normalizeBridgeSettings(state.bridgeSettings);
+      let localBridgeMode = ''; // 空表示跟随全局配置，非空表示本次任务临时切换
       const bk = getBrandKitSummary(state.brandKit);
       let localAttachBk = mem.attachBrandKitOverride !== null ? mem.attachBrandKitOverride : bk.relayDefault;
       const initialPlan = analyzeDualTrack([r], localTargets, Boolean(ready.googleGroup && localCold));
@@ -1206,6 +1227,9 @@ export default {
         </div>`;
       };
 
+      const activeBridgeMode = () => localBridgeMode || localBridgeCfg.bridgeCacheMode;
+      let modalClosed = false;
+
       openModal({
         title: `智能双轨转存 · ${r.title.slice(0, 32)}`,
         icon: 'route',
@@ -1220,15 +1244,15 @@ export default {
           </div>
           <div class="mt-s" data-single-scope>${pickedBoxHtml()}</div>
           <div class="row between mt">
-            <div class="section-label" style="margin:0">${icon('route', 'sm')}选择已就绪的目标网盘（同盘秒转 · 异构零落盘内存流式）</div>
+            <div class="section-label" style="margin:0">${icon('route', 'sm')}选择已在线的目标网盘（同盘秒转 · 异构双模并发）</div>
             ${ready.unconfiguredCount > 0 ? `<button type="button" class="btn xs ghost" data-single-go-pool>${icon('plus', 'sm')}前往号池添加更多网盘</button>` : ''}
           </div>
           <div class="stack mt-s" data-single-targets>
             ${readyTargetPicker(ready.relayGroups, { name: 'single-relay-target', checked: localTargets, emptyActionAct: 'single-go-pool' })}
             ${ready.googleGroup ? `
-              <label class="target target-ready" style="--pan-c:${ready.googleGroup.pan.color}" title="同时冷备到 Google Drive 大空间（保原目录结构 · 自动清理残留）">
+              <label class="target target-ready${ready.googleGroup.lowSpace ? ' is-low-space' : ''}" style="--pan-c:${ready.googleGroup.pan.color}" title="同时冷备到 Google Drive 大空间（保原目录结构 · 自动清理残留）">
                 <input type="checkbox" data-single-cold ${localCold ? 'checked' : ''}/><span class="pan-dot">${icon('snow', 'sm')}</span>
-                <span class="target-meta"><span class="target-name">顺手冷备到 Google Drive 大空间</span><span class="target-sub mono">${esc(ready.googleGroup.subText)}</span></span>
+                <span class="target-meta"><span class="target-name">顺手冷备到 Google Drive 大空间</span><span class="target-sub mono${ready.googleGroup.lowSpace ? ' is-low-space' : ''}">${esc(ready.googleGroup.subText)}</span></span>
                 ${icon('check', 'tick')}
               </label>` : ''}
             <div data-single-schedule>${accountScheduleHtml(ready.allGroups, initialSelAll, localAccMap, { attrName: 'data-single-acc' })}</div>
@@ -1237,15 +1261,60 @@ export default {
                 <input type="checkbox" data-single-brand-kit ${localAttachBk ? 'checked' : ''}/><span class="pan-dot" style="--pan-c:var(--accent)">${icon('paperclip', 'sm')}</span><span>附带品牌配套件（二维码 / 海报${bk.enabledAssetsCount ? ` · 已配 ${bk.enabledAssetsCount} 件` : ''}）</span>${icon('check', 'tick')}
               </label>` : ''}
           </div>
-          <div class="mt" data-single-plan>${ready.totalReadyPans > 0 ? dualTrackHtml(initialPlan) : ''}</div>`,
+          <div class="mt" data-single-plan>${ready.totalReadyPans > 0 ? dualTrackHtml(initialPlan, localBridgeCfg, localBridgeMode) : ''}</div>
+          <div class="bridge-quick-pill mt-s" data-single-bridge-bar>
+            <div class="bqp-info">
+              <span class="bqp-ico">${icon('hardDrive', 'sm')}</span>
+              <span class="bqp-text">当前跨盘策略：<b data-bqp-summary></b></span>
+              <span class="badge plain accent" data-bqp-override hidden>本次切换</span>
+            </div>
+            <div class="bqp-actions">
+              <div class="seg bqp-seg" role="group" aria-label="本次跨盘缓存模式快速切换">
+                ${BRIDGE_MODES.map((bm) => `<button type="button" data-single-bmode="${esc(bm.id)}" aria-pressed="${activeBridgeMode() === bm.id}" title="${esc(bm.desc)}">${esc(bm.short)}</button>`).join('')}
+              </div>
+              <button type="button" class="btn xs ghost" data-single-edit-bridge title="前往 06 系统设置修改整包暂存上限与自定义缓存目录">${icon('sliders', 'sm')}修改上限</button>
+            </div>
+          </div>`,
         foot: `<button type="button" class="btn ghost" data-close>取消</button><button type="button" class="btn primary" data-go-relay ${initialPlan.valid ? '' : 'disabled'}>${icon('route', 'sm')}立即开始双轨同步</button>`,
         onMount: (m, close) => {
           const goPool = () => { close(); ctx.navigate('pool', { section: 'pool-accounts-section' }); };
           const scopeSlot = m.querySelector('[data-single-scope]');
           const refreshScope = () => { if (scopeSlot) scopeSlot.innerHTML = pickedBoxHtml(); };
+          const syncBridgeCapsule = () => {
+            const effMode = activeBridgeMode();
+            const sumEl = m.querySelector('[data-bqp-summary]');
+            if (sumEl) sumEl.textContent = formatBridgeStrategyText(localBridgeCfg, effMode);
+            const ovEl = m.querySelector('[data-bqp-override]');
+            if (ovEl) ovEl.hidden = !(localBridgeMode && localBridgeMode !== localBridgeCfg.bridgeCacheMode);
+            m.querySelectorAll('[data-single-bmode]').forEach((btn) => {
+              btn.setAttribute('aria-pressed', String(btn.dataset.singleBmode === effMode));
+            });
+            const plan = analyzeDualTrack([r], localTargets, localCold);
+            const planSlot = m.querySelector('[data-single-plan]');
+            if (planSlot) planSlot.innerHTML = ready.totalReadyPans > 0 ? dualTrackHtml(plan, localBridgeCfg, localBridgeMode) : '';
+          };
+          syncBridgeCapsule();
+
+          if (!state.bridgeSettings) {
+            bridgeSettingsApi.get().then((res) => {
+              const norm = normalizeBridgeSettings(res);
+              state.bridgeSettings = norm;
+              localBridgeCfg = norm;
+              if (!modalClosed) syncBridgeCapsule();
+            }).catch(() => {});
+          }
+
           m.addEventListener('click', (e) => {
             if (e.target.closest('[data-single-go-pool], [data-act="single-go-pool"]')) goPool();
-            else if (e.target.closest('[data-single-inspect]')) {
+            else if (e.target.closest('[data-single-edit-bridge]')) {
+              close();
+              ctx.navigate('settings', { drawer: 'engine', section: 'bridge-cache-policy-section', toastTitle: '已打开智能跨盘缓存策略' });
+            } else if (e.target.closest('[data-single-bmode]')) {
+              const btn = e.target.closest('[data-single-bmode]');
+              const next = btn.dataset.singleBmode || '';
+              localBridgeMode = next === localBridgeCfg.bridgeCacheMode ? '' : next;
+              syncBridgeCapsule();
+            } else if (e.target.closest('[data-single-inspect]')) {
               openInspectorForResult(r, {
                 mode: 'picker',
                 onUpdated: (files) => {
@@ -1269,7 +1338,7 @@ export default {
             localAttachBk = Boolean(m.querySelector('[data-single-brand-kit]')?.checked);
             const plan = analyzeDualTrack([r], localTargets, localCold);
             const planSlot = m.querySelector('[data-single-plan]');
-            if (planSlot) planSlot.innerHTML = ready.totalReadyPans > 0 ? dualTrackHtml(plan) : '';
+            if (planSlot) planSlot.innerHTML = ready.totalReadyPans > 0 ? dualTrackHtml(plan, localBridgeCfg, localBridgeMode) : '';
             const schedSlot = m.querySelector('[data-single-schedule]');
             if (schedSlot && !e?.target?.matches?.('[data-single-acc]')) {
               const selAll = [...localTargets, ...(localCold ? ['google'] : [])];
@@ -1291,10 +1360,13 @@ export default {
               attachBrandKit: localAttachBk,
               targetAccountIds,
               overrideSelectedFiles: localPickedFiles,
+              bridgeCacheMode: localBridgeMode || '',
+              bridgeDiskThresholdGb: localBridgeCfg.bridgeDiskThresholdGb,
             });
             if (ok) close();
           });
         },
+        onClose: () => { modalClosed = true; },
       });
     }
 
@@ -1602,6 +1674,7 @@ export default {
     const offVault = ctx.bus.on('vault', () => renderDock());
     const offBk = ctx.bus.on('brandkit', () => renderDock());
     const offPool = ctx.bus.on('pool', () => renderDock());
+    const offBridge = ctx.bus.on('bridge:settings', () => renderDock());
     const offDiscoverProgress = ctx.bus.on('discover:progress', handleDiscoverProgress);
 
     renderRelayBanner();
@@ -1616,6 +1689,7 @@ export default {
         offVault();
         offBk();
         offPool();
+        offBridge();
         offDiscoverProgress();
         document.removeEventListener('keydown', onKey);
       },

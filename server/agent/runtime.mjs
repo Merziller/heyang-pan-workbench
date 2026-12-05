@@ -7,14 +7,195 @@
  *    同时支持切换 https://api.heyangai.com/v1 与 BYOK（API Key 经 AES-256-GCM 加密入库）；
  * 2. 自动剥离 <escape>...</escape> 伪标签与分离 <think>...</think> 推理链；
  * 3. 双模真实工具调用：优先原生 OpenAI `tools` Function Calling；上游不支持时自动优雅降级为严格 JSON ReAct 工具调度循环；
- * 4. 注册 13 个真实后端工具，全程通过 SSE `agent.event` 实时广播 thinking / tool_call / tool_result / answer；
- * 5. 安全硬约束：严禁注册或访问私密隔离舱 (personal-vault.db) 任何读写/外发接口。
+ * 4. 注册全量 38 个真实后端工具（含一键全自动变现流水线 auto_monetize_pipeline），全程通过 SSE `agent.event` 实时广播 thinking / tool_call / tool_result / answer；
+ * 5. 安全硬约束：严禁注册或访问私密隔离舱 (personal-vault.db) 任何读写/外发接口、明文凭据导出或高危删文件接口。
  */
+import path from 'node:path';
 import { createId, nowIso, safeJsonParse } from '../db/database.mjs';
 import { buildCredentialHint } from '../cloud/vault.mjs';
 import { defaultHttpClient, readHttpResponse, trimTrailingSlash } from '../cloud/base.mjs';
-import { batchProbeShareLinks, detectNetdiskProvider } from '../cloud/link-checker.mjs';
+import {
+  batchProbeShareLinks,
+  detectNetdiskProvider,
+  formatShareBytesHuman,
+  inspectShareContents,
+} from '../cloud/link-checker.mjs';
+import { getProviderMeta } from '../cloud/registry.mjs';
+import {
+  BRIDGE_CACHE_MODES,
+  MAX_BRIDGE_DISK_THRESHOLD_GB,
+  MIN_BRIDGE_DISK_THRESHOLD_GB,
+  normalizeBridgeConfig,
+  validateBridgeTempDir,
+} from '../relay/cross-disk-bridge.mjs';
 import { cleanLocalAdFiles, mergeVideoSeries, scanLocalTarget } from '../media/processor.mjs';
+import { PushTargetsManager } from '../system/push-targets.mjs';
+
+/** 将搜索源严格脱敏为 Agent 可读结构（严禁回传明文 apiKey / cookie） */
+function sanitizeSearchSourceForAgent(src) {
+  if (!src || typeof src !== 'object') return null;
+  return {
+    id: String(src.id || ''),
+    name: String(src.name || ''),
+    type: String(src.type || ''),
+    baseUrl: String(src.baseUrl || ''),
+    enabled: src.enabled !== false,
+    priority: Number(src.priority || 10),
+    hasApiKey: Boolean(src.hasApiKey),
+    hasCookie: Boolean(src.hasCookie),
+    lastStatus: String(src.lastStatus || 'unknown'),
+    lastLatencyMs: Number(src.lastLatencyMs || 0),
+    lastError: String(src.lastError || ''),
+  };
+}
+
+/** 从目录树或文件列表中提取干净的子作品名索引（剔除广告/占位符） */
+function extractCleanSubItems(rawItems = [], maxCount = 30) {
+  const out = [];
+  const seen = new Set();
+  const adRe = /(?:加微信|关注公众号|扫码进群|免责声明|广告|防失联|群二维码|更多资源|获取密码|解压密码|\.txt$|\.url$|\.html?$)/i;
+  for (const it of Array.isArray(rawItems) ? rawItems : []) {
+    const rawName = typeof it === 'string' ? it : String(it?.name || it?.file_name || it?.title || '');
+    const clean = rawName
+      .trim()
+      .replace(/\.(?:mp4|mkv|avi|mov|flv|wmv|pdf|pptx?|docx?|xlsx?|zip|rar|7z|epub|mobi)$/i, '')
+      .trim();
+    if (!clean || clean.length < 2 || adRe.test(rawName)) continue;
+    const key = clean.toLowerCase();
+    if (seen.has(key)) continue;
+    seen.add(key);
+    out.push(clean);
+    if (out.length >= maxCount) break;
+  }
+  return out;
+}
+
+/** 将外部推送目标严格脱敏为 Agent 可读结构（严禁回传 token / apiKey / secret / customHeaders） */
+function sanitizePushTargetForAgent(target) {
+  if (!target || typeof target !== 'object') return null;
+  let baseUrl = '';
+  try {
+    const parsed = new URL(String(target.endpoint || ''));
+    baseUrl = `${parsed.protocol}//${parsed.host}${parsed.pathname}`;
+  } catch {
+    baseUrl = String(target.endpoint || '');
+  }
+  const lastStatus =
+    target.lastTestOk === true
+      ? 'connected'
+      : target.lastTestOk === false
+        ? 'error'
+        : target.lastPushAt
+          ? 'pushed'
+          : 'untested';
+  return {
+    id: String(target.id || ''),
+    name: String(target.name || ''),
+    baseUrl,
+    protocol: String(target.preset || 'custom_webhook'),
+    method: String(target.method || 'POST'),
+    enabled: target.enabled !== false,
+    isDefault: Boolean(target.isDefault),
+    hasToken: Boolean(target.hasToken),
+    lastStatus,
+    lastTestAt: target.lastTestAt || null,
+    lastPushAt: target.lastPushAt || null,
+  };
+}
+
+/** 智能解析外部推送目标（支持 targetId 精确匹配、targetName 站点名/域名模糊匹配、未传时选默认或首个启用站） */
+function resolvePushTargetForAgent(targets = [], { targetId = '', targetName = '' } = {}) {
+  const list = Array.isArray(targets) ? targets : [];
+  const enabledList = list.filter((t) => t && t.enabled !== false);
+  const cleanId = String(targetId || '').trim();
+  const cleanName = String(targetName || '').trim();
+
+  if (cleanId) {
+    const hit = list.find((t) => String(t.id || '') === cleanId);
+    if (!hit) return { target: null, reason: `未找到 ID 为 ${cleanId} 的外部推送站点` };
+    if (hit.enabled === false) return { target: hit, disabled: true, reason: `推送站点「${hit.name}」当前已停用` };
+    return { target: hit, matchedBy: 'targetId' };
+  }
+
+  if (cleanName) {
+    const norm = (s) =>
+      String(s || '')
+        .toLowerCase()
+        .replace(/[\s·•\-_—–/|.,:：()（）【】\[\]「」《》]+/g, '');
+    const rawLower = cleanName.toLowerCase();
+    const normKey = norm(cleanName);
+    const tokens = [
+      ...new Set(
+        [
+          ...(rawLower.match(/[a-z0-9.-]{2,}/g) || []),
+          ...(normKey.match(/[\u4e00-\u9fa5]{2}/g) || []),
+        ].filter(Boolean)
+      ),
+    ];
+
+    const scoreCandidate = (t) => {
+      const nameStr = String(t.name || '');
+      const endpointStr = String(t.endpoint || '').toLowerCase();
+      const normName = norm(nameStr);
+      const normEndpoint = norm(endpointStr);
+      let score = 0;
+      if (normName && normName === normKey) score = Math.max(score, 100);
+      if (normName && normKey && (normName.includes(normKey) || (normKey.length >= 2 && normKey.includes(normName)))) {
+        score = Math.max(score, 88);
+      }
+      if (endpointStr && (endpointStr.includes(rawLower) || (normKey && normEndpoint.includes(normKey)))) {
+        score = Math.max(score, 85);
+      }
+      if (tokens.length > 0) {
+        const hay = `${nameStr.toLowerCase()} ${endpointStr} ${String(t.preset || '').toLowerCase()}`;
+        let hits = 0;
+        for (const tk of tokens) {
+          if (hay.includes(tk)) hits++;
+        }
+        if (hits > 0) {
+          score = Math.max(score, Math.round(40 + (hits / tokens.length) * 40));
+        }
+      }
+      // 泛称「聚合网页 / 聚合搜盘 / 外部站 / 导航站 / 默认站」向含聚合/搜盘/默认站点加权
+      if (/聚合|搜盘|网页|外部|导航|默认|站点/.test(cleanName)) {
+        if (/聚合|搜盘|so\.|heyang|导航|opc/i.test(`${nameStr} ${endpointStr}`)) {
+          score = Math.max(score, 65);
+        } else if (t.isDefault) {
+          score = Math.max(score, 55);
+        }
+      }
+      return score;
+    };
+
+    const pickBest = (pool) => {
+      let best = null;
+      let bestScore = 0;
+      for (const t of pool) {
+        const sc = scoreCandidate(t);
+        if (sc > bestScore || (sc === bestScore && sc > 0 && t.isDefault && !best?.isDefault)) {
+          bestScore = sc;
+          best = t;
+        }
+      }
+      return bestScore > 0 ? best : null;
+    };
+
+    const enabledBest = pickBest(enabledList);
+    if (enabledBest) return { target: enabledBest, matchedBy: 'targetName' };
+    if (enabledList.length === 1 && /聚合|网页|外部|站点|搜盘|默认/.test(cleanName)) {
+      return { target: enabledList[0], matchedBy: 'single_enabled_fallback' };
+    }
+    const anyBest = pickBest(list);
+    if (anyBest && anyBest.enabled === false) {
+      return { target: anyBest, disabled: true, reason: `推送站点「${anyBest.name}」当前已停用，请在外部推送中心启用后再试` };
+    }
+    return { target: null, reason: `未匹配到名为「${cleanName}」的外部推送站点` };
+  }
+
+  const def = enabledList.find((t) => t.isDefault) || enabledList[0] || null;
+  if (!def) return { target: null, reason: '当前没有已启用的外部推送站点' };
+  return { target: def, matchedBy: def.isDefault ? 'default' : 'first_enabled' };
+}
 
 /** Agent 工具到 5 大工位 (B1~B5) 与网盘节点的精准映射表，驱动顶栏三套动态画布实时同步 */
 export const AGENT_TOOL_TOPOLOGY_MAP = Object.freeze({
@@ -41,6 +222,21 @@ export const AGENT_TOOL_TOPOLOGY_MAP = Object.freeze({
   batch_attach_brand_kit: { stage: 4, label: '云端目录批量附带品牌件', providers: ['quark', 'baidu', 'uc', 'aliyun', 'xunlei', 'caiyun'] },
   organize_cloud_folder: { stage: 3, label: '云端智能归类整理', providers: ['quark', 'baidu', 'uc', 'aliyun', 'xunlei', 'caiyun', 'google_drive'] },
   move_cloud_files: { stage: 3, label: '云端文件移动归档', providers: ['quark', 'baidu', 'uc', 'aliyun', 'xunlei', 'caiyun', 'google_drive'] },
+  list_push_targets: { stage: 5, label: '外部推送站点查询', providers: ['hub'] },
+  push_to_external_site: { stage: 5, label: '外部聚合站真实推送', providers: ['hub', 'quark', 'baidu'] },
+  inspect_share_tree: { stage: 2, label: '免登录钻取分享目录树', providers: ['quark', 'baidu', 'uc', 'aliyun', 'xunlei'] },
+  manage_sources: { stage: 1, label: '聚合搜索源管理与测通', providers: ['hub'] },
+  get_bridge_policy: { stage: 3, label: '智能跨盘缓存策略查询', providers: ['local', 'hub'] },
+  update_bridge_policy: { stage: 3, label: '智能跨盘缓存策略更新', providers: ['local', 'hub'] },
+  get_folder_sizes: { stage: 2, label: '网盘目录体积统计', providers: ['quark', 'baidu', 'uc', 'aliyun', 'xunlei', 'caiyun'] },
+  probe_pool_accounts: { stage: 4, label: '多盘号池一键探活', providers: ['quark', 'baidu', 'uc', 'xunlei', 'aliyun', 'caiyun', 'google_drive'] },
+  list_tasks: { stage: 4, label: '任务队列进度查询', providers: ['hub'] },
+  retry_failed_task: { stage: 4, label: '失败网盘增量补跑', providers: ['quark', 'baidu', 'uc', 'xunlei', 'aliyun', 'caiyun'] },
+  update_library_item: { stage: 2, label: '资料库元数据与索引维护', providers: ['hub'] },
+  heal_library_item: { stage: 5, label: '资料库死链一键补链', providers: ['quark', 'baidu', 'uc', 'aliyun'] },
+  list_cloud_files: { stage: 2, label: '在线网盘目录浏览', providers: ['quark', 'baidu', 'uc', 'aliyun', 'xunlei', 'caiyun', 'google_drive'] },
+  share_cloud_files: { stage: 5, label: '网盘已有文件建链入库', providers: ['quark', 'baidu', 'uc', 'aliyun', 'xunlei', 'caiyun'] },
+  auto_monetize_pipeline: { stage: 5, label: '一键全自动变现流水线', providers: ['quark', 'baidu', 'uc', 'aliyun', 'hub'] },
 });
 
 export const AGENT_PRESETS = Object.freeze({
@@ -203,6 +399,7 @@ export class PanAgentRuntime {
     brandKit = null,
     notifier = null,
     backupManager = null,
+    pushTargets = null,
     eventBus = null,
     httpClient = null,
     ingestHandler = null,
@@ -224,6 +421,12 @@ export class PanAgentRuntime {
     this.backupManager = backupManager;
     this.eventBus = eventBus;
     this.httpClient = typeof httpClient === 'function' ? httpClient : defaultHttpClient;
+    this.pushTargets =
+      pushTargets ||
+      (fileManager && fileManager.pushTargets) ||
+      (db && vault && library
+        ? new PushTargetsManager({ db, vault, library, eventBus, httpClient: this.httpClient })
+        : null);
     this.ingestHandler = ingestHandler;
     this.spaceStatsHandler = spaceStatsHandler;
     this.cycleFolderHandler = cycleFolderHandler;
@@ -957,6 +1160,1632 @@ export class PanAgentRuntime {
           });
         },
       },
+      {
+        name: 'list_push_targets',
+        description:
+          '查询本系统已配置的外部推送站点与聚合网页清单（例如「禾杨智绘 · 聚合搜盘」so.heyangai.com、自建 Pan-Relay、Webhook、飞书/钉钉表格等），严格脱敏不返回任何密钥。',
+        parameters: {
+          type: 'object',
+          properties: {
+            enabledOnly: { type: 'boolean', description: '可选：是否仅返回已启用的外部推送站点（默认 false）' },
+          },
+        },
+        execute: async (args = {}) => {
+          if (!this.pushTargets) return { ok: false, message: '外部推送中心未挂载' };
+          const all = this.pushTargets.listTargets();
+          const filtered = args.enabledOnly === true ? all.filter((t) => t.enabled !== false) : all;
+          const targets = filtered.map((t) => sanitizePushTargetForAgent(t)).filter(Boolean);
+          return {
+            ok: true,
+            total: targets.length,
+            enabledCount: targets.filter((t) => t.enabled).length,
+            targets,
+          };
+        },
+      },
+      {
+        name: 'push_to_external_site',
+        description:
+          '将商业资料库条目或用户新贴的网盘分享链接真实推送至已配置的外部聚合站点/网页（如「禾杨智绘 · 聚合搜盘」so.heyangai.com）。支持按站点名或域名智能模糊匹配；若用户直接贴了 shareUrl 将自动安全收录入资料库（或复用同链接条目并按用户指定 title 更新标题）后再推送。',
+        parameters: {
+          type: 'object',
+          properties: {
+            targetId: { type: 'string', description: '可选：目标推送站点 ID（可先调用 list_push_targets 获取）' },
+            targetName: {
+              type: 'string',
+              description: '可选：目标推送站点名称或域名关键词（如「禾杨智绘 · 聚合搜盘」「聚合网页」「so.heyangai.com」）；留空则自动选默认启用站',
+            },
+            libraryItemIds: {
+              type: 'array',
+              items: { type: 'string' },
+              description: '可选：待推送的商业资料库条目 ID 列表',
+            },
+            query: { type: 'string', description: '可选：按关键词检索资料库匹配条目' },
+            title: {
+              type: 'string',
+              description: '可选：资源正式标题（若用户明确指定名称，即使网盘原名是编号如 永04-000345 也按此标题入库/更新后推送）',
+            },
+            shareUrl: {
+              type: 'string',
+              description: '可选：直接提供的网盘分享链接（若尚未入库，将自动收录至 03 资料库后再推送）',
+            },
+            provider: { type: 'string', description: '可选：网盘类型（quark|baidu|uc|xunlei|aliyun|caiyun|123 等，可从 shareUrl 自动识别）' },
+            passcode: { type: 'string', description: '可选：分享提取码' },
+            category: { type: 'string', description: '可选：资料分类' },
+            summary: { type: 'string', description: '可选：资料简介说明' },
+            latest: { type: 'boolean', description: '可选：未指定具体条目时，设为 true 自动推送资料库最新入库的 1 条记录' },
+          },
+        },
+        execute: async (args = {}) => {
+          if (!this.pushTargets) return { ok: false, message: '外部推送中心未挂载' };
+          const allTargets = this.pushTargets.listTargets();
+          if (allTargets.length === 0) {
+            return {
+              ok: false,
+              code: 'NO_PUSH_TARGET_CONFIGURED',
+              message: '尚未配置外部推送站点，请前往「号池节点 · 外部推送中心」添加站点后再推送。',
+            };
+          }
+
+          const resolved = resolvePushTargetForAgent(allTargets, {
+            targetId: args.targetId || '',
+            targetName: args.targetName || '',
+          });
+          if (!resolved.target || resolved.disabled) {
+            return {
+              ok: false,
+              code: resolved.disabled ? 'PUSH_TARGET_DISABLED' : 'PUSH_TARGET_NOT_FOUND',
+              message: resolved.reason || '未找到匹配的可用外部推送站点',
+              availableTargets: allTargets.map((t) => sanitizePushTargetForAgent(t)),
+            };
+          }
+          const chosenTarget = resolved.target;
+          const safeTarget = sanitizePushTargetForAgent(chosenTarget);
+
+          const itemIds = [];
+          const autoIndexedItems = [];
+          const cleanTitle = String(args.title || '').trim();
+          const cleanSummary = String(args.summary || '').trim();
+          const cleanCategory = String(args.category || '').trim();
+          const cleanPasscode = String(args.passcode || '').trim();
+
+          // 1. 直接指定 libraryItemIds（兼容 itemIds / itemId）
+          const rawIds = Array.isArray(args.libraryItemIds)
+            ? args.libraryItemIds
+            : Array.isArray(args.itemIds)
+              ? args.itemIds
+              : args.itemId || args.libraryItemId
+                ? [args.itemId || args.libraryItemId]
+                : [];
+          for (const rawId of rawIds) {
+            const id = String(rawId || '').trim();
+            if (id && !itemIds.includes(id)) itemIds.push(id);
+          }
+          if (itemIds.length === 1 && (cleanTitle || cleanSummary || cleanCategory)) {
+            const patch = {};
+            if (cleanTitle) patch.title = cleanTitle;
+            if (cleanSummary) patch.summary = cleanSummary;
+            if (cleanCategory) patch.category = cleanCategory;
+            const existing = this.library.getItem(itemIds[0]);
+            if (existing) {
+              this.library.updateItem(existing.id, patch);
+            }
+          }
+
+          // 2. 用户直接贴了 shareUrl：自动复用同链接资料或安全入库到 03 资料库（尊重用户指定的 title）
+          const cleanUrl = String(args.shareUrl || args.url || '').trim();
+          if (cleanUrl) {
+            const detectedProvider = String(args.provider || detectNetdiskProvider(cleanUrl) || 'unknown')
+              .trim()
+              .toLowerCase();
+            const searchRes = this.library.listItems({ query: cleanUrl, limit: 30 });
+            const matchedExisting = (searchRes.items || []).find((it) =>
+              (it.links || []).some((l) => String(l.shareUrl || '').trim() === cleanUrl)
+            );
+            if (matchedExisting) {
+              const patch = {};
+              if (cleanTitle && cleanTitle !== matchedExisting.title) patch.title = cleanTitle;
+              if (cleanSummary && cleanSummary !== matchedExisting.summary) patch.summary = cleanSummary;
+              if (cleanCategory) patch.category = cleanCategory;
+              let effective = matchedExisting;
+              if (Object.keys(patch).length > 0) {
+                effective = this.library.updateItem(matchedExisting.id, patch) || matchedExisting;
+              }
+              if (cleanPasscode) {
+                const targetLink = (effective.links || []).find((l) => String(l.shareUrl || '').trim() === cleanUrl);
+                if (targetLink && !targetLink.passcode) {
+                  this.db.db
+                    .prepare('UPDATE library_links SET passcode = ?, updated_at = ? WHERE id = ?')
+                    .run(cleanPasscode, nowIso(), targetLink.id);
+                }
+              }
+              if (!itemIds.includes(effective.id)) itemIds.push(effective.id);
+              autoIndexedItems.push({
+                id: effective.id,
+                title: effective.title,
+                action: Object.keys(patch).length > 0 ? 'reused_and_updated' : 'reused',
+              });
+            } else {
+              const createdTitle = cleanTitle || `网盘分享资料_${detectedProvider}`;
+              const created = this.library.createItem({
+                title: createdTitle,
+                category: cleanCategory,
+                summary: cleanSummary,
+                sourceType: 'agent_push',
+                links: [
+                  {
+                    provider: detectedProvider,
+                    shareUrl: cleanUrl,
+                    passcode: cleanPasscode,
+                    status: 'alive',
+                    alive: true,
+                  },
+                ],
+              });
+              if (this.eventBus) {
+                this.eventBus.emit('library.update', { action: 'created', itemId: created.id });
+              }
+              if (!itemIds.includes(created.id)) itemIds.push(created.id);
+              autoIndexedItems.push({ id: created.id, title: created.title, action: 'created' });
+            }
+          }
+
+          // 3. 按关键词 query 在资料库检索
+          const cleanQuery = String(args.query || '').trim();
+          if (itemIds.length === 0 && cleanQuery) {
+            const found = this.library.listItems({ query: cleanQuery, limit: 10 });
+            const matched = found.items || [];
+            const exact = matched.find((it) => String(it.title || '').trim().toLowerCase() === cleanQuery.toLowerCase());
+            const picked = exact ? [exact] : matched;
+            for (const it of picked) {
+              if (!itemIds.includes(it.id)) itemIds.push(it.id);
+            }
+            if (picked.length === 1 && (cleanTitle || cleanSummary || cleanCategory)) {
+              const patch = {};
+              if (cleanTitle) patch.title = cleanTitle;
+              if (cleanSummary) patch.summary = cleanSummary;
+              if (cleanCategory) patch.category = cleanCategory;
+              this.library.updateItem(picked[0].id, patch);
+            }
+          }
+
+          // 4. 若仅传了 title（未传 shareUrl/query）或传了 latest: true
+          if (itemIds.length === 0 && cleanTitle) {
+            const byTitle = this.library.listItems({ query: cleanTitle, limit: 5 });
+            for (const it of byTitle.items || []) {
+              if (!itemIds.includes(it.id)) itemIds.push(it.id);
+            }
+          }
+          if (itemIds.length === 0 && args.latest === true) {
+            const latestRes = this.library.listItems({ limit: 1 });
+            if (latestRes.items?.[0]?.id) {
+              itemIds.push(latestRes.items[0].id);
+            }
+          }
+
+          if (itemIds.length === 0) {
+            return {
+              ok: false,
+              code: 'NO_ITEMS_TO_PUSH',
+              target: safeTarget,
+              message: '未找到待推送的资料条目；请提供 libraryItemIds、query、shareUrl，或设置 latest: true 推送最新一条入库资料。',
+            };
+          }
+
+          // 5. 真实调用 pushTargets 推送至目标站
+          if (itemIds.length === 1) {
+            const pushRes = await this.pushTargets.pushLibraryItem(itemIds[0], { targetId: chosenTarget.id });
+            const delivery = Array.isArray(pushRes.deliveries) ? pushRes.deliveries[0] : null;
+            return {
+              ok: Boolean(pushRes.ok),
+              written: Boolean(pushRes.ok),
+              partial: Boolean(pushRes.partial),
+              target: safeTarget,
+              matchedBy: resolved.matchedBy || 'auto',
+              totalItems: 1,
+              succeededCount: pushRes.ok ? 1 : 0,
+              failedCount: pushRes.ok ? 0 : 1,
+              autoIndexedItems,
+              pushedItems: pushRes.item
+                ? [{ id: pushRes.item.id, title: pushRes.item.title, linkCount: (pushRes.item.links || []).length }]
+                : [{ id: itemIds[0] }],
+              httpStatus: delivery?.httpStatus ?? null,
+              siteResponse: delivery?.response ?? null,
+              siteMessage: delivery?.message || pushRes.message || '',
+              message: pushRes.message || (pushRes.ok ? `已推送至「${safeTarget.name}」` : `推送至「${safeTarget.name}」失败`),
+            };
+          }
+
+          const batchRes = await this.pushTargets.batchPushLibraryItems({
+            itemIds,
+            targetId: chosenTarget.id,
+          });
+          const itemSummaries = (batchRes.results || []).map((r) => {
+            const d = Array.isArray(r.deliveries) ? r.deliveries[0] : null;
+            return {
+              itemId: r.itemId,
+              title: r.item?.title || '',
+              ok: Boolean(r.ok),
+              httpStatus: d?.httpStatus ?? null,
+              siteResponse: d?.response ?? null,
+              message: d?.message || r.message || '',
+            };
+          });
+          return {
+            ok: Boolean(batchRes.ok),
+            written: Boolean(batchRes.ok),
+            partial: Boolean(batchRes.partial),
+            target: safeTarget,
+            matchedBy: resolved.matchedBy || 'auto',
+            totalItems: batchRes.total || itemIds.length,
+            succeededCount: Number(batchRes.succeeded || 0),
+            failedCount: Number(batchRes.failed || 0),
+            autoIndexedItems,
+            results: itemSummaries,
+            siteMessage: batchRes.message || '',
+            message: batchRes.message || '',
+          };
+        },
+      },
+      {
+        name: 'inspect_share_tree',
+        description:
+          '免登录钻取任意网盘分享链接内部目录树（支持夸克/百度/UC/阿里/迅雷），返回文件列表、子目录作品名清单 (subItems)、总大小及是否 ≥ 10GB 大合集标识，便于精准选文件或评估收益价值。',
+        parameters: {
+          type: 'object',
+          properties: {
+            shareUrl: { type: 'string', description: '网盘分享链接' },
+            passcode: { type: 'string', description: '提取码（可选）' },
+            provider: { type: 'string', description: '可选网盘类型，默认从链接自动识别' },
+            dirId: { type: 'string', description: '可选钻取子目录 ID（默认根目录）' },
+            dirPath: { type: 'string', description: '可选钻取子目录路径（百度适用，默认 /）' },
+            keyword: { type: 'string', description: '可选筛选关键词，高亮匹配条目' },
+          },
+          required: ['shareUrl'],
+        },
+        execute: async (args = {}) => {
+          const cleanUrl = String(args.shareUrl || args.url || '').trim();
+          if (!cleanUrl) return { ok: false, code: 'INVALID_SHARE_URL', message: '请提供待钻取的网盘分享链接 shareUrl' };
+          const res = await inspectShareContents({
+            shareUrl: cleanUrl,
+            passcode: String(args.passcode || args.pwd || '').trim(),
+            provider: String(args.provider || '').trim(),
+            dirId: args.dirId ?? '',
+            dirPath: args.dirPath ?? '',
+            keyword: String(args.keyword || '').trim(),
+            pool: this.pool,
+            httpClient: this.httpClient,
+          });
+          if (!res?.ok) return res;
+          const items = Array.isArray(res.items) ? res.items : [];
+          const totalSizeBytes = Number(
+            res.totalSizeBytes || items.reduce((acc, it) => acc + Math.max(0, Number(it?.sizeBytes || it?.size || 0)), 0)
+          );
+          const subItems = extractCleanSubItems(items, 40);
+          return {
+            ...res,
+            totalSizeBytes,
+            totalSizeText: res.totalSizeText || formatShareBytesHuman(totalSizeBytes),
+            isLargeCollection: totalSizeBytes >= 10 * 1024 * 1024 * 1024,
+            subItems,
+            folderCount: items.filter((it) => it?.isDir).length,
+            fileCount: items.filter((it) => !it?.isDir).length,
+          };
+        },
+      },
+      {
+        name: 'manage_sources',
+        description:
+          '管理已配置的聚合搜盘源（如 158 / Pan-Relay / 禾杨智绘聚合搜盘 / 个人资源站）：支持 action="list" 列出全部源（脱敏）、"toggle" 启停指定源、"test" 一键测通指定源或全部启用源。',
+        parameters: {
+          type: 'object',
+          properties: {
+            action: { type: 'string', description: '操作类型：list（默认）| toggle | test' },
+            sourceId: { type: 'string', description: '目标搜索源 ID（toggle/test 时可选）' },
+            sourceName: { type: 'string', description: '目标搜索源名称关键词模糊匹配（如 158 / 禾杨智绘 / Pan-Relay）' },
+            enabled: { type: 'boolean', description: 'action=toggle 时的目标启停状态（留空则自动取反）' },
+            keyword: { type: 'string', description: 'action=test 时的可选测试关键词' },
+          },
+        },
+        execute: async (args = {}) => {
+          if (!this.searchGateway) return { ok: false, message: '搜索网关未挂载' };
+          const action = String(args.action || 'list').trim().toLowerCase();
+          const allSources = this.searchGateway.listSources();
+          const resolveSource = () => {
+            const sid = String(args.sourceId || '').trim();
+            if (sid) return allSources.find((s) => s.id === sid) || null;
+            const sname = String(args.sourceName || args.name || '').trim().toLowerCase();
+            if (!sname) return null;
+            return (
+              allSources.find((s) => String(s.name || '').toLowerCase() === sname) ||
+              allSources.find((s) => `${s.name} ${s.baseUrl} ${s.type}`.toLowerCase().includes(sname)) ||
+              null
+            );
+          };
+
+          if (action === 'list') {
+            const safeList = allSources.map((s) => sanitizeSearchSourceForAgent(s)).filter(Boolean);
+            return {
+              ok: true,
+              action: 'list',
+              total: safeList.length,
+              enabledCount: safeList.filter((s) => s.enabled).length,
+              sources: safeList,
+            };
+          }
+
+          if (action === 'toggle') {
+            const target = resolveSource();
+            if (!target) {
+              return {
+                ok: false,
+                code: 'SOURCE_NOT_FOUND',
+                message: '未找到匹配的聚合搜索源，请提供正确的 sourceId 或 sourceName',
+                sources: allSources.map((s) => sanitizeSearchSourceForAgent(s)),
+              };
+            }
+            const nextEnabled = args.enabled !== undefined ? Boolean(args.enabled) : !target.enabled;
+            const updated = this.searchGateway.updateSource(target.id, { enabled: nextEnabled });
+            return {
+              ok: Boolean(updated),
+              action: 'toggle',
+              source: sanitizeSearchSourceForAgent(updated),
+              message: `搜索源「${target.name}」已${nextEnabled ? '启用' : '停用'}`,
+            };
+          }
+
+          if (action === 'test') {
+            const target = resolveSource();
+            if (target) {
+              const testRes = await this.searchGateway.testSource(target.id, { keyword: String(args.keyword || '').trim() });
+              return {
+                ok: Boolean(testRes?.ok),
+                action: 'test',
+                source: sanitizeSearchSourceForAgent(target),
+                result: testRes,
+              };
+            }
+            if (args.sourceId || args.sourceName) {
+              return {
+                ok: false,
+                code: 'SOURCE_NOT_FOUND',
+                message: '未找到匹配的聚合搜索源',
+                sources: allSources.map((s) => sanitizeSearchSourceForAgent(s)),
+              };
+            }
+            const targetsToTest = allSources.filter((s) => s.enabled !== false);
+            const results = [];
+            for (const src of targetsToTest) {
+              const r = await this.searchGateway.testSource(src.id, { keyword: String(args.keyword || '').trim() });
+              results.push({
+                source: sanitizeSearchSourceForAgent(src),
+                ok: Boolean(r?.ok),
+                latencyMs: Number(r?.latencyMs || 0),
+                count: Number(r?.count || r?.sampleCount || 0),
+                message: r?.message || r?.error || '',
+              });
+            }
+            const passedCount = results.filter((r) => r.ok).length;
+            return {
+              ok: passedCount > 0 || results.length === 0,
+              action: 'test',
+              testedCount: results.length,
+              passedCount,
+              failedCount: results.length - passedCount,
+              results,
+            };
+          }
+
+          return { ok: false, code: 'INVALID_ACTION', message: 'action 仅支持 list | toggle | test' };
+        },
+      },
+      {
+        name: 'get_bridge_policy',
+        description:
+          '查看智能跨盘双模缓存策略（smart 智能双模 | staged_disk 强制整包高速暂存 | zero_disk 强制零落盘）、单任务本地缓存上限阈值 (bridgeDiskThresholdGb，默认 50GB)、暂存目录与本机实时磁盘剩余空间。',
+        parameters: { type: 'object', properties: {} },
+        execute: async () => {
+          const dataDir = this.crossDiskBridge?.dataDir || this.db?.dataDir || path.join(process.cwd(), 'data');
+          const cfg = normalizeBridgeConfig({
+            db: this.db,
+            dataDir,
+            protectedRoots: [dataDir],
+            getDiskSpaceFn: this.crossDiskBridge?.getDiskSpaceFn,
+          });
+          return {
+            ok: true,
+            bridgeCacheMode: cfg.bridgeCacheMode,
+            bridgeDiskThresholdGb: cfg.bridgeDiskThresholdGb,
+            thresholdBytes: cfg.thresholdBytes,
+            bridgeTempDir: cfg.bridgeTempDir,
+            resolvedTempDir: cfg.resolvedTempDir,
+            defaultTempDir: cfg.defaultTempDir,
+            freeDiskBytes: cfg.freeDiskBytes,
+            freeDiskText: cfg.freeDiskText,
+            totalDiskBytes: cfg.totalDiskBytes,
+            totalDiskText: cfg.totalDiskText,
+            minThresholdGb: cfg.minThresholdGb,
+            maxThresholdGb: cfg.maxThresholdGb,
+            safetyMarginBytes: cfg.safetyMarginBytes,
+          };
+        },
+      },
+      {
+        name: 'update_bridge_policy',
+        description:
+          '修改并持久化智能跨盘双模缓存策略（smart | staged_disk | zero_disk）、整包暂存阈值 bridgeDiskThresholdGb（1~500 GB，默认 50 GB）或自定义安全暂存目录 bridgeTempDir（自动拦截系统保护目录）。',
+        parameters: {
+          type: 'object',
+          properties: {
+            bridgeCacheMode: { type: 'string', description: '模式：smart（默认智能双模）| staged_disk（强制整包缓存）| zero_disk（强制零落盘）' },
+            bridgeDiskThresholdGb: { type: 'number', description: '单任务整包暂存上限阈值（单位 GB，范围 1~500，默认 50）' },
+            bridgeTempDir: { type: 'string', description: '可选：自定义跨盘临时缓存目录路径（传空串恢复默认）' },
+          },
+        },
+        execute: async (args = {}) => {
+          const dataDir = this.crossDiskBridge?.dataDir || this.db?.dataDir || path.join(process.cwd(), 'data');
+          const patch = {};
+          if (args.bridgeCacheMode !== undefined) {
+            const modeVal = String(args.bridgeCacheMode || '').trim().toLowerCase();
+            if (!BRIDGE_CACHE_MODES.includes(modeVal)) {
+              return { ok: false, code: 'INVALID_BRIDGE_MODE', message: `bridgeCacheMode 仅支持 ${BRIDGE_CACHE_MODES.join(' | ')}` };
+            }
+            patch.bridgeCacheMode = modeVal;
+          }
+          if (args.bridgeDiskThresholdGb !== undefined) {
+            const numVal = Number(args.bridgeDiskThresholdGb);
+            if (!Number.isFinite(numVal) || numVal < MIN_BRIDGE_DISK_THRESHOLD_GB || numVal > MAX_BRIDGE_DISK_THRESHOLD_GB) {
+              return {
+                ok: false,
+                code: 'INVALID_BRIDGE_THRESHOLD',
+                message: `bridgeDiskThresholdGb 必须为 ${MIN_BRIDGE_DISK_THRESHOLD_GB} ~ ${MAX_BRIDGE_DISK_THRESHOLD_GB} GB 之间的数字`,
+              };
+            }
+            patch.bridgeDiskThresholdGb = Math.round(numVal * 100) / 100;
+          }
+          if (args.bridgeTempDir !== undefined) {
+            const check = validateBridgeTempDir(args.bridgeTempDir, { protectedRoots: [dataDir], dataDir });
+            if (!check.ok) {
+              return { ok: false, code: check.code || 'INVALID_BRIDGE_TEMP_DIR', message: check.message };
+            }
+            patch.bridgeTempDir = check.value;
+          }
+          if (Object.keys(patch).length > 0 && this.db) {
+            this.db.updatePreferences(patch);
+            this.db.logAudit({ actor: 'agent', action: 'settings.bridge.update', target: 'preferences', detail: patch });
+          }
+          const cfg = normalizeBridgeConfig({
+            db: this.db,
+            dataDir,
+            protectedRoots: [dataDir],
+            getDiskSpaceFn: this.crossDiskBridge?.getDiskSpaceFn,
+          });
+          return {
+            ok: true,
+            updated: Object.keys(patch).length > 0,
+            bridgeCacheMode: cfg.bridgeCacheMode,
+            bridgeDiskThresholdGb: cfg.bridgeDiskThresholdGb,
+            thresholdBytes: cfg.thresholdBytes,
+            bridgeTempDir: cfg.bridgeTempDir,
+            resolvedTempDir: cfg.resolvedTempDir,
+            freeDiskBytes: cfg.freeDiskBytes,
+            freeDiskText: cfg.freeDiskText,
+            totalDiskBytes: cfg.totalDiskBytes,
+            totalDiskText: cfg.totalDiskText,
+          };
+        },
+      },
+      {
+        name: 'get_folder_sizes',
+        description:
+          '异步统计指定网盘账号下若干文件夹（或当前目录全部文件夹）的真实总大小与文件数，自动标出 ≥ 10GB 高收益大合集，便于优先转存、建链与变现。',
+        parameters: {
+          type: 'object',
+          properties: {
+            accountId: { type: 'string', description: '目标网盘账号 ID（可先通过 pool_overview 查询）' },
+            dirId: { type: 'string', description: '可选：未显式传 folders 时自动列出该目录 ID 下的所有文件夹统计' },
+            dirPath: { type: 'string', description: '可选：未显式传 folders 时自动列出该路径下的所有文件夹统计（默认 /）' },
+            folders: {
+              type: 'array',
+              items: {
+                type: 'object',
+                properties: {
+                  id: { type: 'string' },
+                  fid: { type: 'string' },
+                  path: { type: 'string' },
+                  name: { type: 'string' },
+                },
+              },
+              description: '可选：指定待统计文件夹列表 [{ id/fid, path, name }]；留空则自动统计 dirId/dirPath 下全部子文件夹',
+            },
+            deep: { type: 'boolean', description: '是否启用深度递归统计（大目录耗时更久，默认 false）' },
+            minLargeGb: { type: 'number', description: '可选：高收益大合集判定阈值（默认 10 GB）' },
+          },
+          required: ['accountId'],
+        },
+        execute: async (args = {}) => {
+          if (!this.fileManager) return { ok: false, message: '在线文件管理器未挂载' };
+          const accountId = String(args.accountId || '').trim();
+          if (!accountId) return { ok: false, code: 'ACCOUNT_ID_REQUIRED', message: '请提供目标网盘账号 ID (accountId)' };
+          let folders = Array.isArray(args.folders) ? args.folders : [];
+          if (folders.length === 0) {
+            const listed = await this.fileManager.listDirectory({
+              accountId,
+              dirId: String(args.dirId || ''),
+              dirPath: String(args.dirPath || '/'),
+              size: 100,
+            });
+            if (!listed?.ok) return listed;
+            folders = (listed.items || [])
+              .filter((it) => it?.isDir && !it?.systemProtected)
+              .map((it) => ({
+                id: String(it.id || it.fid || ''),
+                path: String(it.path || ''),
+                name: String(it.name || ''),
+              }));
+            if (folders.length === 0) {
+              return {
+                ok: true,
+                accountId,
+                results: [],
+                largeCollections: [],
+                message: '当前目录下没有可统计的非保护子文件夹',
+              };
+            }
+          }
+          const res = await this.fileManager.computeFolderSizes({
+            accountId,
+            folders,
+            deep: Boolean(args.deep),
+          });
+          if (!res?.ok) return res;
+          const minBytes = Math.max(0.1, Number(args.minLargeGb || 10)) * 1024 * 1024 * 1024;
+          const nameByKey = new Map(
+            folders.map((f) => [String(f.id || f.fid || f.path || '').trim(), String(f.name || f.file_name || '').trim()])
+          );
+          const rawResults = res.results;
+          const resultList = Array.isArray(rawResults)
+            ? rawResults
+            : rawResults && typeof rawResults === 'object'
+              ? Object.entries(rawResults).map(([k, v]) => ({
+                  ...(v && typeof v === 'object' ? v : {}),
+                  key: k,
+                  name: String(v?.name || nameByKey.get(k) || nameByKey.get(String(v?.id || '')) || k),
+                }))
+              : [];
+          const largeCollections = resultList
+            .filter((r) => Number(r?.sizeBytes ?? r?.totalBytes ?? 0) >= minBytes)
+            .sort((a, b) => Number(b.sizeBytes ?? b.totalBytes ?? 0) - Number(a.sizeBytes ?? a.totalBytes ?? 0));
+          return {
+            ...res,
+            items: resultList,
+            minLargeGb: Number(args.minLargeGb || 10),
+            largeCollectionCount: largeCollections.length,
+            largeCollections,
+          };
+        },
+      },
+      {
+        name: 'probe_pool_accounts',
+        description:
+          '一键实时探活指定账号、指定网盘或全部 7 盘商业号池，刷新登录态与剩余容量配额并汇报在线数、异常数与总剩余空间。',
+        parameters: {
+          type: 'object',
+          properties: {
+            accountId: { type: 'string', description: '可选：仅探活指定账号 ID' },
+            provider: { type: 'string', description: '可选：仅探活指定网盘（quark|baidu|uc|xunlei|aliyun|caiyun|google_drive），留空则探活全部号池' },
+          },
+        },
+        execute: async (args = {}) => {
+          if (!this.pool) return { ok: false, message: '号池管理器未挂载' };
+          const aid = String(args.accountId || '').trim();
+          if (aid) {
+            const single = await this.pool.probeAccount(aid);
+            return {
+              ok: Boolean(single?.ok),
+              mode: 'single',
+              accountId: aid,
+              ...single,
+            };
+          }
+          const provider = String(args.provider || '').trim().toLowerCase();
+          const probed = await this.pool.probeAllAccounts({ provider });
+          const overview = await this.pool.getOverview({ includeEnvironment: false });
+          const accounts = Array.isArray(overview?.accounts) ? overview.accounts : [];
+          const filteredAccs = provider ? accounts.filter((a) => a.provider === provider) : accounts;
+          const totalFreeBytes = filteredAccs.reduce(
+            (acc, a) => acc + Math.max(0, Number(a.quotaFreeBytes ?? a.freeBytes ?? a.quota?.freeBytes ?? 0)),
+            0
+          );
+          return {
+            ...probed,
+            mode: provider ? `provider:${provider}` : 'all',
+            onlineCount: Number(probed.succeeded || 0),
+            offlineCount: Number(probed.failed || 0),
+            totalFreeBytes,
+            totalFreeText: formatShareBytesHuman(totalFreeBytes),
+          };
+        },
+      },
+      {
+        name: 'list_tasks',
+        description: '查询后台任务队列（本地直传、智能跨盘同步、批量下载、批量品牌配套件等），支持按状态筛选并定位失败或部分成功的任务 ID。',
+        parameters: {
+          type: 'object',
+          properties: {
+            status: { type: 'string', description: '可选状态过滤：running | queued | completed | failed | partial | paused | cancelled' },
+            limit: { type: 'number', description: '返回条数上限（默认 30）' },
+          },
+        },
+        execute: async (args = {}) => {
+          if (!this.tasks) return { ok: false, message: '任务队列未挂载' };
+          const rawStatus = String(args.status || '').trim().toLowerCase();
+          const list = this.tasks.listTasks({
+            status: rawStatus === 'partial' ? '' : rawStatus,
+            limit: Math.max(1, Math.min(100, Number(args.limit || 30))),
+          });
+          const filtered =
+            rawStatus === 'partial'
+              ? list.filter((t) => Boolean(t?.result?.partial) || t?.status === 'failed')
+              : list;
+          return {
+            ok: true,
+            total: filtered.length,
+            tasks: filtered.map((t) => ({
+              id: t.id,
+              type: t.type,
+              title: t.title,
+              status: t.status,
+              progress: t.progress,
+              stage: t.stage,
+              partial: Boolean(t?.result?.partial),
+              error: t.error || '',
+              failedProviders: Object.entries(t?.result?.perProvider || t?.perProvider || {})
+                .filter(([, info]) => info && (info.ok !== true || info.status === 'failed'))
+                .map(([p]) => p),
+              updatedAt: t.updatedAt,
+            })),
+          };
+        },
+      },
+      {
+        name: 'retry_failed_task',
+        description:
+          '查看失败或部分成功的任务，并一键触发「仅补同步/补传失败网盘」增量补跑（自动跳过已成功的盘并将补跑新链合并回原资料库条目）。不传 taskId 时返回最近失败/部分成功任务清单。',
+        parameters: {
+          type: 'object',
+          properties: {
+            taskId: { type: 'string', description: '待增量补跑的任务 ID；留空且 autoLatest=false 时返回可补跑的失败任务列表' },
+            providers: {
+              type: 'array',
+              items: { type: 'string' },
+              description: '可选：显式指定要补跑的网盘列表，留空则自动识别该任务中所有失败盘',
+            },
+            autoLatest: { type: 'boolean', description: '可选：未传 taskId 时设为 true 自动对最近一条失败/部分成功任务触发增量补跑' },
+          },
+        },
+        execute: async (args = {}) => {
+          if (!this.tasks) return { ok: false, message: '任务队列未挂载' };
+          const allTasks = this.tasks.listTasks({ limit: 50 });
+          const extractFailedProviders = (task) => {
+            const rawPer =
+              task?.result?.perProvider && typeof task.result.perProvider === 'object'
+                ? task.result.perProvider
+                : task?.perProvider && typeof task.perProvider === 'object'
+                  ? task.perProvider
+                  : {};
+            return Object.entries(rawPer)
+              .filter(([, info]) => info && (info.ok !== true || info.status === 'failed'))
+              .map(([p]) => String(p).trim().toLowerCase())
+              .filter(Boolean);
+          };
+
+          const retryableList = allTasks
+            .filter((t) => ['local_ingest', 'batch_relay'].includes(t.type))
+            .map((t) => ({ task: t, failedProviders: extractFailedProviders(t) }))
+            .filter(({ task, failedProviders }) => task.status === 'failed' || Boolean(task?.result?.partial) || failedProviders.length > 0);
+
+          let targetId = String(args.taskId || '').trim();
+          if (!targetId && args.autoLatest === true && retryableList.length > 0) {
+            targetId = retryableList[0].task.id;
+          }
+          if (!targetId) {
+            return {
+              ok: true,
+              mode: 'list_retryable',
+              count: retryableList.length,
+              tasks: retryableList.map(({ task, failedProviders }) => ({
+                id: task.id,
+                type: task.type,
+                title: task.title,
+                status: task.status,
+                partial: Boolean(task?.result?.partial),
+                failedProviders,
+                error: task.error || '',
+                updatedAt: task.updatedAt,
+              })),
+              message:
+                retryableList.length > 0
+                  ? `发现 ${retryableList.length} 条可增量补跑的失败/部分成功任务，请传入 taskId 或 autoLatest: true 触发补跑。`
+                  : '当前没有失败或部分成功的可补跑任务。',
+            };
+          }
+
+          const origTask = this.tasks.getTask(targetId);
+          if (!origTask) return { ok: false, code: 'TASK_NOT_FOUND', message: `任务 ${targetId} 不存在` };
+          if (!['local_ingest', 'batch_relay'].includes(origTask.type)) {
+            return {
+              ok: false,
+              code: 'UNSUPPORTED_TASK_TYPE',
+              message: `任务类型 ${origTask.type} 暂不支持按失败网盘增量补跑`,
+            };
+          }
+
+          const rawPer =
+            origTask.result?.perProvider && typeof origTask.result.perProvider === 'object'
+              ? origTask.result.perProvider
+              : origTask.perProvider && typeof origTask.perProvider === 'object'
+                ? origTask.perProvider
+                : {};
+          const explicitList = Array.isArray(args.providers)
+            ? [...new Set(args.providers.map((p) => String(p || '').trim().toLowerCase()).filter(Boolean))]
+            : [];
+          const failedProviders = explicitList.length > 0 ? explicitList : extractFailedProviders(origTask);
+          if (failedProviders.length === 0) {
+            return { ok: false, code: 'NO_FAILED_PROVIDERS', message: '该任务当前没有失败的网盘，无需增量补跑' };
+          }
+
+          const previousPerProvider = {};
+          const skippedSucceededProviders = [];
+          const failedSet = new Set(failedProviders);
+          for (const [p, info] of Object.entries(rawPer)) {
+            if (info && info.ok === true && !failedSet.has(p)) {
+              previousPerProvider[p] = { ...info };
+              skippedSucceededProviders.push(p);
+            }
+          }
+          const mergeIntoLibraryItemId = String(
+            origTask.result?.libraryItem?.id ||
+              (Array.isArray(origTask.result?.results) ? origTask.result.results.find((r) => r?.libraryItem?.id)?.libraryItem?.id : '') ||
+              origTask.payload?.mergeIntoLibraryItemId ||
+              ''
+          ).trim();
+          const originalTargetProviders =
+            Array.isArray(origTask.targetProviders) && origTask.targetProviders.length > 0
+              ? [...new Set([...origTask.targetProviders, ...Object.keys(rawPer)])]
+              : [...new Set([...Object.keys(rawPer), ...failedProviders])];
+
+          const fmtNames = (arr) => arr.map((p) => getProviderMeta(p)?.name || p).join('、');
+          const failedNames = fmtNames(failedProviders);
+          const skippedNames = fmtNames(skippedSucceededProviders);
+
+          const nextPayload = {
+            ...(origTask.payload || {}),
+            targetProviders: failedProviders,
+            coldBackupGoogle: failedProviders.includes('google_drive'),
+            originalTargetProviders,
+            previousPerProvider,
+            mergeIntoLibraryItemId,
+            retryOfTaskId: origTask.id,
+          };
+          if (origTask.type === 'batch_relay' && Array.isArray(origTask.payload?.items)) {
+            nextPayload.items = origTask.payload.items.map((it) => ({
+              ...it,
+              targetProviders: failedProviders,
+              coldBackupGoogle: failedProviders.includes('google_drive'),
+              mergeIntoLibraryItemId: it.mergeIntoLibraryItemId || mergeIntoLibraryItemId,
+            }));
+          }
+
+          const baseTitle = String(origTask.title || '任务').replace(/（补跑[^）]*）$/, '').trim();
+          const childTask = this.tasks.createTask({
+            type: origTask.type,
+            title: `${baseTitle}（补跑 ${failedNames}）`,
+            payload: nextPayload,
+          });
+          if (this.db) {
+            this.db.logAudit({
+              actor: 'agent',
+              action: 'tasks.retry_failed',
+              target: childTask.id,
+              detail: { retryOfTaskId: origTask.id, failedProviders, skippedSucceededProviders, mergeIntoLibraryItemId },
+            });
+          }
+          return {
+            ok: true,
+            task: childTask,
+            retryOfTaskId: origTask.id,
+            failedProviders,
+            skippedSucceededProviders,
+            mergeIntoLibraryItemId,
+            message: `仅补跑 ${failedNames}${skippedNames ? `（已跳过成功的 ${skippedNames}，结果将合并回原资料库条目）` : ''}`,
+          };
+        },
+      },
+      {
+        name: 'update_library_item',
+        description:
+          '修改 03 资料库条目的标题、分类、简介、标签、别名/内层子作品索引 (aliases / subItems)，或执行清理失效死链条目 (action="cleanup_dead")。',
+        parameters: {
+          type: 'object',
+          properties: {
+            action: { type: 'string', description: '操作：update（默认，修改条目元数据）| cleanup_dead（清理死链条目或死链）' },
+            itemId: { type: 'string', description: '资料库条目 ID（action=update 时优先使用）' },
+            query: { type: 'string', description: '可选：未传 itemId 时按标题关键词定位单条资料' },
+            title: { type: 'string', description: '新标题' },
+            category: { type: 'string', description: '新分类（courseware|ppt|document|toolkit|video_series|archive|other）' },
+            summary: { type: 'string', description: '新简介说明' },
+            tags: { type: 'array', items: { type: 'string' }, description: '标签数组' },
+            aliases: { type: 'array', items: { type: 'string' }, description: '搜索别名数组' },
+            subItems: { type: 'array', items: { type: 'string' }, description: '内层子作品名索引数组（会自动去重并入 aliases 供搜盘检索命中）' },
+            appendAliases: { type: 'boolean', description: 'true 时向现有别名/子作品追加而不覆盖（默认 true 当仅传 subItems 时）' },
+            cleanupMode: { type: 'string', description: 'action=cleanup_dead 时：delete_dead_items（删除全死链条目，默认）| prune_dead_links（仅剔除失效链接）' },
+            itemIds: { type: 'array', items: { type: 'string' }, description: 'action=cleanup_dead 时可选限定资料 ID 列表' },
+          },
+        },
+        execute: async (args = {}) => {
+          if (!this.library) return { ok: false, message: '资料库引擎未挂载' };
+          const action = String(args.action || 'update').trim().toLowerCase();
+          if (action === 'cleanup_dead') {
+            const cleaned = this.library.cleanupDeadItems({
+              mode: args.cleanupMode || 'delete_dead_items',
+              itemIds: Array.isArray(args.itemIds) ? args.itemIds : [],
+            });
+            if (this.eventBus) {
+              this.eventBus.emit('library.update', { action: 'cleanup_dead', deletedCount: cleaned?.deletedCount || 0 });
+            }
+            return cleaned;
+          }
+
+          let targetId = String(args.itemId || args.id || '').trim();
+          if (!targetId && args.query) {
+            const found = this.library.listItems({ query: String(args.query).trim(), limit: 5 });
+            if (found.items?.length === 1) {
+              targetId = found.items[0].id;
+            } else if (found.items?.length > 1) {
+              const exact = found.items.find((it) => it.title.toLowerCase() === String(args.query).trim().toLowerCase());
+              targetId = exact ? exact.id : found.items[0].id;
+            }
+          }
+          if (!targetId) {
+            return { ok: false, code: 'ITEM_ID_REQUIRED', message: '请提供待修改的资料库条目 itemId 或 query' };
+          }
+          const existing = this.library.getItem(targetId);
+          if (!existing) return { ok: false, code: 'ITEM_NOT_FOUND', message: `资料库条目 ${targetId} 不存在` };
+
+          const patch = {};
+          if (args.title !== undefined && String(args.title).trim()) patch.title = String(args.title).trim();
+          if (args.category !== undefined && String(args.category).trim()) patch.category = String(args.category).trim();
+          if (args.summary !== undefined) patch.summary = String(args.summary);
+          if (Array.isArray(args.tags)) patch.tags = args.tags;
+
+          const hasAliases = Array.isArray(args.aliases);
+          const hasSubItems = Array.isArray(args.subItems);
+          if (hasSubItems) {
+            patch.subItems = [...new Set(args.subItems.map((s) => String(s || '').trim()).filter(Boolean))].slice(0, 500);
+          }
+          if (hasAliases || hasSubItems) {
+            const shouldAppend =
+              args.appendAliases !== undefined ? Boolean(args.appendAliases) : !hasAliases && hasSubItems;
+            const merged = [
+              ...(shouldAppend ? existing.aliases || [] : []),
+              ...(hasAliases ? args.aliases : []),
+              ...(hasSubItems ? args.subItems : []),
+            ]
+              .map((s) => String(s || '').trim())
+              .filter(Boolean);
+            patch.aliases = [...new Set(merged)].slice(0, 60);
+          }
+
+          const updated = this.library.updateItem(targetId, patch);
+          if (this.eventBus) {
+            this.eventBus.emit('library.update', { action: 'updated', itemId: targetId });
+          }
+          return {
+            ok: Boolean(updated),
+            item: updated,
+            indexedSubItemsCount: Array.isArray(args.subItems) ? args.subItems.length : 0,
+          };
+        },
+      },
+      {
+        name: 'heal_library_item',
+        description: '检测资料库条目中失效或缺盘的网盘链接，自动从健康盘重新跨盘转存补链修复。',
+        parameters: {
+          type: 'object',
+          properties: {
+            itemId: { type: 'string', description: '资料库条目 ID' },
+            targetProviders: { type: 'array', items: { type: 'string' }, description: '可选：指定要补链的目标网盘列表' },
+            autoCheck: { type: 'boolean', description: '补链前是否先自动测活确认状态（默认 true）' },
+          },
+          required: ['itemId'],
+        },
+        execute: async (args = {}) => {
+          if (!this.library) return { ok: false, message: '资料库引擎未挂载' };
+          const id = String(args.itemId || args.id || '').trim();
+          if (!id) return { ok: false, code: 'ITEM_ID_REQUIRED', message: '请提供资料条目 ID (itemId)' };
+          return this.library.healItem(id, {
+            targetProviders: Array.isArray(args.targetProviders) ? args.targetProviders : [],
+            autoCheck: args.autoCheck !== false,
+          });
+        },
+      },
+      {
+        name: 'list_cloud_files',
+        description: '在线浏览指定商业号池网盘账号的云端目录文件列表，辅助定位历史大合集文件夹或待整理文件。',
+        parameters: {
+          type: 'object',
+          properties: {
+            accountId: { type: 'string', description: '目标网盘账号 ID' },
+            dirId: { type: 'string', description: '目录 ID（夸克/UC/阿里/迅雷/移动适用）' },
+            dirPath: { type: 'string', description: '目录路径（百度/Google Drive 适用，默认 /）' },
+            page: { type: 'number', description: '页码（默认 1）' },
+            size: { type: 'number', description: '每页条数（默认 50）' },
+          },
+          required: ['accountId'],
+        },
+        execute: async (args = {}) => {
+          if (!this.fileManager) return { ok: false, message: '在线文件管理器未挂载' };
+          return this.fileManager.listDirectory({
+            accountId: String(args.accountId || '').trim(),
+            dirId: String(args.dirId || ''),
+            dirPath: String(args.dirPath || '/'),
+            page: Number(args.page || 1),
+            size: Math.min(100, Math.max(1, Number(args.size || 50))),
+          });
+        },
+      },
+      {
+        name: 'share_cloud_files',
+        description: '将指定网盘账号中已有的历史目录或文件一键生成分享链接并收录进 03 资料库（可选同时推送至聚合搜盘站）。',
+        parameters: {
+          type: 'object',
+          properties: {
+            accountId: { type: 'string', description: '目标网盘账号 ID' },
+            items: {
+              type: 'array',
+              items: {
+                type: 'object',
+                properties: {
+                  id: { type: 'string' },
+                  fid: { type: 'string' },
+                  name: { type: 'string' },
+                  path: { type: 'string' },
+                  isDir: { type: 'boolean' },
+                },
+              },
+              description: '待建链的文件或文件夹条目数组',
+            },
+            mode: { type: 'string', description: '建链模式：each（逐项建链，默认）| bundle（合集建链）' },
+            title: { type: 'string', description: '资料库收录标题（可选）' },
+            passcode: { type: 'string', description: '自定义提取码（可选）' },
+            autoIndex: { type: 'boolean', description: '是否自动收录进 03 资料库（默认 true）' },
+            autoPush: { type: 'boolean', description: '入库后是否自动推送至已启用的聚合搜盘站（默认 false）' },
+          },
+          required: ['accountId', 'items'],
+        },
+        execute: async (args = {}) => {
+          if (!this.fileManager) return { ok: false, message: '在线文件管理器未挂载' };
+          return this.fileManager.shareAndIndexEntries({
+            accountId: String(args.accountId || '').trim(),
+            items: Array.isArray(args.items) ? args.items : [],
+            mode: args.mode === 'bundle' ? 'bundle' : 'each',
+            title: String(args.title || '').trim(),
+            passcode: String(args.passcode || '').trim(),
+            autoIndex: args.autoIndex !== false,
+            autoPush: Boolean(args.autoPush),
+          });
+        },
+      },
+      {
+        name: 'auto_monetize_pipeline',
+        description:
+          '【旗舰一键全自动变现流水线】一条龙自动串联 5 大核心环节并驱动顶栏动态画布实时脉冲：Step 1 多源搜盘+私有库优先+免登录测活选优 → Step 2 智能双模（默认 ≤50GB 整包并发）跨盘转存换链并自动收录进 03 资料库（顺手索引内层子作品名）→ Step 3 自动推送上线至聚合网页（如「禾杨智绘 · 聚合搜盘」）→ Step 4 自动生成多平台爆款推广文案（默认小红书/QQ群/通用多盘文案）→ Step 5 一步返回完整结构化战报回执！',
+        parameters: {
+          type: 'object',
+          properties: {
+            query: { type: 'string', description: '目标资源搜索关键词（如「Python 办公自动化课件」）' },
+            targetProviders: {
+              type: 'array',
+              items: { type: 'string' },
+              description: '目标分发网盘列表（如 ["quark","baidu","uc"]），留空则自动选用全部在线已登录商业号池主盘',
+            },
+            category: { type: 'string', description: '可选品类：all|courseware|ppt|document|toolkit|video_series|archive' },
+            customTitle: { type: 'string', description: '可选自定义发布标题（留空沿用选中资源标题）' },
+            pushToSite: { type: 'boolean', description: '是否自动推送至聚合网页/外部推送站（默认 true）' },
+            targetSiteName: {
+              type: 'string',
+              description: '可选目标外部推送站名称或域名（如「禾杨智绘 · 聚合搜盘」/ so.heyangai.com，留空自动匹配聚合站或默认启用站）',
+            },
+            promoPlatforms: {
+              type: 'array',
+              items: { type: 'string' },
+              description: '需要产出推广文案的目标平台数组，默认 ["xiaohongshu","qq_group","community"]',
+            },
+            checkLinks: { type: 'boolean', description: '是否对候选外部链接执行免登录存活测活选优（默认 true）' },
+            autoSelectBest: { type: 'boolean', description: '是否自动按存活度、私有库复用与主盘优先级择优选链（默认 true）' },
+          },
+          required: ['query'],
+        },
+        execute: async (args = {}) => {
+          const query = String(args.query || '').trim();
+          if (!query) {
+            return { ok: false, code: 'QUERY_REQUIRED', message: '请提供待变现资源的搜索关键词 query' };
+          }
+          const category = String(args.category || 'all').trim();
+          const customTitle = String(args.customTitle || '').trim();
+          const wantPush = args.pushToSite !== false;
+          const targetSiteName = String(args.targetSiteName || '').trim();
+          const wantCheck = args.checkLinks !== false;
+          const autoSelectBest = args.autoSelectBest !== false;
+          const promoPlatforms =
+            Array.isArray(args.promoPlatforms) && args.promoPlatforms.length > 0
+              ? [...new Set(args.promoPlatforms.map((p) => String(p || '').trim().toLowerCase()).filter(Boolean))]
+              : ['xiaohongshu', 'qq_group', 'community'];
+
+          // 决定目标分发网盘列表
+          let requestedTargets = Array.isArray(args.targetProviders)
+            ? [...new Set(args.targetProviders.map((p) => String(p || '').trim().toLowerCase()).filter(Boolean))]
+            : [];
+          if (requestedTargets.length === 0 && this.pool) {
+            const allAccs = this.pool.listAccounts({});
+            const onlineSet = new Set();
+            for (const acc of allAccs) {
+              if (!acc || acc.enabled === false || !acc.hasCredential) continue;
+              if (acc.status === 'circuit_open' || acc.status === 'auth_expired') continue;
+              if (acc.provider === 'google_drive') continue;
+              onlineSet.add(String(acc.provider).toLowerCase());
+            }
+            requestedTargets = [...onlineSet];
+          }
+          if (requestedTargets.length === 0) {
+            requestedTargets = ['quark', 'baidu'];
+          }
+
+          const steps = {
+            searchAndSelect: { status: 'pending' },
+            relayAndIndex: { status: 'pending' },
+            pushToSite: { status: wantPush ? 'pending' : 'skipped' },
+            generatePromo: { status: 'pending' },
+          };
+
+          // ========== Step 1：多源搜盘 + 私有收益库查重 + 测活选优 ==========
+          this._emitTopologyPulse({
+            agentActive: true,
+            phase: 'tool_call',
+            toolName: 'auto_monetize_pipeline',
+            stage: 1,
+            provider: requestedTargets[0] || 'hub',
+            providers: requestedTargets,
+            label: `流水线 Step 1 · 多源搜盘与测活选优「${query}」`,
+            bytesPerSec: 0,
+          });
+
+          const privateSearch = this.library
+            ? this.library.listItems({ query, category: category === 'all' ? 'all' : category, limit: 10 })
+            : { items: [] };
+          const privateCandidates = (privateSearch.items || []).filter((it) => (it.links || []).length > 0);
+          const bestPrivateItem =
+            privateCandidates.find((it) => it.healthStatus === 'healthy' && it.aliveLinkCount > 0) ||
+            privateCandidates.find((it) => (it.links || []).some((l) => l.shareUrl && l.status !== 'dead' && !l.isVoid)) ||
+            null;
+
+          let searchRes = { ok: true, items: [], sourceStats: [] };
+          if (this.searchGateway) {
+            searchRes = await this.searchGateway.search({
+              query,
+              category,
+              checkLinks: false,
+              prioritizeLibrary: true,
+              limit: 25,
+            });
+          }
+
+          const rawCandidates = (Array.isArray(searchRes.items) ? searchRes.items : []).filter((it) =>
+            Boolean(String(it?.shareUrl || it?.url || '').trim())
+          );
+
+          // 测活外部候选（最多前 8 条，避免拖慢整条流水线）
+          let checkedCount = 0;
+          const externalIndices = [];
+          for (let i = 0; i < rawCandidates.length && externalIndices.length < 8; i++) {
+            const c = rawCandidates[i];
+            if (!c.fromLibrary && c.alive !== true && c.checkStatus !== 'alive') {
+              externalIndices.push(i);
+            }
+          }
+          if (wantCheck && externalIndices.length > 0) {
+            this._emitTopologyPulse({
+              agentActive: true,
+              phase: 'tool_call',
+              toolName: 'auto_monetize_pipeline',
+              stage: 2,
+              provider: 'hub',
+              providers: requestedTargets,
+              label: `流水线 Step 1 · 正在免登录测活 ${externalIndices.length} 条候选链接`,
+              bytesPerSec: 0,
+            });
+            const probes = await batchProbeShareLinks(
+              externalIndices.map((idx) => ({
+                url: rawCandidates[idx].shareUrl || rawCandidates[idx].url,
+                passcode: rawCandidates[idx].passcode || '',
+              })),
+              { httpClient: this.httpClient, concurrency: 5 }
+            );
+            checkedCount = probes.length;
+            externalIndices.forEach((origIdx, pIdx) => {
+              const pr = probes[pIdx] || {};
+              rawCandidates[origIdx] = {
+                ...rawCandidates[origIdx],
+                checkStatus: pr.status || 'unknown',
+                alive: pr.alive ?? null,
+                checkReason: pr.reason || '',
+                sizeBytes: Number(rawCandidates[origIdx].sizeBytes || pr.sizeBytes || 0),
+                sizeText: rawCandidates[origIdx].sizeText || pr.sizeText || '',
+              };
+            });
+          }
+
+          const providerRank = { quark: 6, baidu: 5, uc: 4, aliyun: 3, xunlei: 2, caiyun: 1 };
+          const scoreCandidate = (c) => {
+            const p = String(c.provider || detectNetdiskProvider(c.shareUrl || c.url || '') || '').toLowerCase();
+            let s = 0;
+            if (c.fromLibrary) s += 40;
+            if (c.alive === true || c.checkStatus === 'alive') s += 100;
+            else if (c.checkStatus === 'needs_pwd') s += 70;
+            else if (c.alive === false || c.checkStatus === 'dead') s -= 200;
+            else s += 20;
+            if (requestedTargets.includes(p)) s += 15;
+            s += providerRank[p] || 0;
+            if (Number(c.sizeBytes || 0) > 0) s += 5;
+            return s;
+          };
+
+          const sortedCandidates = autoSelectBest
+            ? [...rawCandidates].sort((a, b) => scoreCandidate(b) - scoreCandidate(a))
+            : rawCandidates;
+          const aliveOrUsable = sortedCandidates.filter((c) => c.alive !== false && c.checkStatus !== 'dead');
+
+          // 决定是否复用私有库（全覆盖 vs 缺盘补齐）或选取外部最优源
+          let selectedSource = null;
+          let reusedLibraryItem = null;
+          let missingTargets = [...requestedTargets];
+
+          if (bestPrivateItem) {
+            const healthyLinks = (bestPrivateItem.links || []).filter(
+              (l) => l.shareUrl && l.status !== 'dead' && !l.isVoid
+            );
+            const coveredProviders = new Set(healthyLinks.map((l) => String(l.provider || '').toLowerCase()));
+            const missing = requestedTargets.filter((tp) => !coveredProviders.has(tp));
+            reusedLibraryItem = bestPrivateItem;
+            missingTargets = missing;
+            const anchorLink = healthyLinks[0] || bestPrivateItem.links[0];
+            selectedSource = {
+              title: bestPrivateItem.title,
+              shareUrl: anchorLink?.shareUrl || '',
+              passcode: anchorLink?.passcode || '',
+              provider: anchorLink?.provider || detectNetdiskProvider(anchorLink?.shareUrl || ''),
+              alive: true,
+              fromLibrary: true,
+              libraryItemId: bestPrivateItem.id,
+              coveredProviders: [...coveredProviders],
+            };
+          } else if (aliveOrUsable.length > 0) {
+            const top = aliveOrUsable[0];
+            const url = String(top.shareUrl || top.url || '').trim();
+            selectedSource = {
+              title: String(top.title || query).trim(),
+              shareUrl: url,
+              passcode: String(top.passcode || top.pwd || '').trim(),
+              provider: String(top.provider || detectNetdiskProvider(url) || '').toLowerCase(),
+              alive: top.alive ?? null,
+              checkStatus: top.checkStatus || (top.alive ? 'alive' : 'unknown'),
+              sizeBytes: Number(top.sizeBytes || 0),
+              sizeText: String(top.sizeText || ''),
+              sourceName: String(top.sourceName || ''),
+              fromLibrary: false,
+            };
+          }
+
+          if (!selectedSource || !selectedSource.shareUrl) {
+            steps.searchAndSelect = {
+              status: 'failed',
+              sourceCount: Array.isArray(searchRes.sourceStats) ? searchRes.sourceStats.length : 0,
+              matchedCount: rawCandidates.length,
+              checkedCount,
+              reason: rawCandidates.length === 0 ? `全网聚合源与私有库均未命中「${query}」相关资源` : '命中候选经测活全部失效',
+            };
+            steps.relayAndIndex = { status: 'skipped', reason: '无可用存活源链接' };
+            steps.pushToSite = { status: 'skipped', reason: '无可用入库条目' };
+            steps.generatePromo = { status: 'skipped', reason: '无可用推广链接' };
+            return {
+              ok: false,
+              partial: false,
+              query,
+              title: customTitle || query,
+              steps,
+              selectedSource: null,
+              libraryItemId: '',
+              newLinks: [],
+              subItems: [],
+              sitePush: null,
+              promos: [],
+              message: steps.searchAndSelect.reason,
+            };
+          }
+
+          steps.searchAndSelect = {
+            status: 'succeeded',
+            sourceCount: Array.isArray(searchRes.sourceStats) ? searchRes.sourceStats.length : 0,
+            matchedCount: rawCandidates.length,
+            checkedCount,
+            reusedLibrary: Boolean(reusedLibraryItem),
+            missingTargets,
+            selectedSource,
+          };
+
+          const resolvedTitle = customTitle || selectedSource.title || query;
+
+          // ========== Step 2：智能双模跨盘转存换链 + 内层子作品索引 + 收录 03 资料库 ==========
+          let libraryItem = reusedLibraryItem;
+          let newLinks = [];
+          let subItems = [];
+          let bridgeStrategy = null;
+          let relayMode = reusedLibraryItem && missingTargets.length === 0 ? 'reused_library' : '';
+          let failedProviders = [];
+          let succeededProviders = [];
+
+          // 顺手免登录钻取源链接目录树，提取内层子作品清单供资料库索引（失败不阻断）
+          try {
+            const inspected = await inspectShareContents({
+              shareUrl: selectedSource.shareUrl,
+              passcode: selectedSource.passcode || '',
+              provider: selectedSource.provider || '',
+              pool: this.pool,
+              httpClient: this.httpClient,
+            });
+            if (inspected?.ok && Array.isArray(inspected.items) && inspected.items.length > 0) {
+              subItems = extractCleanSubItems(inspected.items, 30);
+            }
+          } catch {
+            // ignore inspect errors
+          }
+
+          if (reusedLibraryItem && missingTargets.length === 0) {
+            newLinks = (reusedLibraryItem.links || []).filter((l) => l.shareUrl && l.status !== 'dead' && !l.isVoid);
+            succeededProviders = [...new Set(newLinks.map((l) => l.provider))];
+            // 若指定了 customTitle 或提取到新子作品名，顺手补进资料库
+            if (this.library && (customTitle || subItems.length > 0)) {
+              const mergedAliases = [...new Set([...(reusedLibraryItem.aliases || []), ...subItems])].slice(0, 60);
+              const mergedSubItems = [...new Set([...(reusedLibraryItem.subItems || []), ...subItems])].slice(0, 500);
+              libraryItem =
+                this.library.updateItem(reusedLibraryItem.id, {
+                  ...(customTitle ? { title: customTitle } : {}),
+                  ...(subItems.length > 0 ? { aliases: mergedAliases, subItems: mergedSubItems } : {}),
+                }) || reusedLibraryItem;
+            }
+            steps.relayAndIndex = {
+              status: 'reused',
+              mode: 'reused_library',
+              targetProviders: requestedTargets,
+              succeededProviders,
+              failedProviders: [],
+              links: newLinks,
+              subItems,
+              libraryItemId: libraryItem.id,
+              message: `私有收益库已有健康条目并已覆盖全部目标盘（${succeededProviders.join('、')}），直接复用零流量耗时。`,
+            };
+          } else {
+            this._emitTopologyPulse({
+              agentActive: true,
+              phase: 'tool_call',
+              toolName: 'auto_monetize_pipeline',
+              stage: 4,
+              fromProvider: selectedSource.provider || '',
+              toProvider: missingTargets[0] || requestedTargets[0] || 'quark',
+              provider: missingTargets[0] || 'quark',
+              providers: [selectedSource.provider, ...missingTargets].filter(Boolean),
+              label: `流水线 Step 2 · 智能双模跨盘转存换链 (${missingTargets.join('+')})`,
+              bytesPerSec: Number(selectedSource.sizeBytes || 0),
+            });
+
+            let relayRes = null;
+            try {
+              if (this.crossDiskBridge) {
+                relayRes = await this.crossDiskBridge.bridgeShareToTargets({
+                  shareUrl: selectedSource.shareUrl,
+                  passcode: selectedSource.passcode || '',
+                  sourceProvider: selectedSource.provider || '',
+                  targetProviders: missingTargets,
+                  title: resolvedTitle,
+                  cleanAds: true,
+                });
+              } else if (this.pool) {
+                const single = await this.pool.relayShareUrl({
+                  shareUrl: selectedSource.shareUrl,
+                  passcode: selectedSource.passcode || '',
+                  title: resolvedTitle,
+                  cleanAds: true,
+                });
+                relayRes = single?.ok
+                  ? {
+                      ok: true,
+                      mode: 'same_disk_relay',
+                      title: single.title || resolvedTitle,
+                      links: [
+                        {
+                          provider: single.provider,
+                          shareUrl: single.shareUrl,
+                          passcode: single.passcode || '',
+                          accountId: single.accountId || '',
+                          status: 'alive',
+                          alive: true,
+                        },
+                      ],
+                    }
+                  : single;
+              } else {
+                relayRes = { ok: false, message: '跨盘引擎与号池均未挂载' };
+              }
+            } catch (err) {
+              relayRes = { ok: false, message: String(err?.message || err || '跨盘转存异常') };
+            }
+
+            relayMode = String(relayRes?.mode || relayRes?.transferMode || 'cross_disk_bridge');
+            bridgeStrategy = relayRes?.bridgeStrategy || null;
+            const producedLinks = Array.isArray(relayRes?.links) ? relayRes.links : [];
+            const relayFiles = Array.isArray(relayRes?.files) ? relayRes.files : [];
+            if (relayFiles.length > 0) {
+              subItems = [...new Set([...subItems, ...extractCleanSubItems(relayFiles, 30)])].slice(0, 30);
+            }
+
+            const perProv = relayRes?.perProvider && typeof relayRes.perProvider === 'object' ? relayRes.perProvider : {};
+            failedProviders = Object.entries(perProv)
+              .filter(([, info]) => info && info.ok !== true)
+              .map(([p]) => p);
+            succeededProviders = [...new Set(producedLinks.map((l) => String(l.provider || '').toLowerCase()).filter(Boolean))];
+
+            if (producedLinks.length > 0 && this.library) {
+              if (reusedLibraryItem) {
+                libraryItem =
+                  this.library.mergeLinksToItem(reusedLibraryItem.id, {
+                    links: producedLinks,
+                    googleBackupStatus: relayRes?.googleBackupStatus || '',
+                    googleBackupPath: relayRes?.googleBackupPath || '',
+                  }) || reusedLibraryItem;
+                if (customTitle || subItems.length > 0) {
+                  const mergedAliases = [...new Set([...(libraryItem.aliases || []), ...subItems])].slice(0, 60);
+                  const mergedSubItems = [...new Set([...(libraryItem.subItems || []), ...subItems])].slice(0, 500);
+                  libraryItem =
+                    this.library.updateItem(libraryItem.id, {
+                      ...(customTitle ? { title: customTitle } : {}),
+                      ...(subItems.length > 0 ? { aliases: mergedAliases, subItems: mergedSubItems } : {}),
+                    }) || libraryItem;
+                }
+              } else {
+                libraryItem = this.library.createItem({
+                  title: resolvedTitle,
+                  category: category === 'all' ? '' : category,
+                  aliases: subItems,
+                  subItems,
+                  summary: subItems.length > 0 ? `内含：${subItems.slice(0, 8).join('、')}` : '',
+                  sourceType: 'auto_monetize_pipeline',
+                  sizeBytes: Number(relayRes?.sizeBytes || selectedSource.sizeBytes || 0),
+                  fileCount: Number(relayRes?.fileCount || subItems.length || 0),
+                  googleBackupStatus: relayRes?.googleBackupStatus || 'none',
+                  googleBackupPath: relayRes?.googleBackupPath || '',
+                  links: producedLinks,
+                });
+              }
+              if (this.eventBus) {
+                this.eventBus.emit('library.update', { action: reusedLibraryItem ? 'updated' : 'created', itemId: libraryItem.id });
+              }
+              newLinks = libraryItem.links || producedLinks;
+              steps.relayAndIndex = {
+                status: failedProviders.length > 0 ? 'partial' : 'succeeded',
+                mode: relayMode,
+                bridgeStrategy,
+                targetProviders: missingTargets,
+                succeededProviders,
+                failedProviders,
+                links: newLinks,
+                subItems,
+                libraryItemId: libraryItem.id,
+                message:
+                  failedProviders.length > 0
+                    ? `已完成 ${succeededProviders.join('、')} 转存并收录入资料库，失败盘：${failedProviders.join('、')}`
+                    : `已完成 ${succeededProviders.join('、')} 跨盘转存换链并收录入 03 资料库`,
+              };
+            } else {
+              steps.relayAndIndex = {
+                status: 'failed',
+                mode: relayMode,
+                bridgeStrategy,
+                targetProviders: missingTargets,
+                succeededProviders: [],
+                failedProviders: failedProviders.length > 0 ? failedProviders : missingTargets,
+                links: [],
+                subItems,
+                libraryItemId: reusedLibraryItem?.id || '',
+                error: relayRes?.message || relayRes?.errors?.[0]?.message || '跨盘转存未产出有效自有分享链',
+              };
+            }
+          }
+
+          if (!libraryItem) {
+            steps.pushToSite = { status: 'skipped', reason: 'Step 2 未产出可入库的自有分享链，已跳过推送' };
+            steps.generatePromo = { status: 'skipped', reason: 'Step 2 未产出可推广的自有分享链' };
+            return {
+              ok: false,
+              partial: false,
+              query,
+              title: resolvedTitle,
+              steps,
+              selectedSource,
+              libraryItemId: '',
+              libraryTitle: resolvedTitle,
+              newLinks: [],
+              subItems,
+              sitePush: null,
+              promos: [],
+              message: `Step 2 跨盘转存失败：${steps.relayAndIndex.error || '请检查目标网盘号池登录状态'}`,
+            };
+          }
+
+          // ========== Step 3：自动推送至聚合网页 / 外部推送站 ==========
+          let sitePush = null;
+          if (wantPush) {
+            this._emitTopologyPulse({
+              agentActive: true,
+              phase: 'tool_call',
+              toolName: 'auto_monetize_pipeline',
+              stage: 5,
+              provider: 'hub',
+              providers: ['hub', ...succeededProviders],
+              label: `流水线 Step 3 · 推送上线至聚合搜盘网页`,
+              bytesPerSec: 0,
+            });
+            if (!this.pushTargets) {
+              steps.pushToSite = { status: 'skipped', reason: '外部推送中心未挂载' };
+            } else {
+              const allTargets = this.pushTargets.listTargets();
+              if (allTargets.length === 0) {
+                steps.pushToSite = { status: 'skipped', reason: '尚未配置外部推送站点' };
+              } else {
+                let resolved = resolvePushTargetForAgent(allTargets, {
+                  targetName: targetSiteName || '禾杨智绘 · 聚合搜盘',
+                });
+                if ((!resolved.target || resolved.disabled) && !targetSiteName) {
+                  resolved = resolvePushTargetForAgent(allTargets, {});
+                }
+                if (!resolved.target || resolved.disabled) {
+                  steps.pushToSite = {
+                    status: 'failed',
+                    reason: resolved.reason || '未找到已启用的外部推送站点',
+                  };
+                } else {
+                  const safeTarget = sanitizePushTargetForAgent(resolved.target);
+                  const pushRes = await this.pushTargets.pushLibraryItem(libraryItem.id, { targetId: resolved.target.id });
+                  const delivery = Array.isArray(pushRes?.deliveries) ? pushRes.deliveries[0] : null;
+                  sitePush = {
+                    ok: Boolean(pushRes?.ok),
+                    written: Boolean(pushRes?.ok),
+                    target: safeTarget,
+                    httpStatus: delivery?.httpStatus ?? null,
+                    siteResponse: delivery?.response ?? null,
+                    message: delivery?.message || pushRes?.message || '',
+                  };
+                  steps.pushToSite = {
+                    status: pushRes?.ok ? 'succeeded' : 'failed',
+                    target: safeTarget,
+                    httpStatus: sitePush.httpStatus,
+                    written: sitePush.written,
+                    message: sitePush.message,
+                  };
+                }
+              }
+            }
+          }
+
+          // ========== Step 4：多平台高定推广文案生成 ==========
+          this._emitTopologyPulse({
+            agentActive: true,
+            phase: 'tool_call',
+            toolName: 'auto_monetize_pipeline',
+            stage: 5,
+            provider: 'hub',
+            providers: succeededProviders.length > 0 ? succeededProviders : requestedTargets,
+            label: `流水线 Step 4 · 生成多平台爆款推广文案 (${promoPlatforms.join('/')})`,
+            bytesPerSec: 0,
+          });
+
+          const promoPlatformLabelMap = {
+            xiaohongshu: '小红书种草文案',
+            qq_group: 'QQ 群直达文案',
+            community: '通用多盘社群文案',
+            wechat: '微信朋友圈 / 群推文案',
+            zhihu: '知乎专栏文案',
+            bilibili: 'B 站简介文案',
+            tieba: '贴吧顶楼合集文案',
+            weibo: '微博短推文案',
+            qq_channel: '腾讯频道文案',
+          };
+          const promoTemplatePlatforms = new Set(['qq_group', 'tieba', 'weibo', 'zhihu', 'qq_channel', 'bilibili', 'xiaohongshu']);
+          const promos = [];
+          for (const plat of promoPlatforms) {
+            let text = '';
+            if (this.promoManager && promoTemplatePlatforms.has(plat)) {
+              try {
+                const rendered = this.promoManager.renderPromo({ platform: plat, itemIds: [libraryItem.id] });
+                if (rendered?.ok && rendered.text) text = String(rendered.text).trim();
+              } catch {
+                // fallback to library.generatePromoCopy
+              }
+            }
+            if (!text && this.library) {
+              const gen = this.library.generatePromoCopy({
+                itemIds: [libraryItem.id],
+                platform: plat === 'community' ? '' : plat,
+                style: plat,
+              });
+              text = String(gen?.text || '').trim();
+            }
+            if (text) {
+              promos.push({
+                platform: plat,
+                label: promoPlatformLabelMap[plat] || plat,
+                text,
+              });
+            }
+          }
+          steps.generatePromo = {
+            status: promos.length > 0 ? 'succeeded' : 'failed',
+            platforms: promos.map((p) => p.platform),
+            count: promos.length,
+          };
+
+          // ========== Step 5：完整结构化战报回执 ==========
+          const pushFailed = wantPush && steps.pushToSite.status === 'failed';
+          const partial =
+            steps.relayAndIndex.status === 'partial' ||
+            pushFailed ||
+            promos.length < promoPlatforms.length;
+
+          return {
+            ok: true,
+            partial,
+            query,
+            title: libraryItem.title,
+            steps,
+            selectedSource,
+            libraryItemId: libraryItem.id,
+            libraryTitle: libraryItem.title,
+            newLinks: (libraryItem.links || newLinks).map((l) => {
+              const copy = {
+                provider: l.provider,
+                shareUrl: l.shareUrl,
+                status: l.status || 'alive',
+              };
+              if (l.passcode) copy.passcode = l.passcode;
+              else copy.noPasscodeRequired = true;
+              return copy;
+            }),
+            subItems,
+            sitePush,
+            promos,
+            summary: [
+              `「${libraryItem.title}」全自动变现流水线执行完毕`,
+              `入库 ID：${libraryItem.id}（${(libraryItem.links || newLinks).length} 条有效网盘链）`,
+              sitePush?.ok
+                ? `已推送上线至「${sitePush.target?.name || '聚合站'}」`
+                : steps.pushToSite.status === 'skipped'
+                  ? `聚合站推送：${steps.pushToSite.reason || '已跳过'}`
+                  : `聚合站推送失败：${steps.pushToSite.reason || steps.pushToSite.message || '请检查站点配置'}`,
+              `已产出 ${promos.length} 套成品推广文案（${promos.map((p) => p.label).join(' / ')}）`,
+            ].join('；'),
+          };
+        },
+      },
     ];
   }
 
@@ -1427,6 +3256,9 @@ export class PanAgentRuntime {
       '推广文案输出铁律：当用户请求生成、润色或输出推广文案/种草笔记/社群发帖文案时，必须将完整成品推广文案原样包裹在 ```promo 代码块中呈现（每套风格或每份资料独立一块，保留吸引人开头、核心卖点、多网盘领取链接及话题标签），方便前端渲染一键复制卡片；严禁把成品文案压缩成“两条链接+统计表”！',
       '无提取码铁律：夸克等免提取码链接只要工具结果未返回非空 passcode（或标有 noPasscodeRequired: true），严禁在文案中出现“提取码”三个字（绝不允许写“提取码：资料库未提供 / 无 / 暂无 / 免填”），直接输出干净链接即可；仅当工具明确返回非空提取码（如百度 4 位码）时才附带“提取码：xxxx”。',
       '文案质感铁律：严禁往成品推广文案里塞入“并非本次核验 / 不代表实时更新 / 请支持正版 / 仅限授权范围 / 免责声明”等扫兴浇冷水废话，保持自然、高转化、拿来就能直接发小红书/微信群/朋友圈的精致质感。',
+      '外部推送站点铁律：系统已内置 list_push_targets 与 push_to_external_site 真实工具。凡用户要求「把资料推给聚合网页 / 推给禾杨智绘·聚合搜盘 / 同步到外部站 / 投稿到导航站」，必须先调用 list_push_targets 查看已配置的外部站点（如「禾杨智绘 · 聚合搜盘」），再调用 push_to_external_site 执行真实推送并汇报目标站名、成功/失败数量及站点回执；严禁声称“没有该网站的专用投稿接口”或“不支持推送”！',
+      '资源标题尊重铁律：当用户明确指定资源名称并要求入库或发布推送（即使网盘原分享名是编号如 永04-000345），应直接按用户指定的正式名称传入 title 执行工具调用（必要时在回执中温和提示确认），严禁因原分享名为编号而死板拒绝调用工具。',
+      '全自动一键变现流水线铁律：系统已内置旗舰工具 auto_monetize_pipeline。凡用户说「帮我一键搜索 XXX、转存分享、推聚合网页并生成推广文案」或要求「一条龙搜盘转存+推聚合站+写文案 / 全自动变现」时，必须直接调用 auto_monetize_pipeline 一条龙完成【多源搜盘测活选优 → 智能双模跨盘转存入库 → 推送至聚合网页 → 生成多平台成品推广文案】全部 5 大环节，绝不中途推诿、拆分甩锅给用户或停在半路！拿到战报回执后，汇报各步结果并将 promos 中的每套成品文案原样放入独立 ```promo 代码块便于一键复制。',
     ].join('\n');
 
     const reactToolsBrief = this._tools
@@ -1441,9 +3273,10 @@ export class PanAgentRuntime {
       '',
       '【文本 JSON 指令调度协议 — 请严格遵守】',
       '本工作台宿主程序通过解析你输出的 JSON 文本来代你执行真实后端操作（无需原生 Function Calling 接口）。',
-      '只要用户的请求涉及查询、巡检、搜索、测活、换链、扫描、上传、清理、热文件夹或修改本地策略，你必须立刻只输出一条合法 JSON 指令，由宿主真实执行并在下一条消息将结果回传给你。',
+      '只要用户的请求涉及查询、巡检、搜索、测活、换链、扫描、上传、清理、热文件夹、推送外部聚合网页/站点、一键全自动搜盘转存推站写文案（直接调用 auto_monetize_pipeline）或修改本地/跨盘策略，你必须立刻只输出一条合法 JSON 指令，由宿主真实执行并在下一条消息将结果回传给你。',
       '格式：{"tool":"工具名","arguments":{}}',
-      '示例：当用户说“查看号池总览”时，你只需回复：{"tool":"pool_overview","arguments":{}}',
+      '示例1：当用户说“查看号池总览”时，你只需回复：{"tool":"pool_overview","arguments":{}}',
+      '示例2：当用户说“帮我一键搜索 Python 自动化课件、转存分享、推聚合网页并生成推广文案”时，你只需回复：{"tool":"auto_monetize_pipeline","arguments":{"query":"Python 自动化课件","pushToSite":true}}',
       '严禁在未输出 JSON 指令前声称“没有接口”或“暂不可调用”。拿到宿主回传的真实结果后，再用简洁纯中文 Markdown 总结给用户。',
       '',
       '可用工具清单：',

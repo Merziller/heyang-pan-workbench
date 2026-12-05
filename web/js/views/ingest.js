@@ -64,15 +64,16 @@ function normDistribution(res) {
   return out.filter((x) => x.count > 0).sort((a, b) => b.count - a.count);
 }
 
-/** 统一归集跨盘 / 多盘本地上传任务的逐网盘实时状态明细（支持 waiting / uploading / succeeded / failed 四态！） */
+/** 统一归集跨盘 / 多盘本地上传任务的逐网盘独立实时进度明细（支持 waiting / uploading / succeeded / saved / failed） */
 function extractPerProviderOutcomes(t, result, targetProviders = [], currentProvider = '') {
   const map = new Map();
   const normState = (entry, pid) => {
     const rawSt = String(entry?.status || '').toLowerCase();
     if (['waiting', 'queued', 'pending'].includes(rawSt)) return 'waiting';
     if (['uploading', 'running', 'processing', 'transferring', 'active'].includes(rawSt)) return 'uploading';
+    if (['saved_no_share'].includes(rawSt)) return 'succeeded';
     if (['failed', 'error', 'cancelled', 'canceled'].includes(rawSt)) return 'failed';
-    if (['succeeded', 'success', 'completed', 'done', 'ok', 'saved_no_share'].includes(rawSt)) return 'succeeded';
+    if (['succeeded', 'success', 'completed', 'done', 'ok'].includes(rawSt)) return 'succeeded';
     if (entry?.ok === false || entry?.success === false || entry?.error) return 'failed';
     if (entry?.ok === true || entry?.success === true || entry?.shareUrl || entry?.newShareUrl) return 'succeeded';
     if (currentProvider && pid === currentProvider) return 'uploading';
@@ -82,35 +83,105 @@ function extractPerProviderOutcomes(t, result, targetProviders = [], currentProv
     if (!entry || typeof entry !== 'object') return;
     const pid = panId(entry.provider || entry.targetProvider || provKey || '');
     if (!pid) return;
-    const state = normState(entry, pid);
-    const ok = state === 'succeeded';
+    let state = normState(entry, pid);
     const rawHttpUrl = String(pick(entry, 'shareUrl', 'newShareUrl', 'share.shareUrl', 'url') || '');
     const remotePath = String(pick(entry, 'remotePath', 'remote_path', 'upload.remote_path') || '');
     const shareUrl = rawHttpUrl || remotePath;
     const passcode = String(pick(entry, 'passcode', 'share.passcode') || '');
     const code = String(pick(entry, 'code', 'errorCode', 'shareCode') || '');
     const message = String(pick(entry, 'message', 'error', 'reason') || '');
+    const codeMsg = `${code} ${message}`;
+    const isDailyLimit = /ALIYUN_SHARE_DAILY_LIMIT|DAILY_LIMIT|daily\s*limit\s*exceeded|每日上限|每日建链/i.test(codeMsg);
+    const isRealNameReason = /REAL_NAME|实名/i.test(codeMsg);
+    const isExtForbidden = /SHARE_EXT_FORBIDDEN|EXT_FORBIDDEN|禁分享/i.test(codeMsg);
     const hasPublicShare = Boolean(rawHttpUrl && /^https?:\/\//i.test(rawHttpUrl));
+    const ok = state === 'succeeded';
     const savedNoShare = Boolean(
-      ok
+      (ok || (isDailyLimit && (entry?.savedNoShare === true || String(entry?.status || '').toLowerCase() === 'saved_no_share')))
       && pid !== 'google'
       && (
         String(entry?.status || '').toLowerCase() === 'saved_no_share'
         || entry?.savedNoShare === true
-        || /REAL_NAME|NO_SHARE|saved_no_share|SHARE_EXT_FORBIDDEN|EXT_FORBIDDEN/i.test(code)
+        || isDailyLimit
+        || isRealNameReason
+        || isExtForbidden
+        || /NO_SHARE|saved_no_share/i.test(code)
         || /待实名|未实名|已存盘|禁分享/.test(message)
         || (!hasPublicShare && Boolean(remotePath || entry?.uploaded || entry?.fileId || entry?.fid))
       )
     );
+    if (savedNoShare && state !== 'succeeded') state = 'succeeded';
+    const savedNoShareKind = savedNoShare
+      ? (isDailyLimit ? 'daily_limit' : isRealNameReason ? 'real_name' : isExtForbidden ? 'ext_forbidden' : 'other')
+      : '';
     const mode = String(pick(entry, 'mode', 'track') || (entry.bridged ? 'bridge' : ''));
     const transferMode = String(pick(entry, 'transferMode', 'bridgeMode') || '');
     const rawPeak = entry.localDiskPeakBytes ?? entry.diskPeakBytes;
     const localDiskPeakBytes = rawPeak !== undefined && rawPeak !== null && Number.isFinite(Number(rawPeak)) ? Number(rawPeak) : null;
-    const progress = Number.isFinite(Number(entry.progress)) ? Math.max(0, Math.min(100, Math.round(Number(entry.progress)))) : null;
+    const completedFiles = Math.max(0, Number(pick(entry, 'completedFiles', 'doneFiles', 'uploadedFiles', 'fileIndex') ?? 0) || 0);
+    const totalFiles = Math.max(0, Number(pick(entry, 'totalFiles', 'filesTotal', 'fileTotal') ?? 0) || 0);
+    const uploadedBytes = Math.max(0, Number(pick(entry, 'uploadedBytes', 'doneBytes') ?? 0) || 0);
+    const totalBytes = Math.max(0, Number(pick(entry, 'totalBytes', 'sizeBytes') ?? 0) || 0);
+    const speedBps = Math.max(0, Number(pick(entry, 'speedBps', 'speed', 'bytesPerSecond', 'bytesPerSec') ?? 0) || 0);
+    const currentFile = String(pick(entry, 'currentFile', 'fileName') || '');
+    let progress = null;
+    if (entry.progress !== undefined && entry.progress !== null && Number.isFinite(Number(entry.progress))) {
+      progress = Math.max(0, Math.min(100, Math.round(Number(entry.progress))));
+    } else if (totalBytes > 0) {
+      progress = Math.max(0, Math.min(100, Math.round((uploadedBytes / totalBytes) * 100)));
+    } else if (totalFiles > 0) {
+      progress = Math.max(0, Math.min(100, Math.round((completedFiles / totalFiles) * 100)));
+    }
+    const nextRec = {
+      provider: pid,
+      state,
+      ok: state === 'succeeded',
+      savedNoShare,
+      savedNoShareKind,
+      remotePath,
+      progress,
+      completedFiles,
+      totalFiles,
+      uploadedBytes,
+      totalBytes,
+      speedBps,
+      currentFile,
+      mode,
+      transferMode,
+      localDiskPeakBytes,
+      shareUrl,
+      passcode,
+      code,
+      message,
+    };
     const prev = map.get(pid);
     const priority = { failed: 4, succeeded: 3, uploading: 2, waiting: 1 };
-    if (!prev || priority[state] > priority[prev.state] || (state === 'uploading' && progress !== null) || (state === 'succeeded' && !prev.shareUrl && shareUrl)) {
-      map.set(pid, { provider: pid, state, ok, savedNoShare, remotePath, progress, mode, transferMode, localDiskPeakBytes, shareUrl, passcode, code, message });
+    if (!prev || priority[state] > priority[prev.state]) {
+      map.set(pid, nextRec);
+    } else if (priority[state] === priority[prev.state]) {
+      if (state === 'uploading') {
+        const prevProg = prev.progress ?? -1;
+        const nextProg = nextRec.progress ?? -1;
+        const useNext = nextProg >= prevProg || nextRec.completedFiles >= prev.completedFiles || (nextRec.speedBps > 0 && !prev.speedBps);
+        map.set(pid, useNext ? {
+          ...prev,
+          ...nextRec,
+          completedFiles: Math.max(prev.completedFiles, nextRec.completedFiles),
+          totalFiles: Math.max(prev.totalFiles, nextRec.totalFiles),
+          progress: Math.max(prevProg, nextProg) >= 0 ? Math.max(prevProg, nextProg) : null,
+        } : prev);
+      } else if (state === 'succeeded') {
+        map.set(pid, {
+          ...prev,
+          ...nextRec,
+          shareUrl: nextRec.shareUrl || prev.shareUrl,
+          passcode: nextRec.passcode || prev.passcode,
+          completedFiles: Math.max(prev.completedFiles, nextRec.completedFiles),
+          totalFiles: Math.max(prev.totalFiles, nextRec.totalFiles),
+          savedNoShare: prev.savedNoShare || nextRec.savedNoShare,
+          savedNoShareKind: nextRec.savedNoShareKind || prev.savedNoShareKind,
+        });
+      }
     }
   };
   const collect = (raw) => {
@@ -144,7 +215,28 @@ function extractPerProviderOutcomes(t, result, targetProviders = [], currentProv
     const pid = panId(rawTp);
     if (!pid || map.has(pid)) continue;
     const state = currentProvider && pid === currentProvider && activeTask ? 'uploading' : 'waiting';
-    map.set(pid, { provider: pid, state, ok: false, mode: '', transferMode: '', localDiskPeakBytes: null, shareUrl: '', passcode: '', code: '', message: '' });
+    map.set(pid, {
+      provider: pid,
+      state,
+      ok: false,
+      savedNoShare: false,
+      savedNoShareKind: '',
+      remotePath: '',
+      progress: null,
+      completedFiles: 0,
+      totalFiles: 0,
+      uploadedBytes: 0,
+      totalBytes: 0,
+      speedBps: 0,
+      currentFile: '',
+      mode: '',
+      transferMode: '',
+      localDiskPeakBytes: null,
+      shareUrl: '',
+      passcode: '',
+      code: '',
+      message: '',
+    });
   }
   return [...map.values()];
 }
@@ -232,10 +324,36 @@ export function normTask(t) {
     || perProvider.find((x) => x.transferMode)?.transferMode
     || ''
   ).trim();
+  const rawDl = (t?.downloadProgress && typeof t.downloadProgress === 'object' ? t.downloadProgress : null)
+    || (t?.progressDetail?.downloadProgress && typeof t.progressDetail.downloadProgress === 'object' ? t.progressDetail.downloadProgress : null)
+    || (result?.downloadProgress && typeof result.downloadProgress === 'object' ? result.downloadProgress : null);
+  const downloadProgress = rawDl
+    ? {
+        completedFiles: Math.max(0, Number(rawDl.completedFiles ?? rawDl.doneFiles ?? 0) || 0),
+        totalFiles: Math.max(0, Number(rawDl.totalFiles ?? rawDl.filesTotal ?? 0) || 0),
+        downloadedBytes: Math.max(0, Number(rawDl.downloadedBytes ?? rawDl.doneBytes ?? 0) || 0),
+        totalBytes: Math.max(0, Number(rawDl.totalBytes ?? rawDl.sizeBytes ?? 0) || 0),
+        percent: Math.max(0, Math.min(100, Math.round(Number(rawDl.percent ?? rawDl.progress ?? 0) || 0))),
+        speedBps: Math.max(0, Number(rawDl.speedBps ?? rawDl.speed ?? 0) || 0),
+        currentFile: String(rawDl.currentFile || rawDl.fileName || ''),
+      }
+    : null;
+  const activeNow = isTaskActive({ status: effectiveStatus });
+  const hasRunningOrDoneProv = perProvider.some((x) => x.state === 'uploading' || x.state === 'succeeded' || x.state === 'failed');
+  const isStagedDownloading = Boolean(
+    activeNow
+    && (
+      rawStage.toLowerCase() === 'staged_downloading'
+      || (downloadProgress && (downloadProgress.totalFiles > 0 || downloadProgress.totalBytes > 0) && downloadProgress.percent < 100 && !hasRunningOrDoneProv)
+    )
+  );
   const peakCandidates = [
     t?.localDiskPeakBytes,
+    t?.diskPeakBytes,
+    t?.progressDetail?.diskPeakBytes,
     result?.localDiskPeakBytes,
-    ...nestedResults.map((x) => x?.localDiskPeakBytes),
+    result?.diskPeakBytes,
+    ...nestedResults.map((x) => x?.localDiskPeakBytes ?? x?.diskPeakBytes),
     ...perProvider.map((x) => x.localDiskPeakBytes),
   ].filter((v) => v !== undefined && v !== null && Number.isFinite(Number(v))).map(Number);
   const localDiskPeakBytes = peakCandidates.length ? Math.max(...peakCandidates) : null;
@@ -243,15 +361,18 @@ export function normTask(t) {
     id: String(t.id),
     title: String(pick(t, 'title', 'name', 'label', 'summary') || `任务 ${t.id}`),
     kind,
+    stage: rawStage,
     status: effectiveStatus,
     isInterrupted,
     progress: Math.max(0, Math.min(100, p || 0)),
-    speed: Number(pick(t, 'speed', 'speedBps', 'bytesPerSecond', 'bytesPerSec', 'rate') || 0),
+    speed: Number(pick(t, 'speed', 'speedBps', 'bytesPerSecond', 'bytesPerSec', 'rate') || (downloadProgress && isStagedDownloading ? downloadProgress.speedBps : 0) || 0),
     provider: toProvider || pick(t, 'provider', 'target', 'targets.0'),
     currentProvider,
     fromProvider,
     targetProviders,
     perProvider,
+    downloadProgress,
+    isStagedDownloading,
     hasProvFail,
     isCrossDisk,
     transferMode: rawTm,
@@ -314,50 +435,326 @@ function crossDiskStepsHtml(t, statusKey) {
   }).join('<span class="bs-arrow" aria-hidden="true"></span>')}</div>`;
 }
 
+/** 计算单个目标网盘胶囊的展示语义（纯数据计算，供纯 DOM textContent 渲染与实时原地增量更新复用） */
+function describeProviderOutcome(o, t) {
+  const name = panInfo(o.provider).short;
+  const fullName = panInfo(o.provider).name;
+  const st = o.state || (o.ok ? 'succeeded' : 'failed');
+  const isSavedNoShare = Boolean(o.savedNoShare && st === 'succeeded');
+  const codeMsg = `${o.code || ''} ${o.message || ''}`;
+  const isDailyLimit = o.savedNoShareKind === 'daily_limit' || /ALIYUN_SHARE_DAILY_LIMIT|DAILY_LIMIT|daily\s*limit\s*exceeded|每日上限|每日建链/i.test(codeMsg);
+  const isRealNameReason = o.savedNoShareKind === 'real_name' || /REAL_NAME|实名/i.test(codeMsg);
+  const isExtForbidden = o.savedNoShareKind === 'ext_forbidden' || /SHARE_EXT_FORBIDDEN|EXT_FORBIDDEN|禁分享/i.test(codeMsg);
+
+  const pctVal = o.progress !== null && o.progress !== undefined
+    ? Math.max(0, Math.min(100, Math.round(o.progress)))
+    : (o.totalBytes > 0
+      ? Math.max(0, Math.min(100, Math.round((o.uploadedBytes / o.totalBytes) * 100)))
+      : (o.totalFiles > 0 ? Math.max(0, Math.min(100, Math.round((o.completedFiles / o.totalFiles) * 100))) : 0));
+
+  let cls = 'wait';
+  let mainText = '';
+  let speedText = '';
+  let modeText = '';
+  let reasonText = '';
+  let barPct = null;
+  let barIndet = false;
+
+  if (st === 'uploading') {
+    cls = 'live';
+    if (o.totalFiles > 0) {
+      mainText = `${name} · ${o.completedFiles}/${o.totalFiles} (${pctVal}%)`;
+    } else if (pctVal > 0) {
+      mainText = `${name} · 上传中 ${pctVal}%`;
+    } else {
+      mainText = `${name} · 上传中`;
+    }
+    if (o.speedBps > 0) speedText = fmtSpeed(o.speedBps);
+    barPct = pctVal > 0 ? pctVal : 0;
+    barIndet = pctVal <= 0;
+  } else if (st === 'succeeded') {
+    if (isSavedNoShare) {
+      cls = isDailyLimit ? 'saved is-limit' : 'saved';
+      if (isDailyLimit) {
+        mainText = `${name}：已存盘（今日建链达上限）`;
+      } else if (isRealNameReason) {
+        mainText = `${name}：已存盘（待实名建链）`;
+      } else if (isExtForbidden) {
+        mainText = `${name}：已存盘（禁分享后缀）`;
+      } else {
+        const msg = String(o.message || '').trim();
+        const shortMsg = msg.length > 28 ? `${msg.slice(0, 28)}…` : msg;
+        mainText = shortMsg ? (shortMsg.startsWith('已存盘') ? `${name}：${shortMsg}` : `${name}：已存盘（${shortMsg}）`) : `${name}：已存盘（未生成分享链）`;
+      }
+      if (o.totalFiles > 0) {
+        modeText = `${o.completedFiles || o.totalFiles}/${o.totalFiles}`;
+      }
+    } else {
+      cls = 'ok';
+      mainText = o.totalFiles > 0
+        ? `${name}：成功 · ${o.completedFiles || o.totalFiles}/${o.totalFiles}`
+        : `${name}：成功`;
+      const tm = transferModeInfo(o.transferMode);
+      modeText = tm ? tm.short : (o.mode === 'bridge' ? '跨盘' : '');
+    }
+  } else if (st === 'failed') {
+    cls = 'bad';
+    mainText = `${name}：失败`;
+    const rawReason = isDailyLimit
+      ? '已存盘（今日建链达上限）'
+      : String(o.message || o.code || '同步失败').trim();
+    reasonText = rawReason.length > 64 ? `${rawReason.slice(0, 64)}…` : rawReason;
+  } else {
+    cls = 'wait';
+    mainText = t.isStagedDownloading ? `${name} · 待上传` : `${name}：等待中`;
+  }
+
+  const tipParts = [mainText];
+  if (st === 'uploading') {
+    if (o.currentFile) tipParts.push(`当前文件：${o.currentFile}`);
+    if (o.totalBytes > 0) tipParts.push(`${fmtBytes(o.uploadedBytes)} / ${fmtBytes(o.totalBytes)}`);
+    if (speedText) tipParts.push(speedText);
+  } else if (isSavedNoShare) {
+    if (o.message) tipParts.push(o.message);
+    else if (isDailyLimit) tipParts.push(`文件已安全存入 ${fullName}，今日公开分享建链已达每日上限，明日可在 05 云盘管理一键补建链`);
+    else if (isRealNameReason) tipParts.push(`文件已安全存入 ${fullName}，完成实名认证后可补建公开分享链`);
+  } else if (st === 'failed' && o.message) {
+    tipParts.push(o.message);
+  } else if (st === 'waiting' && t.isStagedDownloading) {
+    tipParts.push('源盘整包高速拉取完成后将立即启动该盘独立并发上传');
+  }
+
+  const copyVal = st === 'succeeded' && o.shareUrl && /^https?:\/\//i.test(o.shareUrl)
+    ? (o.passcode ? `${o.shareUrl} 提取码：${o.passcode}` : o.shareUrl)
+    : '';
+
+  return {
+    provider: o.provider,
+    name,
+    cls,
+    mainText,
+    speedText,
+    modeText,
+    reasonText,
+    barPct,
+    barIndet,
+    copyVal,
+    title: tipParts.join(' · '),
+  };
+}
+
+/** 使用纯 DOM API + textContent 原地构建/增量更新源盘整包拉取实时进度条（零 XSS、过渡丝滑） */
+function syncStagedDownloadSlotDom(slotEl, t) {
+  if (!slotEl) return;
+  if (!t.isStagedDownloading) {
+    slotEl.hidden = true;
+    slotEl.textContent = '';
+    return;
+  }
+  slotEl.hidden = false;
+  const dl = t.downloadProgress || { completedFiles: 0, totalFiles: 0, downloadedBytes: 0, totalBytes: 0, percent: 0, speedBps: 0, currentFile: '' };
+  const pctVal = dl.percent > 0
+    ? dl.percent
+    : (dl.totalBytes > 0 ? Math.round((dl.downloadedBytes / dl.totalBytes) * 100) : (dl.totalFiles > 0 ? Math.round((dl.completedFiles / dl.totalFiles) * 100) : 0));
+  const safePct = Math.max(0, Math.min(100, pctVal));
+  const countPart = dl.totalFiles > 0 ? ` ${dl.completedFiles}/${dl.totalFiles}` : '';
+  const speedPart = dl.speedBps > 0 ? ` (${fmtSpeed(dl.speedBps)})` : '';
+  const headline = `源盘高速拉取${countPart} · ${safePct}%${speedPart}`;
+
+  let bar = slotEl.querySelector('.staged-dl-bar');
+  if (!bar) {
+    bar = document.createElement('div');
+    bar.className = 'staged-dl-bar';
+    const head = document.createElement('div');
+    head.className = 'staged-dl-head';
+
+    const left = document.createElement('span');
+    left.className = 'staged-dl-label';
+    const icoWrap = document.createElement('span');
+    icoWrap.className = 'staged-dl-ico';
+    icoWrap.innerHTML = icon('download', 'sm');
+    const txt = document.createElement('b');
+    txt.className = 'mono';
+    txt.setAttribute('data-sdl-text', '');
+    left.append(icoWrap, txt);
+
+    const fileEl = document.createElement('span');
+    fileEl.className = 'staged-dl-file tiny muted ellipsis';
+    fileEl.setAttribute('data-sdl-file', '');
+
+    head.append(left, fileEl);
+
+    const track = document.createElement('div');
+    track.className = 'staged-dl-track';
+    track.setAttribute('role', 'progressbar');
+    track.setAttribute('aria-valuemin', '0');
+    track.setAttribute('aria-valuemax', '100');
+    const fill = document.createElement('i');
+    fill.className = 'staged-dl-fill';
+    track.appendChild(fill);
+
+    bar.append(head, track);
+    slotEl.replaceChildren(bar);
+  }
+
+  const txtEl = bar.querySelector('[data-sdl-text]');
+  if (txtEl) txtEl.textContent = headline;
+  const fileEl = bar.querySelector('[data-sdl-file]');
+  if (fileEl) {
+    fileEl.textContent = dl.currentFile || (dl.totalBytes > 0 ? `${fmtBytes(dl.downloadedBytes)} / ${fmtBytes(dl.totalBytes)}` : '');
+    fileEl.hidden = !fileEl.textContent;
+  }
+  const track = bar.querySelector('.staged-dl-track');
+  if (track) track.setAttribute('aria-valuenow', String(safePct));
+  const fill = bar.querySelector('.staged-dl-fill');
+  if (fill) {
+    fill.classList.toggle('is-indet', safePct === 0);
+    fill.style.width = `${safePct > 0 ? Math.max(3, safePct) : 28}%`;
+  }
+}
+
+/** 使用纯 DOM API + textContent 原地构建/增量更新每盘独立实时进度胶囊（保留节点实现 2px 进度条平滑过渡） */
+function syncProviderOutcomesSlotDom(slotEl, t) {
+  if (!slotEl) return;
+  const list = Array.isArray(t.perProvider) ? t.perProvider : [];
+  if (!list.length) {
+    slotEl.hidden = true;
+    slotEl.textContent = '';
+    return;
+  }
+  slotEl.hidden = false;
+
+  let wrap = slotEl.querySelector('.provider-outcomes');
+  if (!wrap) {
+    wrap = document.createElement('div');
+    wrap.className = 'provider-outcomes';
+    wrap.setAttribute('aria-label', '逐网盘独立实时进度');
+    slotEl.replaceChildren(wrap);
+  }
+
+  const existingByProv = new Map();
+  for (const child of Array.from(wrap.children)) {
+    const k = child.dataset?.poProv;
+    if (k) existingByProv.set(k, child);
+  }
+
+  const seen = new Set();
+  for (const o of list) {
+    const info = describeProviderOutcome(o, t);
+    seen.add(info.provider);
+    let pill = existingByProv.get(info.provider);
+    if (!pill) {
+      pill = document.createElement('span');
+      pill.dataset.poProv = info.provider;
+
+      const dot = document.createElement('i');
+      dot.className = 'po-dot';
+      dot.setAttribute('aria-hidden', 'true');
+
+      const labelEl = document.createElement('b');
+      labelEl.className = 'po-label';
+
+      const speedEl = document.createElement('span');
+      speedEl.className = 'po-speed mono';
+      speedEl.hidden = true;
+
+      const modeEl = document.createElement('span');
+      modeEl.className = 'po-mode mono';
+      modeEl.hidden = true;
+
+      const reasonEl = document.createElement('span');
+      reasonEl.className = 'po-reason';
+      reasonEl.hidden = true;
+
+      const copyBtn = document.createElement('button');
+      copyBtn.type = 'button';
+      copyBtn.className = 'po-copy';
+      copyBtn.dataset.act = 'copy-outcome';
+      copyBtn.innerHTML = icon('copy', 'sm');
+      copyBtn.hidden = true;
+
+      const barWrap = document.createElement('span');
+      barWrap.className = 'po-bar';
+      barWrap.setAttribute('aria-hidden', 'true');
+      barWrap.hidden = true;
+      const barFill = document.createElement('i');
+      barFill.className = 'po-bar-fill';
+      barWrap.appendChild(barFill);
+
+      pill.append(dot, labelEl, speedEl, modeEl, reasonEl, copyBtn, barWrap);
+      wrap.appendChild(pill);
+    }
+
+    const hasBar = info.barPct !== null;
+    pill.className = `prov-outcome ${info.cls}${hasBar ? ' has-bar' : ''}`;
+    pill.title = info.title;
+
+    const labelEl = pill.querySelector('.po-label');
+    if (labelEl) labelEl.textContent = info.mainText;
+
+    const speedEl = pill.querySelector('.po-speed');
+    if (speedEl) {
+      speedEl.textContent = info.speedText;
+      speedEl.hidden = !info.speedText;
+    }
+
+    const modeEl = pill.querySelector('.po-mode');
+    if (modeEl) {
+      modeEl.textContent = info.modeText;
+      modeEl.hidden = !info.modeText;
+    }
+
+    const reasonEl = pill.querySelector('.po-reason');
+    if (reasonEl) {
+      reasonEl.textContent = info.reasonText;
+      reasonEl.hidden = !info.reasonText;
+    }
+
+    const copyBtn = pill.querySelector('.po-copy');
+    if (copyBtn) {
+      if (info.copyVal) {
+        copyBtn.hidden = false;
+        copyBtn.dataset.copy = info.copyVal;
+        copyBtn.title = `复制 ${info.name} 分享链`;
+        copyBtn.setAttribute('aria-label', `复制 ${info.name} 分享链`);
+      } else {
+        copyBtn.hidden = true;
+        copyBtn.dataset.copy = '';
+      }
+    }
+
+    const barWrap = pill.querySelector('.po-bar');
+    const barFill = pill.querySelector('.po-bar-fill');
+    if (barWrap && barFill) {
+      if (hasBar) {
+        barWrap.hidden = false;
+        barFill.classList.toggle('is-indet', info.barIndet);
+        barFill.style.width = info.barIndet ? '32%' : `${Math.max(4, info.barPct)}%`;
+      } else {
+        barWrap.hidden = true;
+        barFill.style.width = '0%';
+      }
+    }
+  }
+
+  for (const [k, node] of existingByProv.entries()) {
+    if (!seen.has(k)) node.remove();
+  }
+}
+
 function providerOutcomesHtml(t) {
   if (!t.perProvider || !t.perProvider.length) return '';
-  const stateLabel = {
-    succeeded: '成功',
-    uploading: '上传中',
-    waiting: '等待中',
-    failed: '失败',
-  };
-  const stateCls = {
-    succeeded: 'ok',
-    uploading: 'live',
-    waiting: 'wait',
-    failed: 'bad',
-  };
-  return `<div class="provider-outcomes" aria-label="逐网盘同步状态">${t.perProvider.map((o) => {
-    const name = panInfo(o.provider).short;
-    const st = o.state || (o.ok ? 'succeeded' : 'failed');
-    const isSavedNoShare = Boolean(o.savedNoShare && st === 'succeeded');
-    const isRealNameReason = /REAL_NAME|实名/i.test(`${o.code || ''} ${o.message || ''}`);
-    const customSavedLabel = (() => {
-      if (!isSavedNoShare) return '';
-      if (isRealNameReason) return '已存盘（待实名建链）';
-      const msg = String(o.message || '').trim();
-      if (msg) return msg.startsWith('已存盘') ? msg : `已存盘（${msg}）`;
-      return '已存盘（未生成分享链）';
-    })();
-    const lbl = isSavedNoShare ? customSavedLabel : (stateLabel[st] || (o.ok ? '成功' : '失败'));
-    const cls = isSavedNoShare ? 'saved' : (stateCls[st] || (o.ok ? 'ok' : 'bad'));
-    const reason = isSavedNoShare
-      ? (o.message || (isRealNameReason
-        ? `文件已成功存入 ${panInfo(o.provider).name}${o.remotePath ? `（${o.remotePath}）` : ''}，完成实名认证后可补建公开分享链`
-        : `文件已成功存入 ${panInfo(o.provider).name}${o.remotePath ? `（${o.remotePath}）` : ''}，但生成公开分享链未成功`))
-      : (o.message || o.code || (st === 'succeeded' ? '已同步' : st === 'uploading' ? '正在上传中' : st === 'waiting' ? '等待队列顺序上传' : '同步失败'));
-    const copyVal = o.shareUrl && /^https?:\/\//i.test(o.shareUrl)
-      ? (o.passcode ? `${o.shareUrl} 提取码：${o.passcode}` : o.shareUrl)
-      : '';
-    const tm = transferModeInfo(o.transferMode);
-    const modeLabel = tm ? tm.short : (o.mode === 'bridge' ? '跨盘' : '');
-    const shortLbl = lbl.length > 34 ? `${lbl.slice(0, 34)}…` : lbl;
-    return `<span class="prov-outcome ${cls}" title="${esc(`${name}：${lbl}${reason && reason !== lbl ? ` - ${reason}` : ''}`)}">
+  return `<div class="provider-outcomes" aria-label="逐网盘独立实时进度">${t.perProvider.map((o) => {
+    const info = describeProviderOutcome(o, t);
+    const hasBar = info.barPct !== null;
+    return `<span class="prov-outcome ${esc(info.cls)}${hasBar ? ' has-bar' : ''}" data-po-prov="${esc(info.provider)}" title="${esc(info.title)}">
       <i class="po-dot" aria-hidden="true"></i>
-      <b>${esc(name)}：${esc(shortLbl)}${st === 'uploading' && o.progress > 0 && o.progress < 100 ? ` ${o.progress}%` : ''}</b>
-      ${st === 'failed' ? `<span class="po-reason">${esc(reason.slice(0, 64))}${reason.length > 64 ? '…' : ''}</span>` : (st === 'succeeded' && !isSavedNoShare && modeLabel ? `<span class="po-mode">${esc(modeLabel)}</span>` : '')}
-      ${st === 'succeeded' && copyVal ? `<button type="button" class="po-copy" data-act="copy-outcome" data-copy="${esc(copyVal)}" title="复制 ${esc(name)} 分享链" aria-label="复制 ${esc(name)} 分享链">${icon('copy', 'sm')}</button>` : ''}
+      <b class="po-label">${esc(info.mainText)}</b>
+      ${info.speedText ? `<span class="po-speed mono">${esc(info.speedText)}</span>` : '<span class="po-speed mono" hidden></span>'}
+      ${info.modeText ? `<span class="po-mode mono">${esc(info.modeText)}</span>` : '<span class="po-mode mono" hidden></span>'}
+      ${info.reasonText ? `<span class="po-reason">${esc(info.reasonText)}</span>` : '<span class="po-reason" hidden></span>'}
+      ${info.copyVal ? `<button type="button" class="po-copy" data-act="copy-outcome" data-copy="${esc(info.copyVal)}" title="复制 ${esc(info.name)} 分享链" aria-label="复制 ${esc(info.name)} 分享链">${icon('copy', 'sm')}</button>` : '<button type="button" class="po-copy" data-act="copy-outcome" hidden></button>'}
+      <span class="po-bar" aria-hidden="true"${hasBar ? '' : ' hidden'}><i class="po-bar-fill${info.barIndet ? ' is-indet' : ''}" style="width:${hasBar ? (info.barIndet ? '32%' : `${Math.max(4, info.barPct)}%`) : '0%'}"></i></span>
     </span>`;
   }).join('')}</div>`;
 }
@@ -405,7 +802,8 @@ export function taskRows(tasks, { compact = false } = {}) {
       ? `补同步失败 (${failedProviders.length})`
       : `补传失败 (${failedProviders.length})`;
     const retryFailedTip = `仅补跑 ${failedNames}，不重复保存已成功的 ${succeededNames}`;
-    return `<div class="task ${t.isCrossDisk ? 'task-bridge' : ''} ${k === 'partial' || k === 'partial_success' || t.isInterrupted ? 'task-partial' : ''}" data-tid="${esc(t.id)}">
+    const meterCls = k === 'paused' || k === 'partial' || k === 'partial_success' || t.isInterrupted ? 'warn' : k === 'failed' || k === 'error' ? 'danger' : ['done', 'completed', 'success'].includes(k) ? 'ok' : '';
+    return `<div class="task ${t.isCrossDisk ? 'task-bridge' : ''} ${k === 'partial' || k === 'partial_success' || t.isInterrupted ? 'task-partial' : ''}" data-tid="${esc(t.id)}" data-tstatus="${esc(k)}" data-tm="${esc(t.transferMode || '')}">
       <div class="file-ico">${icon(isWarnOrBad ? 'alert' : ['done', 'completed', 'success', 'succeeded'].includes(k) ? 'okCircle' : t.kind.includes('merge') ? 'film' : t.isCrossDisk || t.kind.includes('relay') ? 'route' : 'upload')}</div>
       <div class="task-main">
         <div class="row" style="gap:6px;flex-wrap:wrap">
@@ -418,18 +816,22 @@ export function taskRows(tasks, { compact = false } = {}) {
         <div class="row-meta">
           <span>${esc(kindName(t.kind))}</span>
           ${routeHtml}
-          ${fileStepText ? `<span class="mono ellipsis" style="max-width:260px;color:var(--accent)" title="${esc(fileStepText)}">${esc(fileStepText)}</span>` : ''}
-          ${t.speed ? `<span class="mono">${esc(fmtSpeed(t.speed))}</span>` : ''}
-          ${t.message && !t.error && !t.isInterrupted ? `<span class="ellipsis" style="max-width:340px" title="${esc(t.message)}">${esc(t.message)}</span>` : ''}
-          ${t.isInterrupted ? `<span style="color:var(--warn);font-weight:600">上次服务重启导致中断，点击右侧「重试」立即重新执行</span>` : (t.error ? `<span style="color:var(--danger)" class="ellipsis" title="${esc(t.error)}">${esc(t.error)}</span>` : '')}
+          <span class="mono ellipsis" data-t-filestep style="max-width:260px;color:var(--accent)" title="${esc(fileStepText)}"${fileStepText ? '' : ' hidden'}>${esc(fileStepText)}</span>
+          <span class="mono" data-t-speed${t.speed ? '' : ' hidden'}>${t.speed ? esc(fmtSpeed(t.speed)) : ''}</span>
+          ${t.isInterrupted
+            ? `<span style="color:var(--warn);font-weight:600">上次服务重启导致中断，点击右侧「重试」立即重新执行</span>`
+            : (t.error
+              ? `<span style="color:var(--danger)" class="ellipsis" title="${esc(t.error)}">${esc(t.error)}</span>`
+              : `<span class="ellipsis" data-t-msg style="max-width:340px" title="${esc(t.message || '')}"${t.message ? '' : ' hidden'}>${esc(t.message || '')}</span>`)}
           ${compact && (t.localDeleted || t.reclaimed) ? `<span class="badge ok">${icon('broom', 'sm')}已删源释放 ${esc(fmtBytes(t.reclaimed))}</span>` : ''}
           ${compact && t.deleteBlocked ? `<span class="badge warn" title="${esc(t.deleteBlocked)}">已拦截删源</span>` : ''}
-          ${t.time ? `<span>${esc(fmtRel(t.time))}</span>` : ''}
+          ${t.time ? `<span data-t-time>${esc(fmtRel(t.time))}</span>` : ''}
         </div>
         ${protectBar}
-        ${!compact && t.perProvider.length ? providerOutcomesHtml(t) : ''}
-        ${!compact && t.isCrossDisk ? crossDiskStepsHtml(t, k) : ''}
-        ${!compact && (active || t.progress > 0) ? `<div class="task-line">${meter(t.progress, k === 'paused' || k === 'partial' || k === 'partial_success' || t.isInterrupted ? 'warn' : k === 'failed' || k === 'error' ? 'danger' : ['done', 'completed', 'success'].includes(k) ? 'ok' : '')}<span class="task-pct">${t.progress.toFixed(0)}%</span></div>` : ''}
+        ${!compact ? `<div class="staged-dl-slot" data-staged-dl-slot${t.isStagedDownloading ? '' : ' hidden'}></div>` : ''}
+        ${!compact ? `<div class="prov-outcomes-slot" data-prov-outcomes-slot${t.perProvider.length ? '' : ' hidden'}>${t.perProvider.length ? providerOutcomesHtml(t) : ''}</div>` : ''}
+        ${!compact && t.isCrossDisk ? `<div data-bridge-steps-slot>${crossDiskStepsHtml(t, k)}</div>` : ''}
+        ${!compact && (active || t.progress > 0) ? `<div class="task-line" data-t-line>${meter(t.progress, meterCls)}<span class="task-pct" data-t-pct>${t.progress.toFixed(0)}%</span></div>` : ''}
       </div>
       <div class="task-ops">
         ${['running', 'processing', 'uploading', 'transferring', 'queued', 'pending'].includes(k) ? `<button type="button" class="icon-btn sm" data-act="task-op" data-op="pause" data-tid="${esc(t.id)}" title="暂停" aria-label="暂停">${icon('pause', 'sm')}</button>` : ''}
@@ -440,6 +842,104 @@ export function taskRows(tasks, { compact = false } = {}) {
       </div>
     </div>`;
   }).join('')}</div>`;
+}
+
+/**
+ * 将任务列表渲染并原地增量更新到容器中（供全局「实时任务中心」抽屉使用）：
+ * - 当任务列表 ID 与结构未变时，原地仅通过 textContent 与 style.width 更新源盘拉取条、每盘独立实时进度胶囊与顶部总进度条，
+ *   确保 2px 胶囊进度条过渡动画丝滑无闪烁、零滚动跳动、100% 防 XSS！
+ */
+export function renderTaskListInto(container, tasks, { compact = false } = {}) {
+  if (!container) return;
+  if (!Array.isArray(tasks) || !tasks.length) {
+    container.innerHTML = taskRows([], { compact });
+    return;
+  }
+  const normalized = tasks.map((raw) => ({ raw, t: normTask(raw), st: taskStatus(normTask(raw).status) }));
+  const existingNodes = Array.from(container.querySelectorAll(':scope > .list > .task[data-tid]'));
+  const canPatchInPlace = existingNodes.length === normalized.length && existingNodes.every((node, idx) => {
+    const { t, st } = normalized[idx];
+    return node.dataset.tid === t.id
+      && node.dataset.tstatus === st.key
+      && (node.dataset.tm || '') === (t.transferMode || '');
+  });
+
+  if (!canPatchInPlace) {
+    container.innerHTML = taskRows(tasks, { compact });
+    if (!compact) {
+      const freshNodes = Array.from(container.querySelectorAll(':scope > .list > .task[data-tid]'));
+      freshNodes.forEach((node, idx) => {
+        const { t } = normalized[idx] || {};
+        if (!t) return;
+        syncStagedDownloadSlotDom(node.querySelector('[data-staged-dl-slot]'), t);
+        syncProviderOutcomesSlotDom(node.querySelector('[data-prov-outcomes-slot]'), t);
+      });
+    }
+    return;
+  }
+
+  existingNodes.forEach((node, idx) => {
+    const { raw, t, st } = normalized[idx];
+    const active = isTaskActive(raw);
+    const k = st.key;
+
+    const fileStepEl = node.querySelector('[data-t-filestep]');
+    if (fileStepEl) {
+      const stepText = (t.fileTotal > 0 || t.currentFile)
+        ? `${t.fileTotal > 0 ? `第 ${Math.max(1, t.fileIndex || 1)}/${t.fileTotal} 个文件` : ''}${t.currentFile ? `${t.fileTotal > 0 ? ' · ' : ''}${t.currentFile}` : ''}`
+        : '';
+      fileStepEl.textContent = stepText;
+      fileStepEl.title = stepText;
+      fileStepEl.hidden = !stepText;
+    }
+
+    const speedEl = node.querySelector('[data-t-speed]');
+    if (speedEl) {
+      const spd = t.speed ? fmtSpeed(t.speed) : '';
+      speedEl.textContent = spd;
+      speedEl.hidden = !spd;
+    }
+
+    const msgEl = node.querySelector('[data-t-msg]');
+    if (msgEl) {
+      const m = t.message || '';
+      msgEl.textContent = m;
+      msgEl.title = m;
+      msgEl.hidden = !m;
+    }
+
+    const timeEl = node.querySelector('[data-t-time]');
+    if (timeEl && t.time) timeEl.textContent = fmtRel(t.time);
+
+    if (!compact) {
+      syncStagedDownloadSlotDom(node.querySelector('[data-staged-dl-slot]'), t);
+      syncProviderOutcomesSlotDom(node.querySelector('[data-prov-outcomes-slot]'), t);
+      const stepsSlot = node.querySelector('[data-bridge-steps-slot]');
+      if (stepsSlot && t.isCrossDisk) {
+        stepsSlot.innerHTML = crossDiskStepsHtml(t, k);
+      }
+      const lineEl = node.querySelector('[data-t-line]');
+      if (lineEl) {
+        const fill = lineEl.querySelector('.meter > i');
+        const meterEl = lineEl.querySelector('.meter');
+        const pctEl = lineEl.querySelector('[data-t-pct]');
+        const v = Math.max(0, Math.min(100, Number(t.progress) || 0));
+        if (fill) fill.style.setProperty('--v', `${v}%`);
+        if (meterEl) meterEl.setAttribute('aria-valuenow', String(Math.round(v)));
+        if (pctEl) pctEl.textContent = `${v.toFixed(0)}%`;
+      } else if (active || t.progress > 0) {
+        const main = node.querySelector('.task-main');
+        if (main) {
+          const meterCls = k === 'paused' || k === 'partial' || k === 'partial_success' || t.isInterrupted ? 'warn' : k === 'failed' || k === 'error' ? 'danger' : ['done', 'completed', 'success'].includes(k) ? 'ok' : '';
+          const wrap = document.createElement('div');
+          wrap.className = 'task-line';
+          wrap.setAttribute('data-t-line', '');
+          wrap.innerHTML = `${meter(t.progress, meterCls)}<span class="task-pct" data-t-pct>${t.progress.toFixed(0)}%</span>`;
+          main.appendChild(wrap);
+        }
+      }
+    }
+  });
 }
 
 export async function taskOp(b, ctx) {
@@ -617,7 +1117,9 @@ export default {
       const validIds = new Set(ready.relayGroups.map((g) => g.id));
       mem.targets = mem.targets.filter((id) => validIds.has(id));
       if (!mem.targetsTouched && !mem.targets.length && ready.relayGroups.length) {
-        mem.targets = ready.relayGroups.slice(0, 2).map((g) => g.id);
+        const roomy = ready.relayGroups.filter((g) => !g.lowSpace);
+        const preferred = roomy.length ? roomy : ready.relayGroups;
+        mem.targets = preferred.slice(0, 2).map((g) => g.id);
       }
       const effectiveCold = Boolean(ready.googleGroup && mem.cold);
       return { ready, effectiveCold };
@@ -627,16 +1129,16 @@ export default {
       if (!targetsBox) return;
       const { ready, effectiveCold } = syncReadyIngestTargets();
       if (targetsSub) {
-        targetsSub.textContent = ready.totalReadyPans ? `${ready.totalReadyPans} 个网盘已就绪` : '尚无就绪网盘';
+        targetsSub.textContent = ready.totalReadyPans ? `${ready.totalReadyPans} 个网盘在线` : '尚无在线网盘';
       }
       const selectedAllIds = [...mem.targets, ...(effectiveCold ? ['google'] : [])];
       const canStart = selectedAllIds.length > 0;
       targetsBox.innerHTML = `
         ${readyTargetPicker(ready.relayGroups, { name: 'ingest-target', checked: mem.targets, emptyActionAct: 'go-pool' })}
         ${ready.googleGroup ? `
-          <label class="target target-ready" style="--pan-c:${ready.googleGroup.pan.color}" title="同时冷备到 Google Drive 大空间">
+          <label class="target target-ready${ready.googleGroup.lowSpace ? ' is-low-space' : ''}" style="--pan-c:${ready.googleGroup.pan.color}" title="同时冷备到 Google Drive 大空间">
             <input type="checkbox" data-cold ${mem.cold ? 'checked' : ''}/><span class="pan-dot">${icon('snow', 'sm')}</span>
-            <span class="target-meta"><span class="target-name">同时冷备到 Google Drive 大空间</span><span class="target-sub mono">${esc(ready.googleGroup.subText)}</span></span>
+            <span class="target-meta"><span class="target-name">同时冷备到 Google Drive 大空间</span><span class="target-sub mono${ready.googleGroup.lowSpace ? ' is-low-space' : ''}">${esc(ready.googleGroup.subText)}</span></span>
             ${icon('check', 'tick')}
           </label>` : ''}
         <div data-ingest-schedule>${accountScheduleHtml(ready.allGroups, selectedAllIds, mem.targetAccountIds, { attrName: 'data-ingest-acc' })}</div>

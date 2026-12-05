@@ -106,9 +106,84 @@ export class TaskQueueManager {
     return this._serialize(row);
   }
 
+  _isPoolAccountUsable(provider, accountId) {
+    const accId = String(accountId || '').trim();
+    if (!accId || accId === 'auto') return true;
+    if (!this.db?.db) return true;
+    try {
+      const row = this.db.db
+        .prepare('SELECT id, provider, enabled, status, credential_enc, circuit_open_until FROM pool_accounts WHERE id = ?')
+        .get(accId);
+      if (!row) return false;
+      const pid = String(provider || '').trim().toLowerCase();
+      if (pid && String(row.provider || '').trim().toLowerCase() !== pid) return false;
+      if (!row.enabled || !row.credential_enc) return false;
+      if (['error', 'auth_expired', 'unconfigured', 'circuit_open'].includes(String(row.status || '').toLowerCase())) {
+        return false;
+      }
+      if (row.circuit_open_until && Date.parse(row.circuit_open_until) > Date.now()) {
+        return false;
+      }
+      return true;
+    } catch {
+      // 独立任务队列测试库可能不含 pool_accounts 表，安全跳过
+      return true;
+    }
+  }
+
+  /**
+   * 补传/重试前自动清洗已删除或不可用的旧 targetAccountIds：
+   * 防止用户在号池删除旧迅雷账号并重新扫码添加新号后，补跑旧任务仍绑定已删旧 accountId 导致失败。
+   */
+  _sanitizePayloadTargetAccounts(rawPayload) {
+    if (!rawPayload || typeof rawPayload !== 'object') return { payload: rawPayload, changed: false, clearedProviders: [] };
+    let changed = false;
+    const clearedProviders = new Set();
+
+    const cleanMap = (mapObj) => {
+      if (!mapObj || typeof mapObj !== 'object' || Array.isArray(mapObj)) return mapObj;
+      let mapChanged = false;
+      const next = {};
+      for (const [prov, accId] of Object.entries(mapObj)) {
+        const cleanId = String(accId || '').trim();
+        if (!cleanId || cleanId === 'auto') continue;
+        if (this._isPoolAccountUsable(prov, cleanId)) {
+          next[prov] = cleanId;
+        } else {
+          mapChanged = true;
+          clearedProviders.add(String(prov).trim().toLowerCase());
+        }
+      }
+      if (!mapChanged) return mapObj;
+      changed = true;
+      return next;
+    };
+
+    const nextPayload = { ...rawPayload };
+    if (nextPayload.targetAccountIds && typeof nextPayload.targetAccountIds === 'object') {
+      const cleaned = cleanMap(nextPayload.targetAccountIds);
+      if (cleaned !== nextPayload.targetAccountIds) {
+        nextPayload.targetAccountIds = cleaned;
+      }
+    }
+    if (Array.isArray(nextPayload.items)) {
+      nextPayload.items = nextPayload.items.map((it) => {
+        if (!it || typeof it !== 'object' || !it.targetAccountIds) return it;
+        const cleaned = cleanMap(it.targetAccountIds);
+        if (cleaned === it.targetAccountIds) return it;
+        return { ...it, targetAccountIds: cleaned };
+      });
+    }
+    return { payload: changed ? nextPayload : rawPayload, changed, clearedProviders: [...clearedProviders] };
+  }
+
   createTask({ type, title, payload = {}, maxAttempts = 3, autoStart = true } = {}) {
     const id = createId('tsk');
     const ts = nowIso();
+    const effectivePayload =
+      payload && typeof payload === 'object' && payload.retryOfTaskId
+        ? this._sanitizePayloadTargetAccounts(payload).payload
+        : payload || {};
     this.db.db
       .prepare(
         `INSERT INTO tasks (
@@ -116,7 +191,7 @@ export class TaskQueueManager {
           error, attempts, max_attempts, created_at, updated_at
         ) VALUES (?, ?, ?, 'queued', 0, 0, 'queued', ?, '{}', '', 0, ?, ?, ?)`
       )
-      .run(id, String(type || 'generic'), String(title || type || '任务'), JSON.stringify(payload || {}), Number(maxAttempts || 3), ts, ts);
+      .run(id, String(type || 'generic'), String(title || type || '任务'), JSON.stringify(effectivePayload), Number(maxAttempts || 3), ts, ts);
 
     const task = this.getTask(id);
     this._emit('task.update', task);
@@ -210,6 +285,14 @@ export class TaskQueueManager {
       .run(nowIso(), id);
     this._emit('task.update', this.getTask(id));
 
+    const sanitized = this._sanitizePayloadTargetAccounts(task.payload);
+    const effectivePayload = sanitized.payload;
+    if (sanitized.changed) {
+      this.db.db
+        .prepare('UPDATE tasks SET payload_json = ?, updated_at = ? WHERE id = ?')
+        .run(JSON.stringify(effectivePayload || {}), nowIso(), id);
+    }
+
     const ctx = {
       task: this.getTask(id),
       isCancelled: () => ctrl.cancelled,
@@ -218,7 +301,7 @@ export class TaskQueueManager {
     };
 
     try {
-      const result = await executor(task.payload, ctx);
+      const result = await executor(effectivePayload, ctx);
       if (ctrl.cancelled) {
         this.updateTaskProgress(id, { status: 'cancelled', stage: 'cancelled' });
       } else if (ctrl.paused) {
@@ -290,6 +373,12 @@ export class TaskQueueManager {
     if (!task) return null;
     const oldCtrl = this._runningControllers.get(id);
     if (oldCtrl) oldCtrl.cancelled = true;
+    const sanitized = this._sanitizePayloadTargetAccounts(task.payload);
+    if (sanitized.changed) {
+      this.db.db
+        .prepare('UPDATE tasks SET payload_json = ?, updated_at = ? WHERE id = ?')
+        .run(JSON.stringify(sanitized.payload || {}), nowIso(), id);
+    }
     const updated = this.updateTaskProgress(id, { status: 'queued', progress: 0, speedBps: 0, stage: 'retrying', error: '' });
     if (this._executors.has(updated.type)) {
       queueMicrotask(() => this._executeTask(id));

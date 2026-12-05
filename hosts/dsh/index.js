@@ -196,6 +196,7 @@ const DSH_ROUTES = [
   // 健康检查、偏好与实时 SSE
   { path: '/api/pan-workbench/health', methods: ['GET'] },
   { path: '/api/pan-workbench/preferences', methods: ['GET', 'PUT'] },
+  { path: '/api/pan-workbench/settings/bridge', methods: ['GET', 'PUT', 'PATCH'] },
   { path: '/api/pan-workbench/events', methods: ['GET'] },
   // 搜索源与搜盘进货
   { path: '/api/pan-workbench/sources', methods: ['GET', 'POST'] },
@@ -212,11 +213,14 @@ const DSH_ROUTES = [
   { path: '/api/pan-workbench/sources/:id', methods: ['PATCH', 'PUT', 'DELETE'] },
   { path: '/api/pan-workbench/sources/:id/test', methods: ['POST'] },
   { path: '/api/pan-workbench/discover/search', methods: ['POST'] },
+  { path: '/api/pan-workbench/discover/resolve-detail', methods: ['POST'] },
+  { path: '/api/pan-workbench/discover/next-page', methods: ['POST'] },
   { path: '/api/pan-workbench/discover/check-links', methods: ['POST'] },
   { path: '/api/pan-workbench/discover/inspect-share', methods: ['POST'] },
   { path: '/api/pan-workbench/discover/relay', methods: ['POST'] },
-  // 在线网盘文件管理（目录浏览/建目录/删除/批量改名/批量下载）
+  // 在线网盘文件管理（目录浏览/体积统计/建目录/删除/批量改名/批量下载）
   { path: '/api/pan-workbench/files/list', methods: ['GET'] },
+  { path: '/api/pan-workbench/files/folder-sizes', methods: ['POST'] },
   { path: '/api/pan-workbench/files/mkdir', methods: ['POST'] },
   { path: '/api/pan-workbench/files/delete', methods: ['POST'] },
   { path: '/api/pan-workbench/files/batch-rename/preview', methods: ['POST'] },
@@ -330,9 +334,128 @@ export const DSH_TOOL_NAMES = [
   'pan_heal_library_item',
   'pan_pool_overview',
   'pan_cleanup_temp_space',
+  'pan_list_push_targets',
+  'pan_push_to_external_site',
+  'pan_inspect_share_tree',
+  'pan_manage_sources',
+  'pan_get_bridge_policy',
+  'pan_update_bridge_policy',
+  'pan_get_folder_sizes',
+  'pan_probe_pool_accounts',
+  'pan_list_tasks',
+  'pan_retry_failed_task',
+  'pan_update_library_item',
+  'pan_list_cloud_files',
+  'pan_share_cloud_files',
+  'pan_auto_monetize_pipeline',
   'pan_agent_chat',
   'pan_open_workbench',
 ]
+
+function sanitizeDshPushTarget(target) {
+  if (!target || typeof target !== 'object') return null
+  let baseUrl = ''
+  try {
+    const u = new URL(String(target.endpoint || ''))
+    baseUrl = `${u.protocol}//${u.host}${u.pathname}`
+  } catch {
+    baseUrl = String(target.endpoint || '')
+  }
+  const lastStatus =
+    target.lastTestOk === true
+      ? 'connected'
+      : target.lastTestOk === false
+        ? 'error'
+        : target.lastPushAt
+          ? 'pushed'
+          : 'untested'
+  return {
+    id: String(target.id || ''),
+    name: String(target.name || ''),
+    baseUrl,
+    protocol: String(target.preset || 'custom_webhook'),
+    method: String(target.method || 'POST'),
+    enabled: target.enabled !== false,
+    isDefault: Boolean(target.isDefault),
+    hasToken: Boolean(target.hasToken),
+    lastStatus,
+    lastTestAt: target.lastTestAt || null,
+    lastPushAt: target.lastPushAt || null,
+  }
+}
+
+function matchDshPushTarget(targets = [], { targetId = '', targetName = '' } = {}) {
+  const list = Array.isArray(targets) ? targets : []
+  const enabledList = list.filter((t) => t && t.enabled !== false)
+  const cleanId = String(targetId || '').trim()
+  const cleanName = String(targetName || '').trim()
+  if (cleanId) {
+    const hit = list.find((t) => String(t.id || '') === cleanId)
+    if (!hit) return { target: null, reason: `未找到 ID 为 ${cleanId} 的外部推送站点` }
+    if (hit.enabled === false) return { target: hit, disabled: true, reason: `推送站点「${hit.name}」当前已停用` }
+    return { target: hit }
+  }
+  if (cleanName) {
+    const norm = (s) =>
+      String(s || '')
+        .toLowerCase()
+        .replace(/[\s·•\-_—–/|.,:：()（）【】\[\]「」《》]+/g, '')
+    const rawLower = cleanName.toLowerCase()
+    const normKey = norm(cleanName)
+    const tokens = [
+      ...new Set([
+        ...(rawLower.match(/[a-z0-9.-]{2,}/g) || []),
+        ...(normKey.match(/[\u4e00-\u9fa5]{2}/g) || []),
+      ]),
+    ]
+    const score = (t) => {
+      const nameStr = String(t.name || '')
+      const epStr = String(t.endpoint || '').toLowerCase()
+      const normName = norm(nameStr)
+      const normEp = norm(epStr)
+      let sc = 0
+      if (normName && normName === normKey) sc = Math.max(sc, 100)
+      if (normName && normKey && (normName.includes(normKey) || (normKey.length >= 2 && normKey.includes(normName)))) {
+        sc = Math.max(sc, 88)
+      }
+      if (epStr && (epStr.includes(rawLower) || (normKey && normEp.includes(normKey)))) sc = Math.max(sc, 85)
+      if (tokens.length > 0) {
+        const hay = `${nameStr.toLowerCase()} ${epStr} ${String(t.preset || '').toLowerCase()}`
+        const hits = tokens.filter((tk) => hay.includes(tk)).length
+        if (hits > 0) sc = Math.max(sc, Math.round(40 + (hits / tokens.length) * 40))
+      }
+      if (/聚合|搜盘|网页|外部|导航|默认|站点/.test(cleanName)) {
+        if (/聚合|搜盘|so\.|heyang|导航|opc/i.test(`${nameStr} ${epStr}`)) sc = Math.max(sc, 65)
+        else if (t.isDefault) sc = Math.max(sc, 55)
+      }
+      return sc
+    }
+    const pick = (pool) => {
+      let best = null
+      let bestScore = 0
+      for (const t of pool) {
+        const sc = score(t)
+        if (sc > bestScore || (sc === bestScore && sc > 0 && t.isDefault && !best?.isDefault)) {
+          bestScore = sc
+          best = t
+        }
+      }
+      return bestScore > 0 ? best : null
+    }
+    const hitEnabled = pick(enabledList)
+    if (hitEnabled) return { target: hitEnabled }
+    if (enabledList.length === 1 && /聚合|网页|外部|站点|搜盘|默认/.test(cleanName)) {
+      return { target: enabledList[0] }
+    }
+    const hitAny = pick(list)
+    if (hitAny && hitAny.enabled === false) {
+      return { target: hitAny, disabled: true, reason: `推送站点「${hitAny.name}」当前已停用` }
+    }
+    return { target: null, reason: `未匹配到名为「${cleanName}」的外部推送站点` }
+  }
+  const def = enabledList.find((t) => t.isDefault) || enabledList[0] || null
+  return def ? { target: def } : { target: null, reason: '当前没有已启用的外部推送站点' }
+}
 
 function buildCordisToolDefs() {
   return [
@@ -633,6 +756,770 @@ function buildCordisToolDefs() {
         return callBackendJson('/api/pan-workbench/pool/cleanup-temp', 'POST', {
           provider: args.provider || '',
         })
+      },
+    },
+    {
+      name: 'pan_list_push_targets',
+      description:
+        '查询已配置的外部推送站点与聚合网页清单（例如「禾杨智绘 · 聚合搜盘」so.heyangai.com、Webhook、飞书/钉钉表格等），严格脱敏不返回任何密钥。',
+      parameters: {
+        type: 'object',
+        properties: {
+          enabledOnly: { type: 'boolean', description: '可选：是否仅返回已启用的外部推送站点（默认 false）' },
+        },
+        additionalProperties: true,
+      },
+      async execute(args = {}) {
+        const res = await callBackendJson('/api/pan-workbench/push-targets', 'GET')
+        const rawList = Array.isArray(res?.targets) ? res.targets : []
+        const filtered = args.enabledOnly === true ? rawList.filter((t) => t.enabled !== false) : rawList
+        const targets = filtered.map((t) => sanitizeDshPushTarget(t)).filter(Boolean)
+        return {
+          ok: Boolean(res?.ok !== false),
+          total: targets.length,
+          enabledCount: targets.filter((t) => t.enabled).length,
+          targets,
+        }
+      },
+    },
+    {
+      name: 'pan_push_to_external_site',
+      description:
+        '将商业资料库条目或用户新贴的网盘分享链接真实推送至已配置的外部聚合站点/网页（如「禾杨智绘 · 聚合搜盘」so.heyangai.com）。支持站点名/域名模糊匹配；若提供 shareUrl 将自动入库或复用同链接条目（尊重用户指定 title）后再推送。',
+      parameters: {
+        type: 'object',
+        properties: {
+          targetId: { type: 'string', description: '可选：目标推送站点 ID' },
+          targetName: { type: 'string', description: '可选：目标站点名称或域名关键词（如 禾杨智绘·聚合搜盘 / 聚合网页 / so.heyangai.com）' },
+          libraryItemIds: {
+            type: 'array',
+            items: { type: 'string' },
+            description: '可选：待推送的商业资料库条目 ID 列表',
+          },
+          query: { type: 'string', description: '可选：按关键词检索资料库匹配条目' },
+          title: { type: 'string', description: '可选：资源正式名称/发布标题（尊重用户明确指定的标题）' },
+          shareUrl: { type: 'string', description: '可选：网盘分享链接（未入库时自动收录进 03 资料库再推送）' },
+          provider: { type: 'string', description: '可选：网盘类型（可由链接自动识别）' },
+          passcode: { type: 'string', description: '可选：分享提取码' },
+          category: { type: 'string', description: '可选：资料分类' },
+          summary: { type: 'string', description: '可选：资料简介说明' },
+          latest: { type: 'boolean', description: '可选：未指定具体条目时设为 true 推送资料库最新 1 条' },
+        },
+        additionalProperties: true,
+      },
+      async execute(args = {}) {
+        const listRes = await callBackendJson('/api/pan-workbench/push-targets', 'GET')
+        const allTargets = Array.isArray(listRes?.targets) ? listRes.targets : []
+        if (!allTargets.length) {
+          return {
+            ok: false,
+            code: 'NO_PUSH_TARGET_CONFIGURED',
+            message: '尚未配置外部推送站点，请先在外部推送中心添加站点后再推送。',
+          }
+        }
+        const matched = matchDshPushTarget(allTargets, {
+          targetId: args.targetId || '',
+          targetName: args.targetName || '',
+        })
+        if (!matched.target || matched.disabled) {
+          return {
+            ok: false,
+            code: matched.disabled ? 'PUSH_TARGET_DISABLED' : 'PUSH_TARGET_NOT_FOUND',
+            message: matched.reason || '未找到匹配的可用外部推送站点',
+            availableTargets: allTargets.map((t) => sanitizeDshPushTarget(t)),
+          }
+        }
+        const target = matched.target
+        const safeTarget = sanitizeDshPushTarget(target)
+        const itemIds = []
+        const autoIndexedItems = []
+        const cleanTitle = String(args.title || '').trim()
+        const cleanSummary = String(args.summary || '').trim()
+        const cleanCategory = String(args.category || '').trim()
+        const cleanPasscode = String(args.passcode || '').trim()
+
+        const rawIds = Array.isArray(args.libraryItemIds)
+          ? args.libraryItemIds
+          : Array.isArray(args.itemIds)
+            ? args.itemIds
+            : args.itemId || args.libraryItemId
+              ? [args.itemId || args.libraryItemId]
+              : []
+        for (const id of rawIds) {
+          const s = String(id || '').trim()
+          if (s && !itemIds.includes(s)) itemIds.push(s)
+        }
+        if (itemIds.length === 1 && (cleanTitle || cleanSummary || cleanCategory)) {
+          const patch = {}
+          if (cleanTitle) patch.title = cleanTitle
+          if (cleanSummary) patch.summary = cleanSummary
+          if (cleanCategory) patch.category = cleanCategory
+          await callBackendJson(`/api/pan-workbench/library/${encodeURIComponent(itemIds[0])}`, 'PATCH', patch)
+        }
+
+        const cleanUrl = String(args.shareUrl || args.url || '').trim()
+        if (cleanUrl) {
+          const qs = new URLSearchParams({ q: cleanUrl, limit: '30' })
+          const found = await callBackendJson(`/api/pan-workbench/library?${qs.toString()}`, 'GET')
+          const existing = (Array.isArray(found?.items) ? found.items : []).find((it) =>
+            (it.links || []).some((l) => String(l.shareUrl || '').trim() === cleanUrl),
+          )
+          if (existing) {
+            const patch = {}
+            if (cleanTitle && cleanTitle !== existing.title) patch.title = cleanTitle
+            if (cleanSummary && cleanSummary !== existing.summary) patch.summary = cleanSummary
+            if (cleanCategory) patch.category = cleanCategory
+            if (Object.keys(patch).length > 0) {
+              await callBackendJson(`/api/pan-workbench/library/${encodeURIComponent(existing.id)}`, 'PATCH', patch)
+            }
+            if (!itemIds.includes(existing.id)) itemIds.push(existing.id)
+            autoIndexedItems.push({
+              id: existing.id,
+              title: cleanTitle || existing.title,
+              action: Object.keys(patch).length > 0 ? 'reused_and_updated' : 'reused',
+            })
+          } else {
+            const created = await callBackendJson('/api/pan-workbench/library', 'POST', {
+              title: cleanTitle || '网盘分享资料',
+              category: cleanCategory,
+              summary: cleanSummary,
+              sourceType: 'dsh_push',
+              links: [
+                {
+                  provider: String(args.provider || '').trim(),
+                  shareUrl: cleanUrl,
+                  passcode: cleanPasscode,
+                  status: 'alive',
+                  alive: true,
+                },
+              ],
+            })
+            if (created?.item?.id) {
+              if (!itemIds.includes(created.item.id)) itemIds.push(created.item.id)
+              autoIndexedItems.push({ id: created.item.id, title: created.item.title, action: 'created' })
+            }
+          }
+        }
+
+        const cleanQuery = String(args.query || '').trim()
+        if (!itemIds.length && cleanQuery) {
+          const qs = new URLSearchParams({ q: cleanQuery, limit: '10' })
+          const found = await callBackendJson(`/api/pan-workbench/library?${qs.toString()}`, 'GET')
+          const items = Array.isArray(found?.items) ? found.items : []
+          const exact = items.find((it) => String(it.title || '').trim().toLowerCase() === cleanQuery.toLowerCase())
+          for (const it of exact ? [exact] : items) {
+            if (it?.id && !itemIds.includes(it.id)) itemIds.push(it.id)
+          }
+        }
+
+        if (!itemIds.length && cleanTitle) {
+          const qs = new URLSearchParams({ q: cleanTitle, limit: '5' })
+          const found = await callBackendJson(`/api/pan-workbench/library?${qs.toString()}`, 'GET')
+          for (const it of Array.isArray(found?.items) ? found.items : []) {
+            if (it?.id && !itemIds.includes(it.id)) itemIds.push(it.id)
+          }
+        }
+
+        if (!itemIds.length && args.latest === true) {
+          const latestRes = await callBackendJson('/api/pan-workbench/library?limit=1', 'GET')
+          if (latestRes?.items?.[0]?.id) itemIds.push(latestRes.items[0].id)
+        }
+
+        if (!itemIds.length) {
+          return {
+            ok: false,
+            code: 'NO_ITEMS_TO_PUSH',
+            target: safeTarget,
+            message: '未找到待推送的资料条目，请提供 libraryItemIds、query、shareUrl 或设置 latest: true。',
+          }
+        }
+
+        if (itemIds.length === 1) {
+          const pushRes = await callBackendJson(`/api/pan-workbench/library/${encodeURIComponent(itemIds[0])}/push`, 'POST', {
+            targetId: target.id,
+          })
+          return {
+            ok: Boolean(pushRes?.ok),
+            written: Boolean(pushRes?.ok),
+            target: safeTarget,
+            totalItems: 1,
+            succeededCount: pushRes?.ok ? 1 : 0,
+            failedCount: pushRes?.ok ? 0 : 1,
+            autoIndexedItems,
+            result: pushRes,
+            message: pushRes?.message || (pushRes?.ok ? `已推送至「${safeTarget.name}」` : `推送至「${safeTarget.name}」失败`),
+          }
+        }
+
+        const batchRes = await callBackendJson('/api/pan-workbench/library/batch-push', 'POST', {
+          itemIds,
+          targetId: target.id,
+        })
+        return {
+          ok: Boolean(batchRes?.ok),
+          written: Boolean(batchRes?.ok),
+          target: safeTarget,
+          totalItems: batchRes?.total || itemIds.length,
+          succeededCount: Number(batchRes?.succeeded || 0),
+          failedCount: Number(batchRes?.failed || 0),
+          autoIndexedItems,
+          result: batchRes,
+          message: batchRes?.message || '',
+        }
+      },
+    },
+    {
+      name: 'pan_inspect_share_tree',
+      description: '免登录钻取任意网盘分享链接内部目录树（夸克/百度/UC/阿里/迅雷），返回文件列表、子目录作品名清单 (subItems)、总大小及是否 ≥ 10GB 大合集标识。',
+      parameters: {
+        type: 'object',
+        properties: {
+          shareUrl: { type: 'string', description: '待钻取的网盘分享链接' },
+          passcode: { type: 'string', description: '提取码（可选）' },
+          provider: { type: 'string', description: '可选网盘类型' },
+          dirId: { type: 'string', description: '可选子目录 ID' },
+          dirPath: { type: 'string', description: '可选子目录路径' },
+          keyword: { type: 'string', description: '可选筛选关键词' },
+        },
+        additionalProperties: true,
+      },
+      async execute(args = {}) {
+        const cleanUrl = String(args.shareUrl || args.url || '').trim()
+        if (!cleanUrl) return { ok: false, code: 'INVALID_SHARE_URL', message: '请提供待钻取的网盘分享链接 shareUrl' }
+        const res = await callBackendJson('/api/pan-workbench/discover/inspect-share', 'POST', {
+          shareUrl: cleanUrl,
+          passcode: String(args.passcode || args.pwd || '').trim(),
+          provider: String(args.provider || '').trim(),
+          dirId: args.dirId ?? '',
+          dirPath: args.dirPath ?? '',
+          keyword: String(args.keyword || '').trim(),
+        })
+        const items = Array.isArray(res?.items) ? res.items : []
+        const totalSizeBytes = Number(
+          res?.totalSizeBytes || items.reduce((acc, it) => acc + Math.max(0, Number(it?.sizeBytes || it?.size || 0)), 0),
+        )
+        const subItems = [...new Set(items.map((it) => String(it?.name || '').trim()).filter(Boolean))].slice(0, 40)
+        return {
+          ...res,
+          totalSizeBytes,
+          isLargeCollection: totalSizeBytes >= 10 * 1024 * 1024 * 1024,
+          subItems,
+        }
+      },
+    },
+    {
+      name: 'pan_manage_sources',
+      description: '管理已配置的聚合搜索源（158 / Pan-Relay / 禾杨智绘聚合搜盘等）：支持 action="list" 列出（脱敏）、"toggle" 启停、"test" 一键测通。',
+      parameters: {
+        type: 'object',
+        properties: {
+          action: { type: 'string', description: 'list（默认）| toggle | test' },
+          sourceId: { type: 'string', description: '搜索源 ID' },
+          sourceName: { type: 'string', description: '搜索源名称关键词模糊匹配' },
+          enabled: { type: 'boolean', description: 'toggle 时的目标状态' },
+          keyword: { type: 'string', description: 'test 时的可选测试词' },
+        },
+        additionalProperties: true,
+      },
+      async execute(args = {}) {
+        const action = String(args.action || 'list').trim().toLowerCase()
+        const listRes = await callBackendJson('/api/pan-workbench/sources', 'GET')
+        const rawSources = Array.isArray(listRes?.sources) ? listRes.sources : []
+        const sanitize = (s) => ({
+          id: String(s?.id || ''),
+          name: String(s?.name || ''),
+          type: String(s?.type || ''),
+          baseUrl: String(s?.baseUrl || ''),
+          enabled: s?.enabled !== false,
+          priority: Number(s?.priority || 10),
+          hasApiKey: Boolean(s?.hasApiKey),
+          hasCookie: Boolean(s?.hasCookie),
+          lastStatus: String(s?.lastStatus || 'unknown'),
+        })
+        const findOne = () => {
+          const sid = String(args.sourceId || '').trim()
+          if (sid) return rawSources.find((s) => s.id === sid) || null
+          const sn = String(args.sourceName || args.name || '').trim().toLowerCase()
+          if (!sn) return null
+          return (
+            rawSources.find((s) => String(s.name || '').toLowerCase() === sn) ||
+            rawSources.find((s) => `${s.name} ${s.baseUrl} ${s.type}`.toLowerCase().includes(sn)) ||
+            null
+          )
+        }
+        if (action === 'list') {
+          const sources = rawSources.map(sanitize)
+          return { ok: true, action: 'list', total: sources.length, enabledCount: sources.filter((s) => s.enabled).length, sources }
+        }
+        if (action === 'toggle') {
+          const hit = findOne()
+          if (!hit) return { ok: false, code: 'SOURCE_NOT_FOUND', message: '未找到匹配的聚合搜索源', sources: rawSources.map(sanitize) }
+          const nextEnabled = args.enabled !== undefined ? Boolean(args.enabled) : !hit.enabled
+          const upd = await callBackendJson(`/api/pan-workbench/sources/${encodeURIComponent(hit.id)}`, 'PATCH', { enabled: nextEnabled })
+          return {
+            ok: Boolean(upd?.ok),
+            action: 'toggle',
+            source: upd?.source ? sanitize(upd.source) : sanitize({ ...hit, enabled: nextEnabled }),
+          }
+        }
+        if (action === 'test') {
+          const hit = findOne()
+          if (hit) {
+            const tr = await callBackendJson(`/api/pan-workbench/sources/${encodeURIComponent(hit.id)}/test`, 'POST', { keyword: String(args.keyword || '').trim() })
+            return { ok: Boolean(tr?.ok), action: 'test', source: sanitize(hit), result: tr }
+          }
+          const enabledSources = rawSources.filter((s) => s.enabled !== false)
+          const results = []
+          for (const s of enabledSources) {
+            const tr = await callBackendJson(`/api/pan-workbench/sources/${encodeURIComponent(s.id)}/test`, 'POST', { keyword: String(args.keyword || '').trim() })
+            results.push({ source: sanitize(s), ok: Boolean(tr?.ok), latencyMs: Number(tr?.latencyMs || 0), message: tr?.message || '' })
+          }
+          const passedCount = results.filter((r) => r.ok).length
+          return { ok: passedCount > 0 || results.length === 0, action: 'test', testedCount: results.length, passedCount, results }
+        }
+        return { ok: false, code: 'INVALID_ACTION', message: 'action 仅支持 list | toggle | test' }
+      },
+    },
+    {
+      name: 'pan_get_bridge_policy',
+      description: '查看智能跨盘双模缓存策略（smart | staged_disk | zero_disk）、阈值 bridgeDiskThresholdGb（默认 50GB）与实时磁盘剩余空间。',
+      parameters: { type: 'object', properties: {}, additionalProperties: true },
+      async execute() {
+        return callBackendJson('/api/pan-workbench/settings/bridge', 'GET')
+      },
+    },
+    {
+      name: 'pan_update_bridge_policy',
+      description: '修改并持久化智能跨盘双模缓存策略（smart | staged_disk | zero_disk）、阈值 bridgeDiskThresholdGb（1~500 GB）与安全临时缓存目录。',
+      parameters: {
+        type: 'object',
+        properties: {
+          bridgeCacheMode: { type: 'string', description: 'smart | staged_disk | zero_disk' },
+          bridgeDiskThresholdGb: { type: 'number', description: '整包暂存上限阈值 GB（1~500，默认 50）' },
+          bridgeTempDir: { type: 'string', description: '可选自定义临时缓存目录（空串恢复默认）' },
+        },
+        additionalProperties: true,
+      },
+      async execute(args = {}) {
+        const patch = {}
+        if (args.bridgeCacheMode !== undefined) patch.bridgeCacheMode = args.bridgeCacheMode
+        if (args.bridgeDiskThresholdGb !== undefined) patch.bridgeDiskThresholdGb = Number(args.bridgeDiskThresholdGb)
+        if (args.bridgeTempDir !== undefined) patch.bridgeTempDir = String(args.bridgeTempDir)
+        return callBackendJson('/api/pan-workbench/settings/bridge', 'PUT', patch)
+      },
+    },
+    {
+      name: 'pan_get_folder_sizes',
+      description: '异步统计指定网盘账号文件夹（或当前目录全部子文件夹）的真实大小与文件数，自动筛选 ≥ 10GB 高收益大合集。',
+      parameters: {
+        type: 'object',
+        properties: {
+          accountId: { type: 'string', description: '目标网盘账号 ID' },
+          dirId: { type: 'string', description: '可选目录 ID' },
+          dirPath: { type: 'string', description: '可选目录路径（默认 /）' },
+          folders: {
+            type: 'array',
+            items: {
+              type: 'object',
+              properties: {
+                id: { type: 'string' },
+                fid: { type: 'string' },
+                path: { type: 'string' },
+                name: { type: 'string' },
+              },
+              additionalProperties: true,
+            },
+            description: '可选指定文件夹列表',
+          },
+          deep: { type: 'boolean', description: '是否深度递归统计（默认 false）' },
+          minLargeGb: { type: 'number', description: '高收益大合集判定阈值 GB（默认 10）' },
+        },
+        additionalProperties: true,
+      },
+      async execute(args = {}) {
+        const aid = String(args.accountId || '').trim()
+        if (!aid) return { ok: false, code: 'ACCOUNT_ID_REQUIRED', message: '请提供目标网盘账号 ID (accountId)' }
+        let folders = Array.isArray(args.folders) ? args.folders : []
+        if (!folders.length) {
+          const qs = new URLSearchParams({ accountId: aid })
+          if (args.dirId) qs.set('dirId', String(args.dirId))
+          if (args.dirPath) qs.set('dirPath', String(args.dirPath))
+          const listed = await callBackendJson(`/api/pan-workbench/files/list?${qs.toString()}`, 'GET')
+          if (!listed?.ok) return listed
+          folders = (listed.items || [])
+            .filter((it) => it?.isDir && !it?.systemProtected)
+            .map((it) => ({ id: String(it.id || it.fid || ''), path: String(it.path || ''), name: String(it.name || '') }))
+        }
+        const res = await callBackendJson('/api/pan-workbench/files/folder-sizes', 'POST', { accountId: aid, folders, deep: Boolean(args.deep) })
+        const minBytes = Math.max(0.1, Number(args.minLargeGb || 10)) * 1024 * 1024 * 1024
+        const nameByKey = new Map(folders.map((f) => [String(f.id || f.fid || f.path || '').trim(), String(f.name || '').trim()]))
+        const rawResults = res?.results
+        const resultList = Array.isArray(rawResults)
+          ? rawResults
+          : rawResults && typeof rawResults === 'object'
+            ? Object.entries(rawResults).map(([k, v]) => ({
+                ...(v && typeof v === 'object' ? v : {}),
+                key: k,
+                name: String(v?.name || nameByKey.get(k) || nameByKey.get(String(v?.id || '')) || k),
+              }))
+            : []
+        const largeCollections = resultList.filter((r) => Number(r?.sizeBytes ?? r?.totalBytes ?? 0) >= minBytes)
+        return { ...res, items: resultList, largeCollectionCount: largeCollections.length, largeCollections }
+      },
+    },
+    {
+      name: 'pan_probe_pool_accounts',
+      description: '一键探活指定账号、指定网盘或全部 7 盘商业号池，实时汇报在线数、异常数与剩余空间。',
+      parameters: {
+        type: 'object',
+        properties: {
+          accountId: { type: 'string', description: '可选：仅探活指定账号 ID' },
+          provider: { type: 'string', description: '可选：仅探活指定网盘' },
+        },
+        additionalProperties: true,
+      },
+      async execute(args = {}) {
+        const aid = String(args.accountId || '').trim()
+        if (aid) {
+          return callBackendJson(`/api/pan-workbench/pool/accounts/${encodeURIComponent(aid)}/probe`, 'POST', {})
+        }
+        return callBackendJson('/api/pan-workbench/pool/probe-all', 'POST', { provider: String(args.provider || '').trim() })
+      },
+    },
+    {
+      name: 'pan_list_tasks',
+      description: '查询本地直传、跨盘转存、批量下载等后台任务队列与实时进度。',
+      parameters: {
+        type: 'object',
+        properties: {
+          status: { type: 'string', description: '可选状态过滤：running|queued|completed|failed' },
+          limit: { type: 'number', description: '返回条数上限（默认 30）' },
+        },
+        additionalProperties: true,
+      },
+      async execute(args = {}) {
+        const qs = new URLSearchParams()
+        if (args.status) qs.set('status', String(args.status))
+        if (args.limit) qs.set('limit', String(args.limit))
+        return callBackendJson(`/api/pan-workbench/tasks${qs.toString() ? `?${qs.toString()}` : ''}`, 'GET')
+      },
+    },
+    {
+      name: 'pan_retry_failed_task',
+      description: '查看失败/部分成功的任务并一键触发「仅补同步/补传失败盘」增量补跑，结果自动合并回原资料库条目。',
+      parameters: {
+        type: 'object',
+        properties: {
+          taskId: { type: 'string', description: '任务 ID；留空返回可补跑失败任务清单' },
+          providers: { type: 'array', items: { type: 'string' }, description: '可选显式指定补跑网盘数组' },
+          autoLatest: { type: 'boolean', description: '未传 taskId 时设为 true 自动补跑最近一条失败任务' },
+        },
+        additionalProperties: true,
+      },
+      async execute(args = {}) {
+        let tid = String(args.taskId || '').trim()
+        if (!tid) {
+          const listRes = await callBackendJson('/api/pan-workbench/tasks?limit=50', 'GET')
+          const retryable = (Array.isArray(listRes?.tasks) ? listRes.tasks : []).filter(
+            (t) => ['local_ingest', 'batch_relay'].includes(t.type) && (t.status === 'failed' || Boolean(t?.result?.partial)),
+          )
+          if (args.autoLatest === true && retryable[0]?.id) {
+            tid = retryable[0].id
+          } else {
+            return { ok: true, mode: 'list_retryable', count: retryable.length, tasks: retryable }
+          }
+        }
+        return callBackendJson(`/api/pan-workbench/tasks/${encodeURIComponent(tid)}/retry-failed`, 'POST', {
+          providers: Array.isArray(args.providers) ? args.providers : [],
+        })
+      },
+    },
+    {
+      name: 'pan_update_library_item',
+      description: '修改 03 资料库条目的标题、分类、简介、标签、别名/内层子作品索引 (aliases/subItems)，或执行清理失效死链条目 (action="cleanup_dead")。',
+      parameters: {
+        type: 'object',
+        properties: {
+          action: { type: 'string', description: 'update（默认）| cleanup_dead' },
+          itemId: { type: 'string', description: '资料库条目 ID' },
+          title: { type: 'string', description: '新标题' },
+          category: { type: 'string', description: '新分类' },
+          summary: { type: 'string', description: '新简介' },
+          tags: { type: 'array', items: { type: 'string' }, description: '标签数组' },
+          aliases: { type: 'array', items: { type: 'string' }, description: '搜索别名数组' },
+          subItems: { type: 'array', items: { type: 'string' }, description: '内层子作品索引数组（自动并入 aliases）' },
+          cleanupMode: { type: 'string', description: 'delete_dead_items | prune_dead_links' },
+          itemIds: { type: 'array', items: { type: 'string' }, description: 'cleanup_dead 时可选限定条目 ID 列表' },
+        },
+        additionalProperties: true,
+      },
+      async execute(args = {}) {
+        const action = String(args.action || 'update').trim().toLowerCase()
+        if (action === 'cleanup_dead') {
+          return callBackendJson('/api/pan-workbench/library/cleanup-dead', 'POST', {
+            mode: args.cleanupMode || 'delete_dead_items',
+            itemIds: Array.isArray(args.itemIds) ? args.itemIds : [],
+          })
+        }
+        const id = String(args.itemId || args.id || '').trim()
+        if (!id) return { ok: false, code: 'ITEM_ID_REQUIRED', message: '请提供资料条目 ID (itemId)' }
+        const patch = {}
+        if (args.title !== undefined) patch.title = String(args.title)
+        if (args.category !== undefined) patch.category = String(args.category)
+        if (args.summary !== undefined) patch.summary = String(args.summary)
+        if (Array.isArray(args.tags)) patch.tags = args.tags
+        if (Array.isArray(args.subItems)) {
+          patch.subItems = [...new Set(args.subItems.map(String).filter(Boolean))].slice(0, 500)
+        }
+        if (Array.isArray(args.aliases) || Array.isArray(args.subItems)) {
+          const existing = await callBackendJson(`/api/pan-workbench/library/${encodeURIComponent(id)}`, 'GET').catch(() => ({}))
+          const baseAliases = !Array.isArray(args.aliases) && Array.isArray(existing?.item?.aliases) ? existing.item.aliases : []
+          patch.aliases = [...new Set([...baseAliases, ...(args.aliases || []), ...(args.subItems || [])].map(String).filter(Boolean))]
+        }
+        return callBackendJson(`/api/pan-workbench/library/${encodeURIComponent(id)}`, 'PATCH', patch)
+      },
+    },
+    {
+      name: 'pan_list_cloud_files',
+      description: '在线浏览指定商业号池网盘账号的云端目录文件列表。',
+      parameters: {
+        type: 'object',
+        properties: {
+          accountId: { type: 'string', description: '目标网盘账号 ID' },
+          dirId: { type: 'string', description: '可选目录 ID' },
+          dirPath: { type: 'string', description: '可选目录路径（默认 /）' },
+          page: { type: 'number', description: '页码（默认 1）' },
+          size: { type: 'number', description: '每页条数（默认 50）' },
+        },
+        additionalProperties: true,
+      },
+      async execute(args = {}) {
+        const aid = String(args.accountId || '').trim()
+        if (!aid) return { ok: false, code: 'ACCOUNT_ID_REQUIRED', message: '请提供账号 ID (accountId)' }
+        const qs = new URLSearchParams({ accountId: aid, page: String(args.page || 1), size: String(args.size || 50) })
+        if (args.dirId) qs.set('dirId', String(args.dirId))
+        if (args.dirPath) qs.set('dirPath', String(args.dirPath))
+        return callBackendJson(`/api/pan-workbench/files/list?${qs.toString()}`, 'GET')
+      },
+    },
+    {
+      name: 'pan_share_cloud_files',
+      description: '将指定网盘账号中已有历史文件或目录一键生成分享链接并收录进 03 资料库（可选自动推送至聚合站）。',
+      parameters: {
+        type: 'object',
+        properties: {
+          accountId: { type: 'string', description: '目标网盘账号 ID' },
+          items: {
+            type: 'array',
+            items: {
+              type: 'object',
+              properties: {
+                id: { type: 'string' },
+                fid: { type: 'string' },
+                name: { type: 'string' },
+                path: { type: 'string' },
+                isDir: { type: 'boolean' },
+              },
+              additionalProperties: true,
+            },
+            description: '待建链的文件或文件夹条目数组',
+          },
+          mode: { type: 'string', description: 'each（默认）| bundle' },
+          title: { type: 'string', description: '资料库收录标题' },
+          passcode: { type: 'string', description: '可选提取码' },
+          autoIndex: { type: 'boolean', description: '是否自动收录进资料库（默认 true）' },
+          autoPush: { type: 'boolean', description: '入库后是否自动推送至聚合搜盘站（默认 false）' },
+        },
+        additionalProperties: true,
+      },
+      async execute(args = {}) {
+        return callBackendJson('/api/pan-workbench/files/share-and-index', 'POST', {
+          accountId: String(args.accountId || '').trim(),
+          items: Array.isArray(args.items) ? args.items : [],
+          mode: args.mode === 'bundle' ? 'bundle' : 'each',
+          title: String(args.title || '').trim(),
+          passcode: String(args.passcode || '').trim(),
+          autoIndex: args.autoIndex !== false,
+          autoPush: Boolean(args.autoPush),
+        })
+      },
+    },
+    {
+      name: 'pan_auto_monetize_pipeline',
+      description:
+        '【旗舰一键全自动变现流水线】一条龙串联 5 大核心节点：多源搜盘+私有库优先+测活选优 → 智能双模跨盘转存换链并收录 03 资料库 → 自动推送至聚合网页（如「禾杨智绘 · 聚合搜盘」）→ 自动生成多平台推广文案 → 返回完整结构化战报回执。',
+      parameters: {
+        type: 'object',
+        properties: {
+          query: { type: 'string', description: '资源搜索关键词' },
+          targetProviders: { type: 'array', items: { type: 'string' }, description: '目标分发网盘列表，留空自动选用全部在线主盘' },
+          category: { type: 'string', description: '可选品类过滤' },
+          customTitle: { type: 'string', description: '可选自定义发布标题' },
+          pushToSite: { type: 'boolean', description: '是否自动推送上线至聚合网页（默认 true）' },
+          targetSiteName: { type: 'string', description: '可选目标外部推送站名称或域名' },
+          promoPlatforms: { type: 'array', items: { type: 'string' }, description: '推广文案平台数组，默认 ["xiaohongshu","qq_group","community"]' },
+          checkLinks: { type: 'boolean', description: '是否对候选外部链接测活选优（默认 true）' },
+          autoSelectBest: { type: 'boolean', description: '是否自动按存活度择优选链（默认 true）' },
+        },
+        additionalProperties: true,
+      },
+      async execute(args = {}) {
+        const query = String(args.query || '').trim()
+        if (!query) return { ok: false, code: 'QUERY_REQUIRED', message: '请提供搜索关键词 query' }
+        const wantPush = args.pushToSite !== false
+        const wantCheck = args.checkLinks !== false
+        const promoPlatforms =
+          Array.isArray(args.promoPlatforms) && args.promoPlatforms.length > 0
+            ? args.promoPlatforms.map(String)
+            : ['xiaohongshu', 'qq_group', 'community']
+
+        let targetProviders = Array.isArray(args.targetProviders) ? args.targetProviders.map((p) => String(p).toLowerCase()).filter(Boolean) : []
+        if (!targetProviders.length) {
+          const ov = await callBackendJson('/api/pan-workbench/pool/overview', 'GET').catch(() => ({}))
+          targetProviders = [
+            ...new Set(
+              (Array.isArray(ov?.accounts) ? ov.accounts : [])
+                .filter((a) => a && a.enabled !== false && a.hasCredential && a.provider !== 'google_drive' && a.status !== 'circuit_open')
+                .map((a) => String(a.provider).toLowerCase()),
+            ),
+          ]
+        }
+        if (!targetProviders.length) targetProviders = ['quark', 'baidu']
+
+        const libSearch = await callBackendJson(`/api/pan-workbench/library?q=${encodeURIComponent(query)}&limit=10`, 'GET').catch(() => ({}))
+        const bestPrivate = (Array.isArray(libSearch?.items) ? libSearch.items : []).find(
+          (it) => (it.links || []).some((l) => l.shareUrl && l.status !== 'dead' && !l.isVoid),
+        )
+        const disc = await callBackendJson('/api/pan-workbench/discover/search', 'POST', {
+          query,
+          category: args.category || 'all',
+          checkLinks: wantCheck,
+          limit: 20,
+        })
+        const candidates = (Array.isArray(disc?.items) ? disc.items : []).filter((it) => it?.shareUrl || it?.url)
+        const aliveList = candidates.filter((it) => it.alive !== false && it.checkStatus !== 'dead')
+
+        let selectedSource = null
+        let libraryItem = null
+        let missingTargets = [...targetProviders]
+        if (bestPrivate) {
+          const healthy = (bestPrivate.links || []).filter((l) => l.shareUrl && l.status !== 'dead' && !l.isVoid)
+          const covered = new Set(healthy.map((l) => String(l.provider || '').toLowerCase()))
+          missingTargets = targetProviders.filter((p) => !covered.has(p))
+          libraryItem = bestPrivate
+          selectedSource = {
+            title: bestPrivate.title,
+            shareUrl: healthy[0]?.shareUrl || '',
+            passcode: healthy[0]?.passcode || '',
+            provider: healthy[0]?.provider || '',
+            fromLibrary: true,
+          }
+        } else if (aliveList.length > 0) {
+          const top = aliveList.find((c) => c.alive === true || c.checkStatus === 'alive') || aliveList[0]
+          selectedSource = {
+            title: String(top.title || query),
+            shareUrl: String(top.shareUrl || top.url),
+            passcode: String(top.passcode || top.pwd || ''),
+            provider: String(top.provider || ''),
+            fromLibrary: false,
+          }
+        }
+
+        if (!selectedSource?.shareUrl) {
+          return {
+            ok: false,
+            query,
+            steps: { searchAndSelect: { status: 'failed', matchedCount: candidates.length } },
+            message: `未找到「${query}」的可用存活资源`,
+          }
+        }
+
+        const resolvedTitle = String(args.customTitle || selectedSource.title || query).trim()
+        let subItems = []
+        const inspectRes = await callBackendJson('/api/pan-workbench/discover/inspect-share', 'POST', {
+          shareUrl: selectedSource.shareUrl,
+          passcode: selectedSource.passcode || '',
+        }).catch(() => ({}))
+        if (inspectRes?.ok && Array.isArray(inspectRes.items)) {
+          subItems = [...new Set(inspectRes.items.map((it) => String(it?.name || '').trim()).filter(Boolean))].slice(0, 30)
+        }
+
+        let relayStep = { status: 'reused', libraryItemId: libraryItem?.id || '' }
+        if (!libraryItem || missingTargets.length > 0) {
+          const relayRes = await callBackendJson('/api/pan-workbench/discover/relay', 'POST', {
+            items: [{ title: resolvedTitle, shareUrl: selectedSource.shareUrl, passcode: selectedSource.passcode || '' }],
+            targetProviders: missingTargets,
+            saveToLibrary: true,
+            mergeIntoLibraryItemId: libraryItem?.id || '',
+          })
+          const firstRes = Array.isArray(relayRes?.results) ? relayRes.results[0] : relayRes
+          const itemId = firstRes?.libraryItem?.id || firstRes?.libraryItemId || libraryItem?.id || ''
+          if (itemId) {
+            if (subItems.length > 0 || args.customTitle) {
+              await callBackendJson(`/api/pan-workbench/library/${encodeURIComponent(itemId)}`, 'PATCH', {
+                ...(args.customTitle ? { title: resolvedTitle } : {}),
+                ...(subItems.length > 0 ? { aliases: subItems, subItems } : {}),
+              }).catch(() => ({}))
+            }
+            const refreshed = await callBackendJson(`/api/pan-workbench/library/${encodeURIComponent(itemId)}`, 'GET').catch(() => ({}))
+            libraryItem = refreshed?.item || firstRes?.libraryItem || libraryItem
+            relayStep = { status: relayRes?.partial ? 'partial' : 'succeeded', libraryItemId: itemId, links: relayRes?.links || [] }
+          } else {
+            return {
+              ok: false,
+              query,
+              selectedSource,
+              steps: { searchAndSelect: { status: 'succeeded' }, relayAndIndex: { status: 'failed', error: relayRes?.message || '' } },
+              message: `跨盘转存失败：${relayRes?.message || '请检查号池登录状态'}`,
+            }
+          }
+        }
+
+        let sitePush = null
+        let pushStep = { status: 'skipped' }
+        if (wantPush && libraryItem?.id) {
+          const ptRes = await callBackendJson('/api/pan-workbench/push-targets', 'GET').catch(() => ({}))
+          const allTargets = Array.isArray(ptRes?.targets) ? ptRes.targets : []
+          let matched = matchDshPushTarget(allTargets, { targetName: args.targetSiteName || '禾杨智绘 · 聚合搜盘' })
+          if ((!matched.target || matched.disabled) && !args.targetSiteName) {
+            matched = matchDshPushTarget(allTargets, {})
+          }
+          if (matched.target && !matched.disabled) {
+            const pr = await callBackendJson(`/api/pan-workbench/library/${encodeURIComponent(libraryItem.id)}/push`, 'POST', { targetId: matched.target.id })
+            sitePush = { ok: Boolean(pr?.ok), target: sanitizeDshPushTarget(matched.target), result: pr }
+            pushStep = { status: pr?.ok ? 'succeeded' : 'failed', target: sitePush.target, message: pr?.message || '' }
+          } else {
+            pushStep = { status: 'skipped', reason: matched.reason || '未配置外部推送站' }
+          }
+        }
+
+        const promos = []
+        for (const plat of promoPlatforms) {
+          const pr =
+            plat === 'community'
+              ? await callBackendJson('/api/pan-workbench/library/promo-copy', 'POST', { itemIds: [libraryItem.id], style: 'community' })
+              : await callBackendJson('/api/pan-workbench/promo/render', 'POST', { platform: plat, itemIds: [libraryItem.id] })
+          const text = String(pr?.text || '').trim()
+          if (text) promos.push({ platform: plat, text })
+        }
+
+        return {
+          ok: true,
+          query,
+          title: libraryItem?.title || resolvedTitle,
+          selectedSource,
+          libraryItemId: libraryItem?.id || '',
+          newLinks: libraryItem?.links || [],
+          subItems,
+          sitePush,
+          promos,
+          steps: {
+            searchAndSelect: { status: 'succeeded', matchedCount: candidates.length },
+            relayAndIndex: relayStep,
+            pushToSite: pushStep,
+            generatePromo: { status: promos.length > 0 ? 'succeeded' : 'failed', count: promos.length },
+          },
+        }
       },
     },
     {

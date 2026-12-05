@@ -409,6 +409,90 @@ export class BaiduPanHttpProvider extends BaseNetdiskProvider {
     };
   }
 
+  /** 百度原生递归全盘搜索：GET /api/search?recursion=1 */
+  async searchFiles({ query = '', dirPath = '/', dir = '', page = 1, limit = 100 } = {}) {
+    if (!this.hasCredential()) return unconfiguredResult('baidu');
+    const keyword = String(query || '').trim();
+    if (!keyword) {
+      return { ok: true, code: 'OK', mode: 'live_http', provider: 'baidu', query: '', files: [], total: 0 };
+    }
+    const rawDir = String(dirPath || dir || '/').trim() || '/';
+    const cleanDir = rawDir === '/' ? '/' : `/${rawDir.replace(/^\/+|\/+$/g, '')}`;
+    const safeLimit = Math.max(1, Math.min(200, Number(limit || 100)));
+    const res = await this._requestJson('GET', '/api/search', {
+      query: {
+        recursion: 1,
+        key: keyword,
+        dir: cleanDir,
+        page: Math.max(1, Number(page || 1)),
+        num: safeLimit,
+      },
+    });
+    if (!res.ok) return res;
+    const list = Array.isArray(res.data?.list) ? res.data.list : [];
+    const files = list.map((f) => ({
+      fs_id: f.fs_id,
+      fid: String(f.fs_id || f.path || ''),
+      path: String(f.path || ''),
+      file_name: String(f.server_filename || ''),
+      server_filename: String(f.server_filename || ''),
+      dir: Number(f.isdir || 0) === 1,
+      isdir: Number(f.isdir || 0) === 1,
+      size: Number(f.size || 0),
+      updated_at: Number(f.server_mtime || f.local_mtime || 0),
+    }));
+    return {
+      ok: true,
+      code: 'OK',
+      mode: 'live_http',
+      provider: 'baidu',
+      dir: cleanDir,
+      query: keyword,
+      files,
+      total: Number(res.data?.has_more ? files.length : files.length),
+    };
+  }
+
+  /** 百度快车道：调用 /api/listall?recursion=1 单次分页快速拉取目录扁平后代列表（供文件夹体积统计加速） */
+  async listAllRecursive({ dir = '/', limit = 1000, start = 0, order = 'time', desc = 1 } = {}) {
+    if (!this.hasCredential()) return unconfiguredResult('baidu');
+    const cleanDir = `/${String(dir || '/').replace(/^\/+|\/+$/g, '')}`;
+    const safeLimit = Math.max(1, Math.min(1000, Number(limit || 1000)));
+    const safeStart = Math.max(0, Number(start || 0));
+    const res = await this._requestJson('GET', '/api/listall', {
+      query: {
+        path: cleanDir,
+        recursion: 1,
+        limit: safeLimit,
+        start: safeStart,
+        order,
+        desc: Number(desc ? 1 : 0),
+      },
+    });
+    if (!res.ok) return res;
+    const files = Array.isArray(res.data?.list) ? res.data.list : [];
+    const hasMore = Boolean(Number(res.data?.has_more || 0));
+    const cursor = Number(res.data?.cursor ?? safeStart + files.length);
+    return {
+      ok: true,
+      code: 'OK',
+      mode: 'live_http',
+      provider: 'baidu',
+      dir: cleanDir,
+      has_more: hasMore,
+      cursor: Number.isFinite(cursor) ? cursor : safeStart + files.length,
+      files: files.map((f) => ({
+        fs_id: f.fs_id,
+        fid: String(f.fs_id || f.path || ''),
+        path: String(f.path || ''),
+        file_name: String(f.server_filename || ''),
+        dir: Number(f.isdir || 0) === 1,
+        isdir: Number(f.isdir || 0) === 1,
+        size: Number(f.size || 0),
+      })),
+    };
+  }
+
   async ensureDir({ dir = '/HeyangPan_Archive', dirName = '' } = {}) {
     if (!this.hasCredential()) return unconfiguredResult('baidu');
     const rawDir = String(dirName || dir || '/HeyangPan_Archive').trim();

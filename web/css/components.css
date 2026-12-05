@@ -1689,11 +1689,213 @@ tr.acc-just-added td {
   display: flex;
   align-items: center;
   gap: 6px;
-  min-width: 200px;
+  min-width: 260px;
+  flex: 0 1 320px;
   position: relative;
 }
-.files-search .ico { position: absolute; left: 10px; color: var(--text-3); pointer-events: none; }
-.files-search .input { height: 32px; padding-left: 32px; font-size: 12.5px; }
+.files-search > .ico { position: absolute; left: 10px; color: var(--text-3); pointer-events: none; }
+.files-search .input { height: 32px; padding-left: 32px; padding-right: 30px; font-size: 12.5px; }
+.files-search .input::-webkit-search-cancel-button { -webkit-appearance: none; appearance: none; }
+.files-search-clear {
+  position: absolute;
+  right: 5px;
+  top: 50%;
+  transform: translateY(-50%);
+  width: 22px;
+  height: 22px;
+  border-radius: var(--radius-sm);
+  display: inline-grid;
+  place-items: center;
+  color: var(--text-3);
+  transition: color var(--dur-fast), background var(--dur-fast);
+}
+.files-search-clear:hover { color: var(--text); background: var(--surface-hover); }
+.files-search-clear[hidden] { display: none; }
+.files-search-clear .ico { width: 13px; height: 13px; }
+
+.files-search-banner-host[hidden] { display: none; }
+.files-search-banner {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+  padding: 9px 16px;
+  border-bottom: 1px solid var(--line);
+  background: color-mix(in srgb, var(--accent-soft) 72%, var(--surface-2));
+  color: var(--text);
+  font-size: 12.5px;
+}
+.files-search-banner.is-error {
+  background: color-mix(in srgb, var(--warn-soft) 85%, var(--surface-2));
+}
+.fsb-main {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+  flex: 1;
+  flex-wrap: wrap;
+}
+.fsb-ico {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  color: var(--accent);
+  flex: none;
+}
+.files-search-banner.is-error .fsb-ico { color: var(--warn); }
+.fsb-ico.is-spinning .ico { animation: spin 1s linear infinite; }
+.fsb-text {
+  font-weight: 600;
+  color: var(--text);
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+.fsb-strategy {
+  display: inline-flex;
+  align-items: center;
+  height: 20px;
+  padding: 0 7px;
+  border-radius: var(--radius-pill);
+  border: 1px solid color-mix(in srgb, var(--accent) 32%, var(--line));
+  background: var(--surface-2);
+  color: var(--accent);
+  font-size: 11px;
+  font-weight: 600;
+  font-family: var(--font-mono);
+  white-space: nowrap;
+}
+.fsb-actions {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex: none;
+}
+
+.files-item-cell { min-width: 0; }
+.files-name-col {
+  min-width: 0;
+  flex: 1;
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+}
+.files-name-line {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+}
+.files-path-crumb {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  max-width: 100%;
+  width: fit-content;
+  padding: 1px 7px 1px 5px;
+  border-radius: var(--radius-sm);
+  border: 1px solid color-mix(in srgb, var(--line) 85%, transparent);
+  background: var(--surface-2);
+  color: var(--text-3);
+  font-size: 11px;
+  line-height: 1.45;
+  font-family: var(--font-mono);
+}
+.files-path-ico {
+  display: inline-flex;
+  align-items: center;
+  color: var(--accent);
+  opacity: .85;
+  flex: none;
+}
+.files-path-ico .ico { width: 11px; height: 11px; }
+.files-path-text {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  min-width: 0;
+}
+.files-hit-mark {
+  background: color-mix(in srgb, var(--accent) 22%, transparent);
+  color: var(--accent);
+  border-radius: 3px;
+  padding: 0 2px;
+  font-weight: 700;
+}
+
+/* 03 资料库 · 内层命中高亮徽章 + 批量刷新全库内层索引弹窗 */
+.lib-sub-match-badge {
+  max-width: 100%;
+  overflow: hidden;
+  border: 1px solid color-mix(in srgb, var(--accent) 36%, transparent);
+}
+.lib-sub-match-badge .ico { width: 12px; height: 12px; flex: none; }
+.lib-sub-match-text {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  min-width: 0;
+}
+.lib-rai-stats {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+.lib-rai-check {
+  display: flex;
+  align-items: flex-start;
+  gap: 10px;
+  padding: 11px 13px;
+  border-radius: var(--radius);
+  border: 1px solid var(--line);
+  background: var(--surface-2);
+  cursor: pointer;
+  transition: border-color var(--dur-fast), background var(--dur-fast);
+}
+.lib-rai-check:hover {
+  border-color: var(--line-2);
+  background: var(--surface-hover);
+}
+.lib-rai-check input[type="checkbox"] {
+  margin-top: 2px;
+  accent-color: var(--accent);
+  width: 15px;
+  height: 15px;
+  flex: none;
+  cursor: pointer;
+}
+.lib-rai-check-body {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  min-width: 0;
+  flex: 1;
+}
+.lib-rai-check-title {
+  font-weight: 600;
+  font-size: 13px;
+  color: var(--text);
+}
+.lib-rai-progress {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 12px 14px;
+  border-radius: var(--radius);
+  border: 1px solid color-mix(in srgb, var(--accent) 36%, var(--line));
+  background: color-mix(in srgb, var(--accent-soft) 72%, var(--surface-2));
+}
+.lib-rai-detail-list {
+  max-height: 240px;
+  overflow-y: auto;
+  border: 1px solid var(--line);
+  border-radius: var(--radius);
+}
+@media (max-width: 760px) {
+  .files-search { flex: 1 1 100%; min-width: 0; }
+}
 .file-ico.sm { width: 28px; height: 28px; border-radius: var(--radius-sm); }
 .file-ico.sm.is-dir { background: var(--warn-soft); color: var(--warn); }
 .file-dir-link:hover { text-decoration: underline; text-underline-offset: 3px; }
@@ -3992,4 +4194,548 @@ tr.acc-just-added td {
   width: 12px;
   height: 12px;
   color: var(--text-3);
+}
+
+/* =====================================================================
+   05 云盘管理 · 文件夹真实大小异步展示（统计中 / 真实体积+项数 / 空目录 / 深度统计 / 回退重试）
+   ===================================================================== */
+@keyframes dirSizePulse {
+  0%, 100% { opacity: .48; }
+  50% { opacity: .96; }
+}
+.dir-size-td {
+  vertical-align: middle;
+}
+.dir-size-file-val {
+  font-family: var(--font-mono);
+  font-variant-numeric: tabular-nums;
+  color: var(--text-2);
+}
+.dir-size-cell {
+  display: inline-flex;
+  flex-direction: column;
+  align-items: flex-end;
+  justify-content: center;
+  gap: 3px;
+  min-width: 0;
+  line-height: 1.25;
+}
+.dir-size-cell.is-loading {
+  flex-direction: row;
+  align-items: center;
+  gap: 5px;
+  padding: 2px 8px 2px 6px;
+  border-radius: var(--radius-pill);
+  border: 1px dashed color-mix(in srgb, var(--accent) 34%, var(--line));
+  background: color-mix(in srgb, var(--accent) 6%, var(--surface-2));
+  color: var(--text-2);
+  font-family: var(--font-body);
+  font-size: 11.5px;
+  animation: dirSizePulse 1.65s ease-in-out infinite;
+}
+.dir-size-ico {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  color: var(--accent);
+}
+.dir-size-ico .ico {
+  width: 12px;
+  height: 12px;
+}
+.dir-size-pulse {
+  letter-spacing: .01em;
+  white-space: nowrap;
+}
+.dir-size-main {
+  display: inline-flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 5px;
+  white-space: nowrap;
+}
+.dir-size-val {
+  font-family: var(--font-mono);
+  font-variant-numeric: tabular-nums;
+  font-size: 12.5px;
+  font-weight: 700;
+  color: var(--text);
+  letter-spacing: -.01em;
+}
+.dir-size-cell.is-partial .dir-size-val {
+  color: var(--warn);
+}
+.dir-size-count {
+  display: inline-flex;
+  align-items: center;
+  height: 17px;
+  padding: 0 6px;
+  border-radius: var(--radius-pill);
+  border: 1px solid var(--line);
+  background: var(--surface-2);
+  color: var(--text-3);
+  font-family: var(--font-mono);
+  font-size: 10.5px;
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+.dir-size-cell.is-partial .dir-size-count {
+  border-color: color-mix(in srgb, var(--warn) 34%, var(--line));
+  background: color-mix(in srgb, var(--warn) 8%, var(--surface-2));
+  color: var(--warn);
+}
+.dir-size-cell.is-empty {
+  flex-direction: row;
+  align-items: center;
+}
+.dir-size-empty {
+  display: inline-flex;
+  align-items: center;
+  padding: 2px 7px;
+  border-radius: var(--radius-pill);
+  border: 1px solid var(--line);
+  background: color-mix(in srgb, var(--text-3) 7%, transparent);
+  color: var(--text-3);
+  font-family: var(--font-mono);
+  font-size: 11px;
+  white-space: nowrap;
+}
+.dir-size-cell.is-fallback {
+  flex-direction: row;
+  align-items: center;
+  gap: 5px;
+}
+.dir-size-fallback-label {
+  color: var(--text-3);
+  font-family: var(--font-body);
+  font-size: 12px;
+}
+.dir-size-act-btn {
+  display: inline-grid;
+  place-items: center;
+  width: 20px;
+  height: 20px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--line);
+  background: var(--surface-2);
+  color: var(--text-2);
+  flex: none;
+  transition: color var(--dur-fast), border-color var(--dur-fast), background var(--dur-fast), transform var(--dur-fast);
+}
+.dir-size-act-btn .ico {
+  width: 11.5px;
+  height: 11.5px;
+}
+.dir-size-act-btn:hover:not(:disabled) {
+  color: var(--accent);
+  border-color: color-mix(in srgb, var(--accent) 55%, var(--line));
+  background: var(--accent-soft);
+}
+.dir-size-act-btn.is-deep {
+  color: var(--warn);
+  border-color: color-mix(in srgb, var(--warn) 42%, var(--line));
+  background: color-mix(in srgb, var(--warn) 10%, var(--surface-2));
+}
+.dir-size-act-btn.is-deep:hover:not(:disabled) {
+  color: var(--warn);
+  border-color: var(--warn);
+  background: color-mix(in srgb, var(--warn) 18%, var(--surface-2));
+}
+.dir-size-act-btn:disabled {
+  opacity: .55;
+  cursor: wait;
+}
+.dir-size-act-btn.is-spinning .ico {
+  animation: spin .9s linear infinite;
+}
+
+/* =====================================================================
+   聚合搜索源管理 · 官方推荐徽章 & 推荐搜索源卡片主色徽章
+   ===================================================================== */
+.badge.rec-primary {
+  background: var(--accent);
+  color: var(--on-accent);
+  border-color: var(--accent);
+  font-weight: 700;
+  box-shadow: 0 2px 8px color-mix(in srgb, var(--accent) 28%, transparent);
+}
+.badge.official {
+  background: linear-gradient(120deg, var(--accent), var(--accent-2));
+  color: var(--on-accent);
+  border-color: transparent;
+  font-weight: 700;
+  padding: 0 9px;
+  gap: 4px;
+  box-shadow: 0 2px 10px color-mix(in srgb, var(--accent) 26%, transparent);
+}
+.badge.official .ico {
+  width: 12px;
+  height: 12px;
+  color: currentColor;
+}
+.list-row.is-official-src {
+  background: color-mix(in srgb, var(--accent) 5%, transparent);
+  box-shadow: inset 3px 0 0 var(--accent);
+}
+.list-row.is-official-src:hover {
+  background: color-mix(in srgb, var(--accent) 9%, var(--surface-hover));
+}
+.file-ico.is-official {
+  background: linear-gradient(135deg, color-mix(in srgb, var(--accent) 22%, transparent), color-mix(in srgb, var(--accent-2) 22%, transparent));
+  color: var(--accent);
+  border: 1px solid color-mix(in srgb, var(--accent) 36%, transparent);
+}
+.src-type-card.is-recommended:not(.active) {
+  border-color: color-mix(in srgb, var(--accent) 36%, var(--line));
+}
+
+/* =====================================================================
+   任务 1 · 统一 7/7 在线网盘 + 空间偏低柔和双态语义（04 号池 / 05 云盘管理 / 01 & 02 选盘）
+   ===================================================================== */
+.acc-status-dual {
+  display: inline-flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 5px;
+  justify-content: flex-end;
+}
+.tbl .acc-status-dual {
+  justify-content: flex-start;
+}
+.files-acc-badges {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-end;
+  gap: 3px;
+  flex: none;
+}
+.files-acc-badges .badge {
+  font-size: 10.5px;
+  height: 19px;
+  padding: 0 6px;
+}
+.files-acc-item.is-low-space:not(.active) {
+  background: color-mix(in srgb, var(--warn) 3%, transparent);
+}
+.target.target-ready.is-low-space {
+  border-color: color-mix(in srgb, var(--warn) 38%, var(--line));
+  background: color-mix(in srgb, var(--warn) 4%, var(--surface-2));
+}
+.target.target-ready.is-low-space:has(input:checked) {
+  border-color: var(--accent);
+  background: var(--accent-soft);
+}
+.target-sub.is-low-space {
+  color: var(--warn);
+  font-weight: 600;
+}
+
+/* =====================================================================
+   任务 2 · 智能跨盘双模缓存策略（06 系统设置主配置卡 + 01 转存弹窗快捷胶囊）
+   ===================================================================== */
+.bridge-mode-grid {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 10px;
+}
+@media (max-width: 720px) {
+  .bridge-mode-grid {
+    grid-template-columns: minmax(0, 1fr);
+  }
+}
+.bridge-mode-card {
+  position: relative;
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+  padding: 12px 13px;
+  border-radius: var(--radius);
+  border: 1px solid var(--line);
+  background: var(--surface-2);
+  cursor: pointer;
+  transition: border-color var(--dur-fast), background var(--dur-fast), box-shadow var(--dur-fast), transform var(--dur-fast);
+  min-width: 0;
+}
+.bridge-mode-card input {
+  position: absolute;
+  opacity: 0;
+  pointer-events: none;
+}
+.bridge-mode-card:hover {
+  border-color: var(--line-2);
+  transform: translateY(-1px);
+}
+.bridge-mode-card.active,
+.bridge-mode-card:has(input:checked) {
+  border-color: var(--accent);
+  background: color-mix(in srgb, var(--accent) 10%, var(--surface-2));
+  box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--accent) 34%, transparent);
+}
+.bridge-mode-card:has(input:focus-visible) {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
+.bmc-head {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  min-width: 0;
+}
+.bmc-ico {
+  width: 24px;
+  height: 24px;
+  border-radius: var(--radius-sm);
+  display: grid;
+  place-items: center;
+  flex: none;
+  background: var(--accent-soft);
+  color: var(--accent);
+}
+.bmc-name {
+  font-size: 13px;
+  font-weight: 700;
+  color: var(--text);
+  line-height: 1.3;
+  min-width: 0;
+  flex: 1;
+}
+.bmc-tick {
+  width: 16px;
+  height: 16px;
+  display: grid;
+  place-items: center;
+  color: var(--accent);
+  opacity: 0;
+  flex: none;
+  transition: opacity var(--dur-fast);
+}
+.bridge-mode-card.active .bmc-tick,
+.bridge-mode-card:has(input:checked) .bmc-tick {
+  opacity: 1;
+}
+.bmc-desc {
+  font-size: 11.5px;
+  line-height: 1.5;
+  color: var(--text-2);
+}
+
+.bridge-threshold-box {
+  padding: 12px 14px;
+  border-radius: var(--radius);
+  border: 1px solid var(--line);
+  background: var(--surface-2);
+  transition: opacity var(--dur-fast);
+}
+.bridge-threshold-box.is-dimmed {
+  opacity: .62;
+}
+.bridge-disk-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 2px 9px;
+  border-radius: var(--radius-pill);
+  border: 1px solid color-mix(in srgb, var(--ok) 40%, var(--line));
+  background: color-mix(in srgb, var(--ok) 10%, var(--surface));
+  color: var(--ok);
+  font-size: 11.5px;
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+}
+.bridge-threshold-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+.bridge-gb-input-wrap {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex: none;
+}
+.bridge-gb-input-wrap .input {
+  width: 108px;
+  height: 32px;
+  text-align: right;
+  font-variant-numeric: tabular-nums;
+}
+.bridge-gb-unit {
+  font-size: 12px;
+  font-weight: 700;
+  color: var(--text-2);
+}
+.bridge-dir-box {
+  padding: 12px 14px;
+  border-radius: var(--radius);
+  border: 1px solid var(--line);
+  background: var(--surface-2);
+}
+
+/* 01 搜盘换链转存弹窗底部紧凑策略胶囊 */
+.bridge-quick-pill {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+  padding: 8px 11px;
+  border-radius: var(--radius);
+  border: 1px solid color-mix(in srgb, var(--accent) 32%, var(--line));
+  background: color-mix(in srgb, var(--accent) 6%, var(--surface-2));
+  font-size: 12px;
+}
+.bqp-info {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  min-width: 0;
+  flex: 1 1 240px;
+  flex-wrap: wrap;
+}
+.bqp-ico {
+  display: inline-grid;
+  place-items: center;
+  color: var(--accent);
+  flex: none;
+}
+.bqp-text {
+  color: var(--text-2);
+  line-height: 1.45;
+}
+.bqp-text b {
+  color: var(--text);
+  font-weight: 700;
+}
+.bqp-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+  flex: none;
+}
+.bqp-seg button {
+  height: 24px;
+  padding: 0 8px;
+  font-size: 11px;
+}
+
+/* =====================================================================
+   任务 3 · 实时任务中心：源盘高速拉取条 + 每盘独立实时进度胶囊（底部 2px 精细进度条）
+   ===================================================================== */
+.staged-dl-slot[hidden],
+.prov-outcomes-slot[hidden] {
+  display: none;
+}
+.staged-dl-bar {
+  margin-top: 7px;
+  padding: 7px 10px 8px;
+  border-radius: var(--radius-sm);
+  border: 1px solid color-mix(in srgb, var(--accent) 40%, var(--line));
+  background: color-mix(in srgb, var(--accent) 8%, var(--surface-2));
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+.staged-dl-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+  font-size: 12px;
+}
+.staged-dl-label {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  color: var(--accent);
+  font-variant-numeric: tabular-nums;
+}
+.staged-dl-ico {
+  display: inline-grid;
+  place-items: center;
+  color: var(--accent);
+  flex: none;
+}
+.staged-dl-file {
+  max-width: 240px;
+  font-family: var(--font-mono);
+}
+.staged-dl-track {
+  position: relative;
+  height: 4px;
+  border-radius: var(--radius-pill);
+  background: color-mix(in srgb, var(--line-2) 65%, transparent);
+  overflow: hidden;
+}
+.staged-dl-fill {
+  display: block;
+  height: 100%;
+  border-radius: inherit;
+  background: linear-gradient(90deg, var(--accent), var(--accent-2));
+  transition: width 320ms cubic-bezier(.22, 1, .36, 1);
+}
+.staged-dl-fill.is-indet {
+  animation: indet 1.4s ease-in-out infinite;
+}
+
+/* 升级每盘独立实时进度胶囊：支持底部 2px 精细进度条、实时速度、阿里每日限额柔和态 */
+.prov-outcome {
+  position: relative;
+  overflow: hidden;
+  transition: border-color var(--dur-fast), background-color var(--dur-fast), color var(--dur-fast), box-shadow var(--dur-fast);
+}
+.prov-outcome.has-bar {
+  padding-bottom: 6px;
+}
+.prov-outcome.live {
+  box-shadow: 0 0 0 1px color-mix(in srgb, var(--accent) 26%, transparent), 0 4px 12px color-mix(in srgb, var(--accent) 14%, transparent);
+}
+.prov-outcome .po-label {
+  font-variant-numeric: tabular-nums;
+}
+.prov-outcome .po-speed {
+  font-size: 10.5px;
+  color: var(--text-2);
+  opacity: .9;
+  font-variant-numeric: tabular-nums;
+}
+.prov-outcome.saved.is-limit {
+  border-style: dashed;
+  border-color: color-mix(in srgb, var(--warn) 54%, var(--line-2));
+  background: color-mix(in srgb, var(--warn) 10%, var(--surface-2));
+  color: var(--warn);
+}
+.prov-outcome.saved.is-limit .po-dot {
+  background: var(--warn);
+}
+.prov-outcome .po-bar {
+  position: absolute;
+  left: 0;
+  right: 0;
+  bottom: 0;
+  height: 2px;
+  background: color-mix(in srgb, var(--accent) 18%, transparent);
+  overflow: hidden;
+  pointer-events: none;
+}
+.prov-outcome .po-bar-fill {
+  display: block;
+  height: 100%;
+  width: 0%;
+  background: linear-gradient(90deg, var(--accent), var(--accent-2));
+  transition: width 320ms cubic-bezier(.22, 1, .36, 1);
+}
+.prov-outcome .po-bar-fill.is-indet {
+  animation: indet 1.35s ease-in-out infinite;
+}
+@media (prefers-reduced-motion: reduce) {
+  .staged-dl-fill,
+  .prov-outcome .po-bar-fill {
+    transition: none;
+    animation: none !important;
+  }
 }

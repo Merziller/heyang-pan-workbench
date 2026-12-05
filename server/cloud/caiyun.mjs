@@ -298,12 +298,12 @@ export class CaiyunPanHttpProvider extends BaseNetdiskProvider {
     return { ok: true, code: 'OK', mode: 'live_http', provider: 'caiyun', authenticated: true, total_capacity: total, use_capacity: used, free_capacity: free, total, used, free };
   }
 
-  async listDir({ parentFileId = '/', pageSize = 100 } = {}) {
+  async listDir({ parentFileId = '/', pageSize = 100, pageCursor = '' } = {}) {
     const rawPid = String(parentFileId ?? '').trim();
     const normalizedPid = !rawPid || rawPid === '0' || rawPid === 'root' ? '/' : rawPid;
     const res = await this._requestPersonal('/hcy/file/list', {
       parentFileId: normalizedPid,
-      pageInfo: { pageSize: Math.max(1, Math.min(200, Number(pageSize || 100))), pageCursor: '' },
+      pageInfo: { pageSize: Math.max(1, Math.min(200, Number(pageSize || 100))), pageCursor: String(pageCursor || '') },
       orderBy: 'updated_at',
       orderDirection: 'DESC',
     });
@@ -314,12 +314,14 @@ export class CaiyunPanHttpProvider extends BaseNetdiskProvider {
         this._knownFolderIds.add(String(f.fileId || f.id));
       }
     }
+    const nextCursor = String(res.data?.nextPageCursor || res.data?.nextCursor || res.data?.pageInfo?.pageCursor || '');
     return {
       ok: true,
       code: 'OK',
       mode: 'live_http',
       provider: 'caiyun',
       parent_file_id: normalizedPid,
+      next_cursor: nextCursor && nextCursor !== String(pageCursor || '') ? nextCursor : '',
       files: items.map((f) => ({
         file_id: String(f.fileId || f.id || ''),
         fid: String(f.fileId || f.id || ''),
@@ -328,6 +330,44 @@ export class CaiyunPanHttpProvider extends BaseNetdiskProvider {
         size: Number(f.size || 0),
         systemDir: Boolean(f.systemDir || f.system_dir),
       })),
+    };
+  }
+
+  /** 移动云盘原生全盘搜索尝试：POST /hcy/file/search（失败时由 file-manager 自动降级 BFS） */
+  async searchFiles({ query = '', parentFileId = '/', limit = 100, pageCursor = '' } = {}) {
+    const auth = this._resolveAuthMaterial();
+    if (!auth.authToken) return unconfiguredResult('caiyun', '未配置移动云盘 auth_token');
+    const keyword = String(query || '').trim();
+    if (!keyword) {
+      return { ok: true, code: 'OK', mode: 'live_http', provider: 'caiyun', query: '', files: [], total: 0 };
+    }
+    const rawPid = String(parentFileId ?? '').trim();
+    const normalizedPid = !rawPid || rawPid === '0' || rawPid === 'root' ? '/' : rawPid;
+    const safeLimit = Math.max(1, Math.min(200, Number(limit || 100)));
+    const res = await this._requestPersonal('/hcy/file/search', {
+      keyword,
+      parentFileId: normalizedPid,
+      pageInfo: { pageSize: safeLimit, pageCursor: String(pageCursor || '') },
+    });
+    if (!res.ok) return res;
+    const items = Array.isArray(res.data?.items) ? res.data.items : [];
+    return {
+      ok: true,
+      code: 'OK',
+      mode: 'live_http',
+      provider: 'caiyun',
+      query: keyword,
+      files: items.map((f) => ({
+        file_id: String(f.fileId || f.id || ''),
+        fid: String(f.fileId || f.id || ''),
+        file_name: String(f.name || ''),
+        pdir_fid: String(f.parentFileId || normalizedPid),
+        dir: f.type === 'folder',
+        size: Number(f.size || 0),
+        mod_time: String(f.updatedAt || f.updated_at || ''),
+        systemDir: Boolean(f.systemDir || f.system_dir),
+      })),
+      total: items.length,
     };
   }
 

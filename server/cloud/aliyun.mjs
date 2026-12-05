@@ -180,7 +180,18 @@ export class AliyunPanHttpProvider extends BaseNetdiskProvider {
       if (parsed.status === 401 || parsed.status === 403 || /InvalidParameter\.RefreshToken|RefreshTokenExpired/i.test(String(payload.code || ''))) {
         return { ok: false, code: 'AUTH_EXPIRED', mode: 'live_http', provider: 'aliyun', http_status: parsed.status, message: sanitizeDiagnosticMessage(payload.message || '阿里云盘 refresh_token 已失效') };
       }
-      if (parsed.status === 429) return { ok: false, code: 'RATE_LIMITED', mode: 'live_http', provider: 'aliyun', http_status: 429, message: '阿里云盘触发频控 HTTP 429' };
+      if (parsed.status === 429) {
+        return {
+          ok: false,
+          code: 'RATE_LIMITED',
+          mode: 'live_http',
+          provider: 'aliyun',
+          api_code: payload?.code || '',
+          http_status: 429,
+          data: payload ?? {},
+          message: sanitizeDiagnosticMessage(payload?.message || '阿里云盘触发频控 HTTP 429'),
+        };
+      }
       const nextAccess = String(payload.access_token || '').trim();
       const nextRefresh = String(payload.refresh_token || mat.refreshToken).trim();
       const nextDriveId = String(payload.resource_drive_id || this._resourceDriveId || payload.default_drive_id || payload.drive_id || mat.driveId || '').trim();
@@ -259,7 +270,18 @@ export class AliyunPanHttpProvider extends BaseNetdiskProvider {
           message: sanitizeDiagnosticMessage(payload?.message || '阿里云盘拒绝该操作（请确认文件在资源库中且格式支持外链分享）'),
         };
       }
-      if (parsed.status === 429) return { ok: false, code: 'RATE_LIMITED', mode: 'live_http', provider: 'aliyun', http_status: 429, message: '阿里云盘触发频控 HTTP 429' };
+      if (parsed.status === 429) {
+        return {
+          ok: false,
+          code: 'RATE_LIMITED',
+          mode: 'live_http',
+          provider: 'aliyun',
+          api_code: payload?.code || '',
+          http_status: 429,
+          data: payload ?? {},
+          message: sanitizeDiagnosticMessage(payload?.message || '阿里云盘触发频控 HTTP 429'),
+        };
+      }
       if (!parsed.ok || (payload && payload.code && typeof payload.code === 'string' && payload.code !== 'OK')) {
         return { ok: false, code: 'ALIYUN_API_ERROR', mode: 'live_http', provider: 'aliyun', api_code: payload?.code || '', http_status: parsed.status, message: sanitizeDiagnosticMessage(payload?.message || `阿里云盘接口异常 HTTP ${parsed.status}`) };
       }
@@ -296,7 +318,53 @@ export class AliyunPanHttpProvider extends BaseNetdiskProvider {
       provider: 'aliyun',
       drive_id: this._driveId,
       parent_file_id: normalizedPid,
+      next_marker: String(res.data?.next_marker || ''),
       files: items.map((f) => ({ file_id: String(f.file_id || ''), fid: String(f.file_id || ''), file_name: String(f.name || ''), dir: f.type === 'folder', size: Number(f.size || 0) })),
+    };
+  }
+
+  /** 阿里云盘原生全盘搜索：POST /adrive/v3/file/search */
+  async searchFiles({ query = '', limit = 100, marker = '' } = {}) {
+    const tokenRes = await this.refreshAccessToken();
+    if (!tokenRes.ok) return tokenRes;
+    const keyword = String(query || '').trim();
+    if (!keyword) {
+      return { ok: true, code: 'OK', mode: 'live_http', provider: 'aliyun', query: '', files: [], total: 0 };
+    }
+    const escaped = keyword.replace(/\\/g, '\\\\').replace(/'/g, "\\'");
+    const safeLimit = Math.max(1, Math.min(100, Number(limit || 100)));
+    const res = await this._requestJson('POST', '/adrive/v3/file/search', {
+      body: {
+        drive_id: this._driveId,
+        limit: safeLimit,
+        query: `name match '${escaped}'`,
+        order_by: 'updated_at DESC',
+        ...(marker ? { marker } : {}),
+      },
+    });
+    if (!res.ok) return res;
+    const items = Array.isArray(res.data?.items) ? res.data.items : [];
+    const files = items.map((f) => ({
+      file_id: String(f.file_id || ''),
+      fid: String(f.file_id || ''),
+      file_name: String(f.name || ''),
+      pdir_fid: String(f.parent_file_id || 'root'),
+      parent_file_id: String(f.parent_file_id || 'root'),
+      dir: f.type === 'folder',
+      size: Number(f.size || 0),
+      updated_at: f.updated_at ? Date.parse(f.updated_at) || 0 : 0,
+      mod_time: String(f.updated_at || ''),
+    }));
+    return {
+      ok: true,
+      code: 'OK',
+      mode: 'live_http',
+      provider: 'aliyun',
+      drive_id: this._driveId,
+      query: keyword,
+      next_marker: String(res.data?.next_marker || ''),
+      files,
+      total: files.length,
     };
   }
 
@@ -395,7 +463,18 @@ export class AliyunPanHttpProvider extends BaseNetdiskProvider {
       body: { drive_id: this._driveId, file_id_list: list, share_pwd: String(passcode || '').trim(), expiration: String(expiration || ''), share_name: String(title || '').trim() },
     });
     if (!res.ok) {
-      const errBlob = `${res.code || ''} ${res.message || ''} ${res.data?.code || ''} ${res.data?.message || ''}`;
+      const errBlob = `${res.code || ''} ${res.api_code || ''} ${res.message || ''} ${res.data?.code || ''} ${res.data?.message || ''}`;
+      if (/share_link\s*create\s*daily\s*limit\s*exceeded|DailyLimitExceeded|daily[\s_.-]*limit/i.test(errBlob)) {
+        return {
+          ok: false,
+          code: 'ALIYUN_SHARE_DAILY_LIMIT',
+          mode: 'live_http',
+          provider: 'aliyun',
+          api_code: res.api_code || res.data?.code || '',
+          http_status: res.http_status || 429,
+          message: '文件已安全存入阿里云盘（今日公开分享建链已达阿里官方每日上限，明日可在 05 云盘管理一键补建链）',
+        };
+      }
       if (/with extension .* share not allowed|FileExtensionNotSupported|ShareLinkForbidden/i.test(errBlob)) {
         return {
           ok: false,

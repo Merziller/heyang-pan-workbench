@@ -6,28 +6,28 @@
 [![License: MIT](https://img.shields.io/badge/License-MIT-00E5FF.svg)](./LICENSE)
 [![Node.js >=22.13](https://img.shields.io/badge/Node.js-%3E%3D22.13%20ESM-10F29A.svg)](https://nodejs.org/)
 [![Zero Dependencies](https://img.shields.io/badge/Runtime%20Dependencies-0-FF8A2B.svg)](./package.json)
-[![4K Video Demos](https://img.shields.io/badge/4K%20Video%20Tutorials-Release%20v1.1.0-7C5CFF.svg)](https://github.com/Merziller/heyang-pan-workbench/releases/tag/v1.1.0)
+[![V3 Video Demos](https://img.shields.io/badge/HD%20V3%20Video%20Tutorials-Release%20v1.1.1-7C5CFF.svg)](https://github.com/Merziller/heyang-pan-workbench/releases/tag/v1.1.1)
 [![DSH Plugin](https://img.shields.io/badge/DSH%20Plugin-0.2.2--rc.5%2B-0EA5E9.svg)](./docs/awesome-dsh-plugin-entry.yml)
 
-> **全新真动态 4K 统一女声宣传片与 11 分钟保姆级完整教程已上线 [GitHub Release v1.1.0](https://github.com/Merziller/heyang-pan-workbench/releases/tag/v1.1.0)**：  
-> [① 品牌宣传片 (`01-promo-trailer.mp4`)](https://github.com/Merziller/heyang-pan-workbench/releases/download/v1.1.0/01-promo-trailer.mp4) · [② 八大能力全景介绍 (`02-feature-showcase.mp4`)](https://github.com/Merziller/heyang-pan-workbench/releases/download/v1.1.0/02-feature-showcase.mp4) · [③ 零基础保姆级完整教程 (`03-complete-tutorial.mp4`)](https://github.com/Merziller/heyang-pan-workbench/releases/download/v1.1.0/03-complete-tutorial.mp4) · [④ 三合一旗舰典藏版 (`00-all-in-one-showcase-tutorial.mp4`)](https://github.com/Merziller/heyang-pan-workbench/releases/download/v1.1.0/00-all-in-one-showcase-tutorial.mp4) — [查看完整视频导航与章节说明](#4k-超清宣传片与保姆级教程github-release-v110)
+> **全新 V3 全功能实拍宣传片、7 分钟能力全景与 14 分钟零基础保姆级完整教程 + Win64 全内置免安装绿色版已上线 [GitHub Release v1.1.1](https://github.com/Merziller/heyang-pan-workbench/releases/tag/v1.1.1)**：  
+> [① 品牌宣传片 (`01-promo-trailer.mp4`)](https://github.com/Merziller/heyang-pan-workbench/releases/download/v1.1.1/01-promo-trailer.mp4) · [② 八大能力全景介绍 (`02-feature-showcase.mp4`)](https://github.com/Merziller/heyang-pan-workbench/releases/download/v1.1.1/02-feature-showcase.mp4) · [③ 零基础保姆级完整教程 (`03-complete-tutorial.mp4`)](https://github.com/Merziller/heyang-pan-workbench/releases/download/v1.1.1/03-complete-tutorial.mp4) · [④ 三合一旗舰典藏版 (`00-all-in-one-showcase-tutorial.mp4`)](https://github.com/Merziller/heyang-pan-workbench/releases/download/v1.1.1/00-all-in-one-showcase-tutorial.mp4) — [查看完整视频导航与下载](#v3-全功能实拍宣传片与保姆级教程github-release-v111)
 
 ![禾杨云盘工坊 · 轨道云港暗境主界面](./docs/screenshots/01-orbital-dark-discover.png)
 
 ---
 
-## 4K 超清宣传片与保姆级教程（GitHub Release v1.1.0）
+## V3 全功能实拍宣传片与保姆级教程（GitHub Release v1.1.1）
 
-全部 4 支视频均采用 **真 4K (`3840×2160`) 60fps 动态界面实拍 + 统一女声 (`zh-CN-XiaoxiaoNeural`) 毫秒级逐词高亮字幕 + 48kHz `-15.0 LUFS` 广电响度母带** 制作，托管于 [GitHub Release v1.1.0](https://github.com/Merziller/heyang-pan-workbench/releases/tag/v1.1.0)（不占源码仓库体积，可高速直下）：
+全部 4 支 V3 视频均基于最新实机界面逐镜录制，配备 **1080p 30fps 真界面实拍 + 统一女声解说 + `-16.0 LUFS` 广电响度母带（0 异常静默）**，托管于 [GitHub Release v1.1.1](https://github.com/Merziller/heyang-pan-workbench/releases/tag/v1.1.1)（不占源码仓库体积，可高速直下）：
 
-| 编号 | 视频名称 | 文件名 | 规格与时长 | 适合人群 | 核心内容速览 | Release v1.1.0 入口 |
+| 编号 | 视频名称 | 文件名 | 规格与时长 | 适合人群 | 核心内容速览 | Release v1.1.1 入口 |
 | :--- | :--- | :--- | :--- | :--- | :--- | :--- |
-| **01** | **品牌旗舰宣传片** | `01-promo-trailer.mp4` | 4K 30fps · 02:23 (53.4 MB) | 2 分钟快速了解产品全貌 | 三皮肤 60fps 顶栏动态画布 × AI Agent 实时联动、零落盘内存跨盘引擎、05 云盘管理建链 × 10 分类聚合搜盘站与五大客户端生态速览 | [下载 / 观看](https://github.com/Merziller/heyang-pan-workbench/releases/download/v1.1.0/01-promo-trailer.mp4) |
-| **02** | **八大核心能力全景** | `02-feature-showcase.mp4` | 4K 30fps · 04:16 (76.4 MB) | 评估架构与核心能力的用户 | 三皮肤并排动态联动、智能双轨零落盘跨盘、五道并发锁循环腾空间、05 云盘管理一键建链与批量改名、7/7 网盘满贯与物理四重隔离舱 | [下载 / 观看](https://github.com/Merziller/heyang-pan-workbench/releases/download/v1.1.0/02-feature-showcase.mp4) |
-| **03** | **零基础保姆级完整教程** | `03-complete-tutorial.mp4` | 4K 30fps · 11:36 (193.5 MB) | 零基础首次上手的新手用户 | 12 章节逐按钮精讲：顶栏全控区、三皮肤 6 形态、7/7 网盘扫码登录、搜盘雷达进货、本地洗白上传、05 云盘管理、06 六大设置抽屉、聚合站变现与五大 AI 客户端接入 | [下载 / 观看](https://github.com/Merziller/heyang-pan-workbench/releases/download/v1.1.0/03-complete-tutorial.mp4) |
-| **04** | **三合一旗舰典藏版** | `00-all-in-one-showcase-tutorial.mp4` | 4K · 18:24 (326.7 MB) | 一次看全或离线收藏的用户 | 附 3 张电影级 4K 章节片头卡，无损整合「品牌宣传片 + 八大能力全景 + 11 分钟保姆级完整教程」三大篇章 | [下载 / 观看](https://github.com/Merziller/heyang-pan-workbench/releases/download/v1.1.0/00-all-in-one-showcase-tutorial.mp4) |
+| **01** | **品牌旗舰宣传片** | `01-promo-trailer.mp4` | 1080p 30fps · 01:20 (39.0 MB) | 80 秒快速了解产品全貌 | 三皮肤动态画布 × AI Agent 38 工具联动、50GB 双模跨盘引擎、12 层递归全盘检索、05 云盘管理建链与全客户端生态速览 | [下载 / 观看](https://github.com/Merziller/heyang-pan-workbench/releases/download/v1.1.1/01-promo-trailer.mp4) |
+| **02** | **八大核心能力全景** | `02-feature-showcase.mp4` | 1080p 30fps · 06:54 (159.9 MB) | 评估架构与核心能力的用户 | 三皮肤实时切换、50GB 智能双模跨盘、7/7 网盘解耦与 12 层递归检索、五道并发锁循环腾空间、05 云盘建链改名与物理四重隔离舱 | [下载 / 观看](https://github.com/Merziller/heyang-pan-workbench/releases/download/v1.1.1/02-feature-showcase.mp4) |
+| **03** | **零基础保姆级完整教程** | `03-complete-tutorial.mp4` | 1080p 30fps · 14:07 (286.3 MB) | 零基础首次上手的新手用户 | 逐模块保姆级精讲：小白免依赖一键启动、7/7 网盘扫码登录、搜盘雷达与 3 跳资源站、本地洗白上传、05 云盘管理、06 六大设置抽屉、AI `auto_monetize_pipeline` 与多宿主接入 | [下载 / 观看](https://github.com/Merziller/heyang-pan-workbench/releases/download/v1.1.1/03-complete-tutorial.mp4) |
+| **04** | **三合一旗舰典藏版** | `00-all-in-one-showcase-tutorial.mp4` | 1080p 30fps · 22:45 (495.8 MB) | 一次看全或离线收藏的用户 | 附电影级章节片头卡，无损整合「品牌宣传片 + 八大能力全景 + 14 分钟保姆级完整教程」三大篇章 | [下载 / 观看](https://github.com/Merziller/heyang-pan-workbench/releases/download/v1.1.1/00-all-in-one-showcase-tutorial.mp4) |
 
-> 前往总发布页查看全部新版 4K 视频、Win64 免安装绿色版及 DSH `0.2.2-rc.5+` 插件预构建包 (`heyang-pan-workbench-1.1.0.tgz`)：**[https://github.com/Merziller/heyang-pan-workbench/releases/tag/v1.1.0](https://github.com/Merziller/heyang-pan-workbench/releases/tag/v1.1.0)**
+> 前往总发布页下载 **Win64 全内置免安装绿色版（硬内置 Node + FFmpeg + FFprobe + rclone，双击 0 环境即开）**、`SHA256SUMS.txt` 及 DSH `0.2.2-rc.5+` 插件预构建包 (`heyang-pan-workbench-1.1.1.tgz`)：**[https://github.com/Merziller/heyang-pan-workbench/releases/tag/v1.1.1](https://github.com/Merziller/heyang-pan-workbench/releases/tag/v1.1.1)**
 
 ---
 
@@ -94,10 +94,11 @@
    - 多盘链接聚合管理、别名检索、批量文本/CSV/JSON 导入、全库批量测活、死链一键补链、多盘推广文案一键生成，以及可选标准 `Archive Handoff Manifest v1` 推送。
 5. **物理四重私密隔离舱（仅本机 `127.0.0.1` 可用）**
    - 独立 SQLite 数据库 `data/personal-vault.db`、仅限本机 loopback 访问（非本机或服务器/NAS 模式一律 403）、手动解锁、代码级硬禁止生成公开分享链与进入商业号池。
-6. **真 AI Agent 领航驾驶舱 + 6 步新手指南 + 3 套动态画布皮肤**
-   - 默认直连本机免费 Magpie (`http://127.0.0.1:3425/v1`)，亦支持 `https://api.heyangai.com/v1` 及任意 OpenAI 兼容 BYOK 模型，15 个内置真实工具全链条 SSE 透明展示；
-   - 快捷指令条支持滚轮、鼠标拖拽与左右箭头平滑横滑，顶栏模型配置图标全态一键定位高亮；
-   - 顶栏内置 6 步交互式「新手使用指南」，全流程一键直达。
+6. **真 AI Agent 领航驾驶舱（38 工具含 `auto_monetize_pipeline`）+ 50GB 双模跨盘 + 12 层递归检索**
+   - **50GB 智能双模跨盘引擎**：默认 50GB 整包高速暂存 + 独立多盘全速队列，超过阈值或磁盘余量偏低自动无缝切换零落盘纯内存分片直传，每盘独立实时进度条；
+   - **7/7 在线解耦与 12 层全层级递归内层检索**：支持夸克/百度/UC/迅雷/阿里/移动/Google Drive 7 盘全盘深度模糊搜索、公开分享链全层目录树钻取，以及一键全库刷新内层索引并同步外部聚合站；
+   - **真 AI Agent 领航驾驶舱（38 工具）**：内置旗舰 **「一键全自动变现流水线 (`auto_monetize_pipeline`)」**，默认直连本机免费 Magpie (`http://127.0.0.1:3425/v1`)，亦支持 `https://api.heyangai.com/v1` 及任意 OpenAI 兼容 BYOK 模型，全链条 SSE 透明展示；
+   - **自动依赖自举器 (`scripts/bootstrap-deps.mjs`)**：启动自动识别随包 `runtime/node/` 与 `bin/ffmpeg|ffprobe|rclone`，缺失时运行 `npm run setup-deps` 即可从官方源一键静默补齐，小白零门槛。
 
 ---
 
@@ -105,47 +106,56 @@
 
 | 宿主形态 | 接入壳层 | 交互体验 |
 | :--- | :--- | :--- |
-| **DeepSeek Harness (DSH)** | 壳 1：`index.js` + `cordis.patch.yml` + `hosts/dsh/*` | 左侧插件栏一键展开完整三皮肤工作台（同源 `/api/pan-workbench/ui/index.html?embed=dsh`）+ 对话流 14 个原生业务工具 |
-| **Antigravity (SEP-1865)** | 壳 2：`hosts/mcp/server.mjs` + `hosts/mcp/app-shell.mjs` | 侧边栏 (`aux_pane`) 与全局导航 (`global`) 一键展开 `ui://heyang-pan/app.html` 交互面板 + 16 个 MCP 工具，自动按需静默拉起 `:43120` |
-| **Claude Code / Codex / Cursor / WorkBuddy / OpenClaw** | 壳 3：`bin/heyang-pan-mcp.mjs` + `bin/heyang-pan-cli.mjs` + `.mcp.json` + `SKILL.md` + `AGENTS.md` | 标准 Stdio / Streamable HTTP MCP 16 工具 + CLI 全命令行，零配置自动探测或拉起本地服务 |
+| **DeepSeek Harness (DSH)** | 壳 1：`index.js` + `cordis.patch.yml` + `hosts/dsh/*` | 左侧插件栏一键展开完整三皮肤工作台（同源 `/api/pan-workbench/ui/index.html?embed=dsh`）+ 对话流 **28 个原生渲染业务工具**（含 `pan_auto_monetize_pipeline`） |
+| **Antigravity (SEP-1865)** | 壳 2：`hosts/mcp/server.mjs` + `hosts/mcp/app-shell.mjs` | 侧边栏 (`aux_pane`) 与全局导航 (`global`) 一键展开 `ui://heyang-pan/app.html` 交互面板 + **35 个严格 Schema MCP 工具**，自动按需静默拉起 `:43120` |
+| **Claude Code / Codex / Cursor / WorkBuddy / OpenClaw** | 壳 3：`bin/heyang-pan-mcp.mjs` + `bin/heyang-pan-cli.mjs` + `.mcp.json` + `SKILL.md` + `AGENTS.md` | 标准 Stdio / Streamable HTTP MCP **35 工具** + CLI 全命令行 + `npm run setup-deps` 自动依赖自举，零配置自动探测或拉起本地服务 |
 
 ### DeepSeek Harness (DSH) 与五大智能体客户端一键安装
 
 ```bash
-# 方式 1：安装 GitHub Release v1.1.0 预构建 tarball（完整兼容 DSH 0.2.2-rc.5+）
-dsh plugin --profile web add https://github.com/Merziller/heyang-pan-workbench/releases/download/v1.1.0/heyang-pan-workbench-1.1.0.tgz
+# 方式 1：安装 GitHub Release v1.1.1 预构建 tarball（完整兼容 DSH 0.2.2-rc.5+）
+dsh plugin --profile web add https://github.com/Merziller/heyang-pan-workbench/releases/download/v1.1.1/heyang-pan-workbench-1.1.1.tgz
 
 # 方式 2：从 GitHub 仓库安装
 dsh plugin --profile web add github:Merziller/heyang-pan-workbench
 
 # 方式 3：五大 AI 客户端一键生成接入配置（Antigravity / Claude / Codex / ChatGPT / WorkBuddy / DSH）
 node ./bin/heyang-pan-cli.mjs setup all
+
+# 方式 4（可选）：一键自动下载便携版 FFmpeg / rclone 至本地 bin/ 目录（零第三方依赖）
+npm run setup-deps
 ```
 
 ---
 
-## 快速上手（30 秒启动）
+## 快速上手（30 秒零依赖启动）
 
-### 方式 A：Windows 零黑窗一键启动（本机日常版）
-1. 确认已安装 **Node.js >= 22.13**（无需 `npm install`，零第三方运行时依赖）。
-2. 双击根目录 **`一键启动禾杨云盘工坊.bat`**（自动通过 `start-workbench.vbs` 零黑窗静默后台启动并打开默认浏览器 `http://127.0.0.1:43120`）。
+### 方式 A：Windows 全内置免安装绿色版（强烈推荐小白 · 真正 0 环境双击即开！）
+1. 从 [GitHub Release v1.1.1](https://github.com/Merziller/heyang-pan-workbench/releases/tag/v1.1.1) 下载 **`heyang-pan-workbench-v1.1.1-win64-portable-full.zip`**（已硬内置 `runtime/node/node.exe`、`bin/ffmpeg.exe`、`bin/ffprobe.exe`、`bin/rclone.exe`）。
+2. 解压至任意目录，**无需安装 Node.js、无需配 PATH、无需 `npm install`**，直接双击根目录 **`一键启动禾杨云盘工坊.bat`**（零黑窗静默后台启动并自动打开浏览器 `http://127.0.0.1:43120`）。
 
-### 方式 B：命令行启动与体检
+### 方式 B：源码仓库 / 插件模式一键启动与自动依赖自举
 ```bash
-# 全项环境体检（Node / node:sqlite / FFmpeg / rclone / 服务 / Magpie）
+# 1. 检测依赖环境（自动优先识别随包 runtime/node/ 与 bin/）
+node ./scripts/bootstrap-deps.mjs --check
+
+# 2. 若缺 FFmpeg 或 rclone，一键从官方源自动下载便携版至本地 bin/（也可跳过，不影响基础功能）
+npm run setup-deps
+
+# 3. 全项环境体检（Node / node:sqlite / FFmpeg / rclone / 服务 / Magpie）
 node ./bin/heyang-pan-cli.mjs doctor
 
-# 后台静默启动工作台并自动打开浏览器
+# 4. 后台静默启动工作台并自动打开浏览器
 node ./bin/heyang-pan-cli.mjs studio --open
 
-# 查看 8+1 号池水位 / 清理临时转存区
+# 5. 查看 8+1 号池水位 / 清理临时转存区
 node ./bin/heyang-pan-cli.mjs pool
 node ./bin/heyang-pan-cli.mjs pool --cleanup
 
-# 启动标准 Stdio MCP（或 --http 启动 Streamable HTTP）
+# 6. 启动标准 Stdio MCP（或 --http 启动 Streamable HTTP）
 node ./bin/heyang-pan-cli.mjs mcp
 
-# 运行全仓安全发布门禁扫描
+# 7. 运行全仓安全发布门禁扫描
 node ./scripts/release-guard.mjs
 ```
 

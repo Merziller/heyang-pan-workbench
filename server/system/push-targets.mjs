@@ -11,9 +11,11 @@
 import { createId, nowIso } from '../db/database.mjs';
 import { buildCredentialHint } from '../cloud/vault.mjs';
 import { defaultHttpClient, readHttpResponse, sanitizeDiagnosticMessage } from '../cloud/base.mjs';
+import { formatShareBytesHuman } from '../cloud/link-checker.mjs';
 
 export const PUSH_TARGET_PRESETS = Object.freeze([
   { id: 'custom_webhook', name: '自定义 Webhook JSON', description: '向任意自建站点、CMS、Automation 或 HTTP 接口推送标准 JSON 或自定义模板' },
+  { id: 'heyang_pan_hub', name: '禾杨聚合搜盘站 (so.heyangai.com)', description: '输出标准聚合站 POST /api/ingest 载荷，完整透传大合集内层 subItems、别名与容量元数据' },
   { id: 'heyang_opc', name: '禾杨 OPC 总控台协议', description: '输出标准 Archive Handoff Manifest v1（兼容旧版 OPC 协同端点）' },
   { id: 'pan_relay_private', name: '自建 Pan-Relay 私有库', description: '适配通用私有转存/导航站入库 JSON 格式' },
   { id: 'feishu_bitable', name: '飞书多维表 Webhook', description: '输出飞书多维表格 / 自动化流程兼容 fields 字段结构' },
@@ -63,8 +65,38 @@ function normalizeCustomHeaders(raw) {
   return out;
 }
 
+function normalizePushSubItems(item) {
+  const raw = Array.isArray(item?.subItems)
+    ? item.subItems
+    : Array.isArray(item?.sub_items)
+      ? item.sub_items
+      : [];
+  const out = [];
+  const seen = new Set();
+  for (const s of raw) {
+    const clean = String(s || '').trim();
+    if (!clean) continue;
+    const k = clean.toLowerCase();
+    if (seen.has(k)) continue;
+    seen.add(k);
+    out.push(clean);
+    if (out.length >= 3000) break;
+  }
+  return out;
+}
+
+function resolvePushSizeMeta(item) {
+  const sizeBytes = Math.max(0, Number(item?.sizeBytes ?? item?.size_bytes ?? 0));
+  const rawText = String(item?.sizeText ?? item?.size_text ?? '').trim();
+  const sizeText = rawText || (sizeBytes > 0 ? formatShareBytesHuman(sizeBytes) : '');
+  return { sizeBytes, sizeText };
+}
+
 function renderCustomBodyTemplate(templateStr, item, activeLinks) {
   const first = activeLinks[0] || {};
+  const subItems = normalizePushSubItems(item);
+  const aliases = Array.isArray(item.aliases) ? item.aliases : [];
+  const { sizeBytes, sizeText } = resolvePushSizeMeta(item);
   const vars = {
     id: String(item.id || ''),
     title: String(item.title || ''),
@@ -75,6 +107,11 @@ function renderCustomBodyTemplate(templateStr, item, activeLinks) {
     provider: String(first.provider || ''),
     links_json: JSON.stringify(activeLinks),
     tags_json: JSON.stringify(Array.isArray(item.tags) ? item.tags : []),
+    aliases_json: JSON.stringify(aliases),
+    sub_items_json: JSON.stringify(subItems),
+    size_bytes: String(sizeBytes),
+    size_text: sizeText,
+    collection_count: String(subItems.length),
     generated_at: nowIso(),
   };
 
@@ -115,6 +152,46 @@ export function buildPushPayloadForPreset(preset, item, { bodyTemplate = '' } = 
   const first = activeLinks[0] || {};
   const generatedAt = nowIso();
   const pid = VALID_PRESET_IDS.has(preset) ? preset : 'custom_webhook';
+  const subItems = normalizePushSubItems(item);
+  const aliases = Array.isArray(item.aliases) ? item.aliases : [];
+  const tags = Array.isArray(item.tags) ? item.tags : [];
+  const { sizeBytes, sizeText } = resolvePushSizeMeta(item);
+  const collectionCount = subItems.length;
+
+  if (pid === 'heyang_pan_hub') {
+    const payload = {
+      schema: 'heyang-pan-hub-ingest/v1',
+      source: 'heyang-pan-workbench',
+      generatedAt,
+      id: item.id,
+      title: item.title,
+      aliases,
+      subItems,
+      collectionCount,
+      sizeBytes,
+      sizeText,
+      fileCount: Number(item.fileCount || 0),
+      category: item.category || '',
+      tags,
+      summary: item.summary || '',
+      links: activeLinks,
+      item: {
+        id: item.id,
+        title: item.title,
+        aliases,
+        subItems,
+        collectionCount,
+        sizeBytes,
+        sizeText,
+        fileCount: Number(item.fileCount || 0),
+        category: item.category || '',
+        tags,
+        summary: item.summary || '',
+        links: activeLinks,
+      },
+    };
+    return { body: JSON.stringify(payload), contentType: 'application/json; charset=utf-8', payload };
+  }
 
   if (pid === 'heyang_opc') {
     const manifest = {
@@ -126,11 +203,14 @@ export function buildPushPayloadForPreset(preset, item, { bodyTemplate = '' } = 
       item: {
         id: item.id,
         title: item.title,
-        aliases: item.aliases || [],
+        aliases,
+        subItems,
+        collectionCount,
         category: item.category || '',
-        tags: item.tags || [],
+        tags,
         summary: item.summary || '',
-        sizeBytes: Number(item.sizeBytes || 0),
+        sizeBytes,
+        sizeText,
         fileCount: Number(item.fileCount || 0),
         googleBackupStatus: item.googleBackupStatus || 'none',
         links: activeLinks,
@@ -145,9 +225,13 @@ export function buildPushPayloadForPreset(preset, item, { bodyTemplate = '' } = 
       generatedAt,
       id: item.id,
       title: item.title,
-      aliases: item.aliases || [],
+      aliases,
+      subItems,
+      collectionCount,
+      sizeBytes,
+      sizeText,
       category: item.category || '',
-      tags: item.tags || [],
+      tags,
       summary: item.summary || '',
       provider: first.provider || '',
       url: first.shareUrl || '',
@@ -165,7 +249,10 @@ export function buildPushPayloadForPreset(preset, item, { bodyTemplate = '' } = 
         主链接: first.shareUrl || '',
         提取码: first.passcode || '',
         网盘列表: activeLinks.map((l) => `${l.provider}: ${l.shareUrl}${l.passcode ? ` (${l.passcode})` : ''}`).join('\n'),
-        标签: Array.isArray(item.tags) ? item.tags.join(', ') : '',
+        标签: tags.join(', '),
+        合集容量: sizeText,
+        内层作品数: collectionCount,
+        内层作品清单: subItems.slice(0, 50).join('\n'),
         冷备状态: item.googleBackupStatus || 'none',
         更新时间: generatedAt,
       },
@@ -183,7 +270,10 @@ export function buildPushPayloadForPreset(preset, item, { bodyTemplate = '' } = 
             主链接: first.shareUrl || '',
             提取码: first.passcode || '',
             全部链接: activeLinks.map((l) => `${l.provider}: ${l.shareUrl}${l.passcode ? ` (${l.passcode})` : ''}`).join('\n'),
-            标签: Array.isArray(item.tags) ? item.tags.join(', ') : '',
+            标签: tags.join(', '),
+            合集容量: sizeText,
+            内层作品数: collectionCount,
+            内层作品清单: subItems.slice(0, 50).join('\n'),
             冷备状态: item.googleBackupStatus || 'none',
             更新时间: generatedAt,
           },
@@ -193,24 +283,35 @@ export function buildPushPayloadForPreset(preset, item, { bodyTemplate = '' } = 
     return { body: JSON.stringify(payload), contentType: 'application/json; charset=utf-8', payload };
   }
 
-  // custom_webhook 默认标准开放 JSON
+  // custom_webhook 默认标准开放 JSON（顶层与 item 双向透传 subItems / aliases / sizeBytes / sizeText / collectionCount，无缝兼容聚合站 POST /api/ingest）
   const payload = {
     event: 'heyang.library.push',
     schema: 'heyang-library-webhook/v1',
     generatedAt,
     producer: 'heyang-pan-workbench@1.0.0',
     visibility: 'commercial_public',
+    title: item.title,
+    category: item.category || '',
+    summary: item.summary || '',
+    aliases,
+    subItems,
+    collectionCount,
+    sizeBytes,
+    sizeText,
     item: {
       id: item.id,
       title: item.title,
-      aliases: item.aliases || [],
+      aliases,
+      subItems,
+      collectionCount,
       category: item.category || '',
       summary: item.summary || '',
-      sizeBytes: Number(item.sizeBytes || 0),
+      sizeBytes,
+      sizeText,
       fileCount: Number(item.fileCount || 0),
     },
     links: activeLinks,
-    tags: item.tags || [],
+    tags,
     googleBackup: {
       status: item.googleBackupStatus || 'none',
       path: item.googleBackupPath || '',

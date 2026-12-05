@@ -22,7 +22,7 @@ import { buildMcpAppHtml } from './app-shell.mjs'
 
 export const SERVER_INFO = Object.freeze({
   name: 'heyang-pan-workbench',
-  version: '1.1.0',
+  version: '1.1.1',
   title: '禾杨云盘工坊 (Heyang CloudDrive Studio)',
 })
 
@@ -113,6 +113,111 @@ function asToolResult(summaryText, structured) {
     content: [{ type: 'text', text }],
     structuredContent: safeStructured,
   }
+}
+
+function sanitizePushTarget(target) {
+  if (!target || typeof target !== 'object') return null
+  let baseUrl = ''
+  try {
+    const u = new URL(String(target.endpoint || ''))
+    baseUrl = `${u.protocol}//${u.host}${u.pathname}`
+  } catch {
+    baseUrl = String(target.endpoint || '')
+  }
+  const lastStatus =
+    target.lastTestOk === true
+      ? 'connected'
+      : target.lastTestOk === false
+        ? 'error'
+        : target.lastPushAt
+          ? 'pushed'
+          : 'untested'
+  return {
+    id: String(target.id || ''),
+    name: String(target.name || ''),
+    baseUrl,
+    protocol: String(target.preset || 'custom_webhook'),
+    method: String(target.method || 'POST'),
+    enabled: target.enabled !== false,
+    isDefault: Boolean(target.isDefault),
+    hasToken: Boolean(target.hasToken),
+    lastStatus,
+    lastTestAt: target.lastTestAt || null,
+    lastPushAt: target.lastPushAt || null,
+  }
+}
+
+function matchPushTarget(targets = [], { targetId = '', targetName = '' } = {}) {
+  const list = Array.isArray(targets) ? targets : []
+  const enabledList = list.filter((t) => t && t.enabled !== false)
+  const cleanId = String(targetId || '').trim()
+  const cleanName = String(targetName || '').trim()
+  if (cleanId) {
+    const hit = list.find((t) => String(t.id || '') === cleanId)
+    if (!hit) return { target: null, reason: `未找到 ID 为 ${cleanId} 的外部推送站点` }
+    if (hit.enabled === false) return { target: hit, disabled: true, reason: `推送站点「${hit.name}」当前已停用` }
+    return { target: hit }
+  }
+  if (cleanName) {
+    const norm = (s) =>
+      String(s || '')
+        .toLowerCase()
+        .replace(/[\s·•\-_—–/|.,:：()（）【】\[\]「」《》]+/g, '')
+    const rawLower = cleanName.toLowerCase()
+    const normKey = norm(cleanName)
+    const tokens = [
+      ...new Set([
+        ...(rawLower.match(/[a-z0-9.-]{2,}/g) || []),
+        ...(normKey.match(/[\u4e00-\u9fa5]{2}/g) || []),
+      ]),
+    ]
+    const score = (t) => {
+      const nameStr = String(t.name || '')
+      const epStr = String(t.endpoint || '').toLowerCase()
+      const normName = norm(nameStr)
+      const normEp = norm(epStr)
+      let sc = 0
+      if (normName && normName === normKey) sc = Math.max(sc, 100)
+      if (normName && normKey && (normName.includes(normKey) || (normKey.length >= 2 && normKey.includes(normName)))) {
+        sc = Math.max(sc, 88)
+      }
+      if (epStr && (epStr.includes(rawLower) || (normKey && normEp.includes(normKey)))) sc = Math.max(sc, 85)
+      if (tokens.length > 0) {
+        const hay = `${nameStr.toLowerCase()} ${epStr} ${String(t.preset || '').toLowerCase()}`
+        const hits = tokens.filter((tk) => hay.includes(tk)).length
+        if (hits > 0) sc = Math.max(sc, Math.round(40 + (hits / tokens.length) * 40))
+      }
+      if (/聚合|搜盘|网页|外部|导航|默认|站点/.test(cleanName)) {
+        if (/聚合|搜盘|so\.|heyang|导航|opc/i.test(`${nameStr} ${epStr}`)) sc = Math.max(sc, 65)
+        else if (t.isDefault) sc = Math.max(sc, 55)
+      }
+      return sc
+    }
+    const pick = (pool) => {
+      let best = null
+      let bestScore = 0
+      for (const t of pool) {
+        const sc = score(t)
+        if (sc > bestScore || (sc === bestScore && sc > 0 && t.isDefault && !best?.isDefault)) {
+          bestScore = sc
+          best = t
+        }
+      }
+      return bestScore > 0 ? best : null
+    }
+    const hitEnabled = pick(enabledList)
+    if (hitEnabled) return { target: hitEnabled }
+    if (enabledList.length === 1 && /聚合|网页|外部|站点|搜盘|默认/.test(cleanName)) {
+      return { target: enabledList[0] }
+    }
+    const hitAny = pick(list)
+    if (hitAny && hitAny.enabled === false) {
+      return { target: hitAny, disabled: true, reason: `推送站点「${hitAny.name}」当前已停用` }
+    }
+    return { target: null, reason: `未匹配到名为「${cleanName}」的外部推送站点` }
+  }
+  const def = enabledList.find((t) => t.isDefault) || enabledList[0] || null
+  return def ? { target: def } : { target: null, reason: '当前没有已启用的外部推送站点' }
 }
 
 export function buildMcpTools() {
@@ -893,6 +998,788 @@ export function buildMcpTools() {
             ? `已为 ${res.succeeded || res.results?.length || 0} 项网盘已有文件生成分享链${res.indexedCount ? `并收录入资料库 (${res.indexedCount} 条)` : ''}。`
             : res?.error || res?.message || '网盘已有文件建链失败。',
           res,
+        )
+      },
+    },
+    {
+      name: 'list_push_targets',
+      title: '查询外部推送站点清单',
+      description:
+        '列出所有已配置的外部推送站点与聚合网页（例如「禾杨智绘 · 聚合搜盘」so.heyangai.com、Webhook、飞书/钉钉表格等），严格脱敏不返回任何密钥。',
+      inputSchema: {
+        type: 'object',
+        properties: {
+          enabledOnly: { type: 'boolean', description: '可选：是否仅返回已启用的外部推送站点（默认 false）' },
+        },
+        additionalProperties: true,
+      },
+      async execute(args = {}) {
+        const res = await apiCall('/api/push-targets', 'GET')
+        const rawList = Array.isArray(res?.targets) ? res.targets : []
+        const filtered = args.enabledOnly === true ? rawList.filter((t) => t.enabled !== false) : rawList
+        const targets = filtered.map((t) => sanitizePushTarget(t)).filter(Boolean)
+        const structured = {
+          ok: Boolean(res?.ok !== false),
+          total: targets.length,
+          enabledCount: targets.filter((t) => t.enabled).length,
+          targets,
+        }
+        return asToolResult(
+          `已查询到 ${targets.length} 个外部推送站点（已启用 ${structured.enabledCount} 个）。`,
+          structured,
+        )
+      },
+    },
+    {
+      name: 'push_to_external_site',
+      title: '推送资料至外部聚合站点',
+      description:
+        '将商业资料库条目或直接提供的网盘分享链接真实推送至外部聚合站点/网页（如「禾杨智绘 · 聚合搜盘」so.heyangai.com）。支持站点名/域名模糊匹配；若提供 shareUrl 将自动入库或复用同链接条目（尊重用户指定 title）后再推送。',
+      inputSchema: {
+        type: 'object',
+        properties: {
+          targetId: { type: 'string', description: '可选：目标推送站点 ID' },
+          targetName: { type: 'string', description: '可选：目标站点名称或域名关键词（如 禾杨智绘·聚合搜盘 / 聚合网页 / so.heyangai.com）' },
+          libraryItemIds: {
+            type: 'array',
+            items: { type: 'string' },
+            description: '可选：待推送的商业资料库条目 ID 列表',
+          },
+          query: { type: 'string', description: '可选：按关键词在资料库中检索待推送条目' },
+          title: { type: 'string', description: '可选：资源正式名称/发布标题（尊重用户明确指定的标题）' },
+          shareUrl: { type: 'string', description: '可选：网盘分享链接（未入库时自动收录进 03 资料库再推送）' },
+          provider: { type: 'string', description: '可选：网盘类型（可由链接自动识别）' },
+          passcode: { type: 'string', description: '可选：分享提取码' },
+          category: { type: 'string', description: '可选：资料分类' },
+          summary: { type: 'string', description: '可选：资料简介说明' },
+          latest: { type: 'boolean', description: '可选：未指定条目时设为 true 推送资料库最新 1 条' },
+        },
+        additionalProperties: true,
+      },
+      async execute(args = {}) {
+        const listRes = await apiCall('/api/push-targets', 'GET')
+        const allTargets = Array.isArray(listRes?.targets) ? listRes.targets : []
+        if (!allTargets.length) {
+          return asToolResult('尚未配置外部推送站点，请先在外部推送中心添加站点。', {
+            ok: false,
+            code: 'NO_PUSH_TARGET_CONFIGURED',
+          })
+        }
+        const matched = matchPushTarget(allTargets, {
+          targetId: args.targetId || '',
+          targetName: args.targetName || '',
+        })
+        if (!matched.target || matched.disabled) {
+          return asToolResult(matched.reason || '未找到匹配的可用外部推送站点。', {
+            ok: false,
+            code: matched.disabled ? 'PUSH_TARGET_DISABLED' : 'PUSH_TARGET_NOT_FOUND',
+            message: matched.reason,
+            availableTargets: allTargets.map((t) => sanitizePushTarget(t)),
+          })
+        }
+        const target = matched.target
+        const safeTarget = sanitizePushTarget(target)
+        const itemIds = []
+        const autoIndexedItems = []
+        const cleanTitle = String(args.title || '').trim()
+        const cleanSummary = String(args.summary || '').trim()
+        const cleanCategory = String(args.category || '').trim()
+        const cleanPasscode = String(args.passcode || '').trim()
+
+        const rawIds = Array.isArray(args.libraryItemIds)
+          ? args.libraryItemIds
+          : Array.isArray(args.itemIds)
+            ? args.itemIds
+            : args.itemId || args.libraryItemId
+              ? [args.itemId || args.libraryItemId]
+              : []
+        for (const id of rawIds) {
+          const s = String(id || '').trim()
+          if (s && !itemIds.includes(s)) itemIds.push(s)
+        }
+        if (itemIds.length === 1 && (cleanTitle || cleanSummary || cleanCategory)) {
+          const patch = {}
+          if (cleanTitle) patch.title = cleanTitle
+          if (cleanSummary) patch.summary = cleanSummary
+          if (cleanCategory) patch.category = cleanCategory
+          await apiCall(`/api/library/${encodeURIComponent(itemIds[0])}`, 'PATCH', patch)
+        }
+
+        const cleanUrl = String(args.shareUrl || args.url || '').trim()
+        if (cleanUrl) {
+          const qs = new URLSearchParams({ q: cleanUrl, limit: '30' })
+          const found = await apiCall(`/api/library?${qs.toString()}`, 'GET')
+          const existing = (Array.isArray(found?.items) ? found.items : []).find((it) =>
+            (it.links || []).some((l) => String(l.shareUrl || '').trim() === cleanUrl),
+          )
+          if (existing) {
+            const patch = {}
+            if (cleanTitle && cleanTitle !== existing.title) patch.title = cleanTitle
+            if (cleanSummary && cleanSummary !== existing.summary) patch.summary = cleanSummary
+            if (cleanCategory) patch.category = cleanCategory
+            if (Object.keys(patch).length > 0) {
+              await apiCall(`/api/library/${encodeURIComponent(existing.id)}`, 'PATCH', patch)
+            }
+            if (!itemIds.includes(existing.id)) itemIds.push(existing.id)
+            autoIndexedItems.push({
+              id: existing.id,
+              title: cleanTitle || existing.title,
+              action: Object.keys(patch).length > 0 ? 'reused_and_updated' : 'reused',
+            })
+          } else {
+            const created = await apiCall('/api/library', 'POST', {
+              title: cleanTitle || '网盘分享资料',
+              category: cleanCategory,
+              summary: cleanSummary,
+              sourceType: 'mcp_push',
+              links: [
+                {
+                  provider: String(args.provider || '').trim(),
+                  shareUrl: cleanUrl,
+                  passcode: cleanPasscode,
+                  status: 'alive',
+                  alive: true,
+                },
+              ],
+            })
+            if (created?.item?.id) {
+              if (!itemIds.includes(created.item.id)) itemIds.push(created.item.id)
+              autoIndexedItems.push({ id: created.item.id, title: created.item.title, action: 'created' })
+            }
+          }
+        }
+
+        const cleanQuery = String(args.query || '').trim()
+        if (!itemIds.length && cleanQuery) {
+          const qs = new URLSearchParams({ q: cleanQuery, limit: '10' })
+          const found = await apiCall(`/api/library?${qs.toString()}`, 'GET')
+          const items = Array.isArray(found?.items) ? found.items : []
+          const exact = items.find((it) => String(it.title || '').trim().toLowerCase() === cleanQuery.toLowerCase())
+          for (const it of exact ? [exact] : items) {
+            if (it?.id && !itemIds.includes(it.id)) itemIds.push(it.id)
+          }
+        }
+
+        if (!itemIds.length && cleanTitle) {
+          const qs = new URLSearchParams({ q: cleanTitle, limit: '5' })
+          const found = await apiCall(`/api/library?${qs.toString()}`, 'GET')
+          for (const it of Array.isArray(found?.items) ? found.items : []) {
+            if (it?.id && !itemIds.includes(it.id)) itemIds.push(it.id)
+          }
+        }
+
+        if (!itemIds.length && args.latest === true) {
+          const latestRes = await apiCall('/api/library?limit=1', 'GET')
+          if (latestRes?.items?.[0]?.id) itemIds.push(latestRes.items[0].id)
+        }
+
+        if (!itemIds.length) {
+          return asToolResult('未找到待推送的资料条目，请提供 libraryItemIds、query、shareUrl 或设置 latest: true。', {
+            ok: false,
+            code: 'NO_ITEMS_TO_PUSH',
+            target: safeTarget,
+          })
+        }
+
+        if (itemIds.length === 1) {
+          const pushRes = await apiCall(`/api/library/${encodeURIComponent(itemIds[0])}/push`, 'POST', {
+            targetId: target.id,
+          })
+          const structured = {
+            ok: Boolean(pushRes?.ok),
+            written: Boolean(pushRes?.ok),
+            target: safeTarget,
+            totalItems: 1,
+            succeededCount: pushRes?.ok ? 1 : 0,
+            failedCount: pushRes?.ok ? 0 : 1,
+            autoIndexedItems,
+            result: pushRes,
+          }
+          return asToolResult(
+            pushRes?.message || (pushRes?.ok ? `已推送至「${safeTarget.name}」。` : `推送至「${safeTarget.name}」失败。`),
+            structured,
+          )
+        }
+
+        const batchRes = await apiCall('/api/library/batch-push', 'POST', {
+          itemIds,
+          targetId: target.id,
+        })
+        const structured = {
+          ok: Boolean(batchRes?.ok),
+          written: Boolean(batchRes?.ok),
+          target: safeTarget,
+          totalItems: batchRes?.total || itemIds.length,
+          succeededCount: Number(batchRes?.succeeded || 0),
+          failedCount: Number(batchRes?.failed || 0),
+          autoIndexedItems,
+          result: batchRes,
+        }
+        return asToolResult(
+          batchRes?.message || `已向「${safeTarget.name}」批量推送 ${structured.succeededCount}/${structured.totalItems} 条资料。`,
+          structured,
+        )
+      },
+    },
+    {
+      name: 'inspect_share_tree',
+      title: '免登录钻取分享目录树',
+      description:
+        '免登录钻取任意网盘分享链接内部目录树（夸克/百度/UC/阿里/迅雷），返回文件清单、子目录作品名 (subItems)、总大小及是否 ≥ 10GB 大合集标识。',
+      inputSchema: {
+        type: 'object',
+        properties: {
+          shareUrl: { type: 'string', description: '待钻取的网盘分享链接' },
+          passcode: { type: 'string', description: '提取码（可选）' },
+          provider: { type: 'string', description: '可选网盘类型，留空自动识别' },
+          dirId: { type: 'string', description: '可选子目录 ID' },
+          dirPath: { type: 'string', description: '可选子目录路径（百度适用）' },
+          keyword: { type: 'string', description: '可选筛选关键词' },
+        },
+        additionalProperties: true,
+      },
+      async execute(args = {}) {
+        const cleanUrl = String(args.shareUrl || args.url || '').trim()
+        if (!cleanUrl) return asToolResult('请提供分享链接 shareUrl。', { ok: false, code: 'INVALID_SHARE_URL' })
+        const res = await apiCall('/api/discover/inspect-share', 'POST', {
+          shareUrl: cleanUrl,
+          passcode: String(args.passcode || args.pwd || '').trim(),
+          provider: String(args.provider || '').trim(),
+          dirId: args.dirId ?? '',
+          dirPath: args.dirPath ?? '',
+          keyword: String(args.keyword || '').trim(),
+        })
+        const items = Array.isArray(res?.items) ? res.items : []
+        const totalSizeBytes = Number(
+          res?.totalSizeBytes || items.reduce((acc, it) => acc + Math.max(0, Number(it?.sizeBytes || it?.size || 0)), 0),
+        )
+        const subItems = [...new Set(items.map((it) => String(it?.name || '').trim()).filter(Boolean))].slice(0, 40)
+        const structured = {
+          ...res,
+          totalSizeBytes,
+          isLargeCollection: totalSizeBytes >= 10 * 1024 * 1024 * 1024,
+          subItems,
+        }
+        return asToolResult(
+          res?.ok
+            ? `目录树钻取完成：共 ${items.length} 项（总大小 ${res.totalSizeText || `${(totalSizeBytes / (1024 ** 3)).toFixed(2)} GB`}）。`
+            : res?.message || '目录树钻取失败。',
+          structured,
+        )
+      },
+    },
+    {
+      name: 'manage_sources',
+      title: '聚合搜盘源管理与一键测通',
+      description:
+        '查看全部已配置的聚合搜盘源（158 / Pan-Relay / 禾杨智绘聚合搜盘 / 个人资源站），支持 action="list" | "toggle" | "test" 启停某个源或一键测通（严格脱敏不返回密钥与 Cookie）。',
+      inputSchema: {
+        type: 'object',
+        properties: {
+          action: { type: 'string', description: '操作：list（默认）| toggle | test' },
+          sourceId: { type: 'string', description: '目标搜索源 ID' },
+          sourceName: { type: 'string', description: '目标搜索源名称关键词模糊匹配' },
+          enabled: { type: 'boolean', description: 'action=toggle 时的目标启停状态' },
+          keyword: { type: 'string', description: 'action=test 时的测试关键词' },
+        },
+        additionalProperties: true,
+      },
+      async execute(args = {}) {
+        const action = String(args.action || 'list').trim().toLowerCase()
+        const listRes = await apiCall('/api/sources', 'GET')
+        const rawSources = Array.isArray(listRes?.sources) ? listRes.sources : []
+        const sanitize = (s) => ({
+          id: String(s?.id || ''),
+          name: String(s?.name || ''),
+          type: String(s?.type || ''),
+          baseUrl: String(s?.baseUrl || ''),
+          enabled: s?.enabled !== false,
+          priority: Number(s?.priority || 10),
+          hasApiKey: Boolean(s?.hasApiKey),
+          hasCookie: Boolean(s?.hasCookie),
+          lastStatus: String(s?.lastStatus || 'unknown'),
+        })
+        const findOne = () => {
+          const sid = String(args.sourceId || '').trim()
+          if (sid) return rawSources.find((s) => s.id === sid) || null
+          const sn = String(args.sourceName || args.name || '').trim().toLowerCase()
+          if (!sn) return null
+          return (
+            rawSources.find((s) => String(s.name || '').toLowerCase() === sn) ||
+            rawSources.find((s) => `${s.name} ${s.baseUrl} ${s.type}`.toLowerCase().includes(sn)) ||
+            null
+          )
+        }
+        if (action === 'list') {
+          const sources = rawSources.map(sanitize)
+          return asToolResult(`共配置 ${sources.length} 个聚合搜索源（启用 ${sources.filter((s) => s.enabled).length} 个）。`, {
+            ok: true,
+            action: 'list',
+            total: sources.length,
+            enabledCount: sources.filter((s) => s.enabled).length,
+            sources,
+          })
+        }
+        if (action === 'toggle') {
+          const hit = findOne()
+          if (!hit) return asToolResult('未找到匹配的聚合搜索源。', { ok: false, code: 'SOURCE_NOT_FOUND', sources: rawSources.map(sanitize) })
+          const nextEnabled = args.enabled !== undefined ? Boolean(args.enabled) : !hit.enabled
+          const upd = await apiCall(`/api/sources/${encodeURIComponent(hit.id)}`, 'PATCH', { enabled: nextEnabled })
+          return asToolResult(`搜索源「${hit.name}」已${nextEnabled ? '启用' : '停用'}。`, {
+            ok: Boolean(upd?.ok),
+            action: 'toggle',
+            source: upd?.source ? sanitize(upd.source) : sanitize({ ...hit, enabled: nextEnabled }),
+          })
+        }
+        if (action === 'test') {
+          const hit = findOne()
+          if (hit) {
+            const tr = await apiCall(`/api/sources/${encodeURIComponent(hit.id)}/test`, 'POST', { keyword: String(args.keyword || '').trim() })
+            return asToolResult(tr?.ok ? `搜索源「${hit.name}」测通成功。` : `搜索源「${hit.name}」测通失败。`, {
+              ok: Boolean(tr?.ok),
+              action: 'test',
+              source: sanitize(hit),
+              result: tr,
+            })
+          }
+          const enabledSources = rawSources.filter((s) => s.enabled !== false)
+          const results = []
+          for (const s of enabledSources) {
+            const tr = await apiCall(`/api/sources/${encodeURIComponent(s.id)}/test`, 'POST', { keyword: String(args.keyword || '').trim() })
+            results.push({ source: sanitize(s), ok: Boolean(tr?.ok), latencyMs: Number(tr?.latencyMs || 0), message: tr?.message || '' })
+          }
+          const passedCount = results.filter((r) => r.ok).length
+          return asToolResult(`已完成 ${results.length} 个启用搜索源测通：通过 ${passedCount} 个。`, {
+            ok: passedCount > 0 || results.length === 0,
+            action: 'test',
+            testedCount: results.length,
+            passedCount,
+            results,
+          })
+        }
+        return asToolResult('action 仅支持 list | toggle | test。', { ok: false, code: 'INVALID_ACTION' })
+      },
+    },
+    {
+      name: 'get_bridge_policy',
+      title: '查看智能跨盘双模缓存策略',
+      description: '查询智能跨盘双模缓存模式（smart | staged_disk | zero_disk）、阈值 bridgeDiskThresholdGb（默认 50 GB）及本机实时磁盘剩余空间。',
+      inputSchema: { type: 'object', properties: {}, additionalProperties: true },
+      async execute() {
+        const res = await apiCall('/api/settings/bridge', 'GET')
+        return asToolResult(
+          `当前跨盘缓存策略：${res?.bridgeCacheMode || 'smart'}，阈值 ${res?.bridgeDiskThresholdGb ?? 50} GB，可用磁盘 ${res?.freeDiskText || '未知'}。`,
+          res,
+        )
+      },
+    },
+    {
+      name: 'update_bridge_policy',
+      title: '修改智能跨盘双模缓存策略',
+      description: '修改并持久化跨盘双模缓存模式（smart | staged_disk | zero_disk）、阈值 bridgeDiskThresholdGb（1~500 GB）与安全临时缓存目录。',
+      inputSchema: {
+        type: 'object',
+        properties: {
+          bridgeCacheMode: { type: 'string', description: 'smart | staged_disk | zero_disk' },
+          bridgeDiskThresholdGb: { type: 'number', description: '整包暂存上限阈值（GB，1~500，默认 50）' },
+          bridgeTempDir: { type: 'string', description: '可选：自定义临时缓存目录（空串恢复默认）' },
+        },
+        additionalProperties: true,
+      },
+      async execute(args = {}) {
+        const patch = {}
+        if (args.bridgeCacheMode !== undefined) patch.bridgeCacheMode = args.bridgeCacheMode
+        if (args.bridgeDiskThresholdGb !== undefined) patch.bridgeDiskThresholdGb = Number(args.bridgeDiskThresholdGb)
+        if (args.bridgeTempDir !== undefined) patch.bridgeTempDir = String(args.bridgeTempDir)
+        const res = await apiCall('/api/settings/bridge', 'PUT', patch)
+        return asToolResult(
+          res?.ok
+            ? `跨盘缓存策略已更新：${res.bridgeCacheMode} / 阈值 ${res.bridgeDiskThresholdGb} GB。`
+            : res?.message || '跨盘缓存策略更新失败。',
+          res,
+        )
+      },
+    },
+    {
+      name: 'get_folder_sizes',
+      title: '异步统计网盘文件夹体积与高收益大合集',
+      description: '统计指定网盘账号文件夹（或当前目录全部子文件夹）的真实总大小与文件数，自动筛选 ≥ 10GB 高收益大合集。',
+      inputSchema: {
+        type: 'object',
+        properties: {
+          accountId: { type: 'string', description: '目标网盘账号 ID' },
+          dirId: { type: 'string', description: '可选目录 ID（未传 folders 时自动列此目录）' },
+          dirPath: { type: 'string', description: '可选目录路径（默认 /）' },
+          folders: {
+            type: 'array',
+            items: {
+              type: 'object',
+              properties: {
+                id: { type: 'string' },
+                fid: { type: 'string' },
+                path: { type: 'string' },
+                name: { type: 'string' },
+              },
+              additionalProperties: true,
+            },
+            description: '可选指定文件夹数组',
+          },
+          deep: { type: 'boolean', description: '是否深度递归统计（默认 false）' },
+          minLargeGb: { type: 'number', description: '大合集判定阈值 GB（默认 10）' },
+        },
+        additionalProperties: true,
+      },
+      async execute(args = {}) {
+        const aid = String(args.accountId || '').trim()
+        if (!aid) return asToolResult('请提供目标网盘账号 ID (accountId)。', { ok: false, code: 'ACCOUNT_ID_REQUIRED' })
+        let folders = Array.isArray(args.folders) ? args.folders : []
+        if (!folders.length) {
+          const qs = new URLSearchParams({ accountId: aid })
+          if (args.dirId) qs.set('dirId', String(args.dirId))
+          if (args.dirPath) qs.set('dirPath', String(args.dirPath))
+          const listed = await apiCall(`/api/files/list?${qs.toString()}`, 'GET')
+          if (!listed?.ok) return asToolResult(listed?.message || '读取目录失败。', listed)
+          folders = (listed.items || [])
+            .filter((it) => it?.isDir && !it?.systemProtected)
+            .map((it) => ({ id: String(it.id || it.fid || ''), path: String(it.path || ''), name: String(it.name || '') }))
+        }
+        const res = await apiCall('/api/files/folder-sizes', 'POST', { accountId: aid, folders, deep: Boolean(args.deep) })
+        const minBytes = Math.max(0.1, Number(args.minLargeGb || 10)) * 1024 * 1024 * 1024
+        const nameByKey = new Map(folders.map((f) => [String(f.id || f.fid || f.path || '').trim(), String(f.name || '').trim()]))
+        const rawResults = res?.results
+        const resultList = Array.isArray(rawResults)
+          ? rawResults
+          : rawResults && typeof rawResults === 'object'
+            ? Object.entries(rawResults).map(([k, v]) => ({
+                ...(v && typeof v === 'object' ? v : {}),
+                key: k,
+                name: String(v?.name || nameByKey.get(k) || nameByKey.get(String(v?.id || '')) || k),
+              }))
+            : []
+        const largeCollections = resultList.filter((r) => Number(r?.sizeBytes ?? r?.totalBytes ?? 0) >= minBytes)
+        return asToolResult(
+          `已完成 ${resultList.length} 个文件夹体积统计，发现 ${largeCollections.length} 个 ≥ ${args.minLargeGb || 10}GB 大合集。`,
+          { ...res, items: resultList, largeCollectionCount: largeCollections.length, largeCollections },
+        )
+      },
+    },
+    {
+      name: 'probe_pool_accounts',
+      title: '一键探活多盘号池与剩余空间',
+      description: '一键探活指定账号、指定网盘或全部 7 盘商业号池，实时汇报在线数、异常数与各盘剩余容量。',
+      inputSchema: {
+        type: 'object',
+        properties: {
+          accountId: { type: 'string', description: '可选：仅探活指定账号 ID' },
+          provider: { type: 'string', description: '可选：仅探活指定网盘（quark|baidu|uc|xunlei|aliyun|caiyun|google_drive）' },
+        },
+        additionalProperties: true,
+      },
+      async execute(args = {}) {
+        const aid = String(args.accountId || '').trim()
+        if (aid) {
+          const res = await apiCall(`/api/pool/accounts/${encodeURIComponent(aid)}/probe`, 'POST', {})
+          return asToolResult(res?.ok ? `账号 ${aid} 探活在线。` : `账号 ${aid} 探活失败。`, res)
+        }
+        const res = await apiCall('/api/pool/probe-all', 'POST', { provider: String(args.provider || '').trim() })
+        return asToolResult(
+          `号池探活完成：在线 ${res?.succeeded || 0}/${res?.total || 0} 个账号。`,
+          res,
+        )
+      },
+    },
+    {
+      name: 'retry_failed_task',
+      title: '失败网盘增量补跑',
+      description: '查看失败或部分成功任务并一键触发「仅补同步/补传失败盘」，自动跳过已成功盘并合并回原资料库条目。',
+      inputSchema: {
+        type: 'object',
+        properties: {
+          taskId: { type: 'string', description: '待增量补跑的任务 ID；留空则返回失败任务清单' },
+          providers: { type: 'array', items: { type: 'string' }, description: '可选：显式指定补跑网盘列表' },
+          autoLatest: { type: 'boolean', description: '未传 taskId 时设为 true 自动补跑最近失败任务' },
+        },
+        additionalProperties: true,
+      },
+      async execute(args = {}) {
+        let tid = String(args.taskId || '').trim()
+        if (!tid) {
+          const listRes = await apiCall('/api/tasks?limit=50', 'GET')
+          const retryable = (Array.isArray(listRes?.tasks) ? listRes.tasks : []).filter(
+            (t) => ['local_ingest', 'batch_relay'].includes(t.type) && (t.status === 'failed' || Boolean(t?.result?.partial)),
+          )
+          if (args.autoLatest === true && retryable[0]?.id) {
+            tid = retryable[0].id
+          } else {
+            return asToolResult(`找到 ${retryable.length} 条可增量补跑的失败/部分成功任务。`, {
+              ok: true,
+              mode: 'list_retryable',
+              count: retryable.length,
+              tasks: retryable,
+            })
+          }
+        }
+        const res = await apiCall(`/api/tasks/${encodeURIComponent(tid)}/retry-failed`, 'POST', {
+          providers: Array.isArray(args.providers) ? args.providers : [],
+        })
+        return asToolResult(res?.message || (res?.ok ? '已触发失败盘增量补跑。' : '增量补跑触发失败。'), res)
+      },
+    },
+    {
+      name: 'update_library_item',
+      title: '资料库元数据维护与死链清理',
+      description: '修改 03 资料库条目的标题、分类、简介、标签、别名/内层子作品索引 (aliases/subItems)，或执行清理失效死链条目 (action="cleanup_dead")。',
+      inputSchema: {
+        type: 'object',
+        properties: {
+          action: { type: 'string', description: 'update（默认）| cleanup_dead' },
+          itemId: { type: 'string', description: '资料库条目 ID' },
+          title: { type: 'string', description: '新标题' },
+          category: { type: 'string', description: '新分类' },
+          summary: { type: 'string', description: '新简介' },
+          tags: { type: 'array', items: { type: 'string' }, description: '标签数组' },
+          aliases: { type: 'array', items: { type: 'string' }, description: '搜索别名数组' },
+          subItems: { type: 'array', items: { type: 'string' }, description: '内层子作品索引数组（自动并入 aliases）' },
+          cleanupMode: { type: 'string', description: 'delete_dead_items | prune_dead_links' },
+          itemIds: { type: 'array', items: { type: 'string' }, description: 'cleanup_dead 时可选限定条目 ID 列表' },
+        },
+        additionalProperties: true,
+      },
+      async execute(args = {}) {
+        const action = String(args.action || 'update').trim().toLowerCase()
+        if (action === 'cleanup_dead') {
+          const res = await apiCall('/api/library/cleanup-dead', 'POST', {
+            mode: args.cleanupMode || 'delete_dead_items',
+            itemIds: Array.isArray(args.itemIds) ? args.itemIds : [],
+          })
+          return asToolResult(res?.message || '死链清理完成。', res)
+        }
+        const id = String(args.itemId || args.id || '').trim()
+        if (!id) return asToolResult('请提供资料条目 ID (itemId)。', { ok: false, code: 'ITEM_ID_REQUIRED' })
+        const patch = {}
+        if (args.title !== undefined) patch.title = String(args.title)
+        if (args.category !== undefined) patch.category = String(args.category)
+        if (args.summary !== undefined) patch.summary = String(args.summary)
+        if (Array.isArray(args.tags)) patch.tags = args.tags
+        if (Array.isArray(args.subItems)) {
+          patch.subItems = [...new Set(args.subItems.map(String).filter(Boolean))].slice(0, 500)
+        }
+        if (Array.isArray(args.aliases) || Array.isArray(args.subItems)) {
+          const existing = await apiCall(`/api/library/${encodeURIComponent(id)}`, 'GET').catch(() => ({}))
+          const baseAliases = !Array.isArray(args.aliases) && Array.isArray(existing?.item?.aliases) ? existing.item.aliases : []
+          patch.aliases = [...new Set([...baseAliases, ...(args.aliases || []), ...(args.subItems || [])].map(String).filter(Boolean))]
+        }
+        const res = await apiCall(`/api/library/${encodeURIComponent(id)}`, 'PATCH', patch)
+        return asToolResult(res?.ok ? `资料库条目 ${id} 已更新。` : res?.message || '资料库更新失败。', res)
+      },
+    },
+    {
+      name: 'list_cloud_files',
+      title: '在线浏览云盘目录文件',
+      description: '浏览指定商业号池网盘账号的云端目录文件列表，辅助定位历史大合集文件夹或待整理文件。',
+      inputSchema: {
+        type: 'object',
+        properties: {
+          accountId: { type: 'string', description: '目标网盘账号 ID' },
+          dirId: { type: 'string', description: '目录 ID（可选）' },
+          dirPath: { type: 'string', description: '目录路径（默认 /）' },
+          page: { type: 'number', description: '页码（默认 1）' },
+          size: { type: 'number', description: '每页条数（默认 50）' },
+        },
+        additionalProperties: true,
+      },
+      async execute(args = {}) {
+        const aid = String(args.accountId || '').trim()
+        if (!aid) return asToolResult('请提供账号 ID (accountId)。', { ok: false, code: 'ACCOUNT_ID_REQUIRED' })
+        const qs = new URLSearchParams({ accountId: aid, page: String(args.page || 1), size: String(args.size || 50) })
+        if (args.dirId) qs.set('dirId', String(args.dirId))
+        if (args.dirPath) qs.set('dirPath', String(args.dirPath))
+        const res = await apiCall(`/api/files/list?${qs.toString()}`, 'GET')
+        return asToolResult(`目录读取完成：共 ${Array.isArray(res?.items) ? res.items.length : 0} 项。`, res)
+      },
+    },
+    {
+      name: 'auto_monetize_pipeline',
+      title: '一键全自动变现流水线',
+      description:
+        '【旗舰一条龙变现流水线】自动串联 5 大核心环节：Step 1 多源搜盘+私有库优先+测活选优 → Step 2 智能双模跨盘转存换链并入库（顺手索引子作品）→ Step 3 自动推送上线至聚合网页（如「禾杨智绘 · 聚合搜盘」）→ Step 4 自动产出多平台爆款推广文案 → Step 5 返回完整结构化战报回执。',
+      inputSchema: {
+        type: 'object',
+        properties: {
+          query: { type: 'string', description: '待搜寻与变现的资源关键词' },
+          targetProviders: { type: 'array', items: { type: 'string' }, description: '目标分发网盘数组，留空自动选全部在线主盘' },
+          category: { type: 'string', description: '可选品类过滤' },
+          customTitle: { type: 'string', description: '可选自定义发布标题' },
+          pushToSite: { type: 'boolean', description: '是否自动推送上线至聚合网页（默认 true）' },
+          targetSiteName: { type: 'string', description: '可选目标外部推送站名或域名' },
+          promoPlatforms: { type: 'array', items: { type: 'string' }, description: '推广文案平台数组，默认 ["xiaohongshu","qq_group","community"]' },
+          checkLinks: { type: 'boolean', description: '是否对候选外部链接测活选优（默认 true）' },
+          autoSelectBest: { type: 'boolean', description: '是否自动按存活度择优选链（默认 true）' },
+        },
+        additionalProperties: true,
+      },
+      async execute(args = {}) {
+        const query = String(args.query || '').trim()
+        if (!query) return asToolResult('请提供搜索关键词 query。', { ok: false, code: 'QUERY_REQUIRED' })
+        const wantPush = args.pushToSite !== false
+        const wantCheck = args.checkLinks !== false
+        const promoPlatforms =
+          Array.isArray(args.promoPlatforms) && args.promoPlatforms.length > 0
+            ? args.promoPlatforms.map(String)
+            : ['xiaohongshu', 'qq_group', 'community']
+
+        let targetProviders = Array.isArray(args.targetProviders) ? args.targetProviders.map((p) => String(p).toLowerCase()).filter(Boolean) : []
+        if (!targetProviders.length) {
+          const ov = await apiCall('/api/pool/overview', 'GET').catch(() => ({}))
+          targetProviders = [
+            ...new Set(
+              (Array.isArray(ov?.accounts) ? ov.accounts : [])
+                .filter((a) => a && a.enabled !== false && a.hasCredential && a.provider !== 'google_drive' && a.status !== 'circuit_open')
+                .map((a) => String(a.provider).toLowerCase()),
+            ),
+          ]
+        }
+        if (!targetProviders.length) targetProviders = ['quark', 'baidu']
+
+        // Step 1: 查私有库 + 多源搜盘 + 测活选优
+        const libSearch = await apiCall(`/api/library?q=${encodeURIComponent(query)}&limit=10`, 'GET').catch(() => ({}))
+        const bestPrivate = (Array.isArray(libSearch?.items) ? libSearch.items : []).find(
+          (it) => (it.links || []).some((l) => l.shareUrl && l.status !== 'dead' && !l.isVoid),
+        )
+        const disc = await apiCall('/api/discover/search', 'POST', {
+          query,
+          category: args.category || 'all',
+          checkLinks: wantCheck,
+          limit: 20,
+        })
+        const candidates = (Array.isArray(disc?.items) ? disc.items : []).filter((it) => it?.shareUrl || it?.url)
+        const aliveList = candidates.filter((it) => it.alive !== false && it.checkStatus !== 'dead')
+
+        let selectedSource = null
+        let libraryItem = null
+        let missingTargets = [...targetProviders]
+        if (bestPrivate) {
+          const healthy = (bestPrivate.links || []).filter((l) => l.shareUrl && l.status !== 'dead' && !l.isVoid)
+          const covered = new Set(healthy.map((l) => String(l.provider || '').toLowerCase()))
+          missingTargets = targetProviders.filter((p) => !covered.has(p))
+          libraryItem = bestPrivate
+          selectedSource = {
+            title: bestPrivate.title,
+            shareUrl: healthy[0]?.shareUrl || '',
+            passcode: healthy[0]?.passcode || '',
+            provider: healthy[0]?.provider || '',
+            fromLibrary: true,
+          }
+        } else if (aliveList.length > 0) {
+          const top = aliveList.find((c) => c.alive === true || c.checkStatus === 'alive') || aliveList[0]
+          selectedSource = {
+            title: String(top.title || query),
+            shareUrl: String(top.shareUrl || top.url),
+            passcode: String(top.passcode || top.pwd || ''),
+            provider: String(top.provider || ''),
+            fromLibrary: false,
+          }
+        }
+
+        if (!selectedSource?.shareUrl) {
+          return asToolResult(`未找到「${query}」的可用存活资源，流水线已终止。`, {
+            ok: false,
+            query,
+            steps: { searchAndSelect: { status: 'failed', matchedCount: candidates.length } },
+          })
+        }
+
+        const resolvedTitle = String(args.customTitle || selectedSource.title || query).trim()
+        let subItems = []
+        const inspectRes = await apiCall('/api/discover/inspect-share', 'POST', {
+          shareUrl: selectedSource.shareUrl,
+          passcode: selectedSource.passcode || '',
+        }).catch(() => ({}))
+        if (inspectRes?.ok && Array.isArray(inspectRes.items)) {
+          subItems = [...new Set(inspectRes.items.map((it) => String(it?.name || '').trim()).filter(Boolean))].slice(0, 30)
+        }
+
+        // Step 2: 跨盘转存入库（若私有库已全覆盖则直接复用）
+        let relayStep = { status: 'reused', libraryItemId: libraryItem?.id || '' }
+        if (!libraryItem || missingTargets.length > 0) {
+          const relayRes = await apiCall('/api/discover/relay', 'POST', {
+            items: [{ title: resolvedTitle, shareUrl: selectedSource.shareUrl, passcode: selectedSource.passcode || '' }],
+            targetProviders: missingTargets,
+            saveToLibrary: true,
+            mergeIntoLibraryItemId: libraryItem?.id || '',
+          })
+          const firstRes = Array.isArray(relayRes?.results) ? relayRes.results[0] : relayRes
+          const itemId = firstRes?.libraryItem?.id || firstRes?.libraryItemId || libraryItem?.id || ''
+          if (itemId) {
+            if (subItems.length > 0 || args.customTitle) {
+              await apiCall(`/api/library/${encodeURIComponent(itemId)}`, 'PATCH', {
+                ...(args.customTitle ? { title: resolvedTitle } : {}),
+                ...(subItems.length > 0 ? { aliases: subItems, subItems } : {}),
+              }).catch(() => ({}))
+            }
+            const refreshed = await apiCall(`/api/library/${encodeURIComponent(itemId)}`, 'GET').catch(() => ({}))
+            libraryItem = refreshed?.item || firstRes?.libraryItem || libraryItem
+            relayStep = { status: relayRes?.partial ? 'partial' : 'succeeded', libraryItemId: itemId, links: relayRes?.links || [] }
+          } else {
+            return asToolResult(`跨盘转存失败：${relayRes?.message || '请检查号池登录状态'}`, {
+              ok: false,
+              query,
+              selectedSource,
+              steps: { searchAndSelect: { status: 'succeeded' }, relayAndIndex: { status: 'failed', error: relayRes?.message || '' } },
+            })
+          }
+        }
+
+        // Step 3: 推送至聚合网页
+        let sitePush = null
+        let pushStep = { status: wantPush ? 'skipped' : 'skipped' }
+        if (wantPush && libraryItem?.id) {
+          const ptRes = await apiCall('/api/push-targets', 'GET').catch(() => ({}))
+          const allTargets = Array.isArray(ptRes?.targets) ? ptRes.targets : []
+          let matched = matchPushTarget(allTargets, { targetName: args.targetSiteName || '禾杨智绘 · 聚合搜盘' })
+          if ((!matched.target || matched.disabled) && !args.targetSiteName) {
+            matched = matchPushTarget(allTargets, {})
+          }
+          if (matched.target && !matched.disabled) {
+            const pr = await apiCall(`/api/library/${encodeURIComponent(libraryItem.id)}/push`, 'POST', { targetId: matched.target.id })
+            sitePush = { ok: Boolean(pr?.ok), target: sanitizePushTarget(matched.target), result: pr }
+            pushStep = { status: pr?.ok ? 'succeeded' : 'failed', target: sitePush.target, message: pr?.message || '' }
+          } else {
+            pushStep = { status: 'skipped', reason: matched.reason || '未配置外部推送站' }
+          }
+        }
+
+        // Step 4: 生成多平台推广文案
+        const promos = []
+        for (const plat of promoPlatforms) {
+          const pr =
+            plat === 'community'
+              ? await apiCall('/api/library/promo-copy', 'POST', { itemIds: [libraryItem.id], style: 'community' })
+              : await apiCall('/api/promo/render', 'POST', { platform: plat, itemIds: [libraryItem.id] })
+          const text = String(pr?.text || '').trim()
+          if (text) promos.push({ platform: plat, text })
+        }
+
+        const structured = {
+          ok: true,
+          query,
+          title: libraryItem?.title || resolvedTitle,
+          selectedSource,
+          libraryItemId: libraryItem?.id || '',
+          newLinks: libraryItem?.links || [],
+          subItems,
+          sitePush,
+          promos,
+          steps: {
+            searchAndSelect: { status: 'succeeded', matchedCount: candidates.length },
+            relayAndIndex: relayStep,
+            pushToSite: pushStep,
+            generatePromo: { status: promos.length > 0 ? 'succeeded' : 'failed', count: promos.length },
+          },
+        }
+        return asToolResult(
+          `全自动变现流水线完成：「${structured.title}」已入库 (${structured.libraryItemId})，推送状态：${pushStep.status}，生成 ${promos.length} 套推广文案。`,
+          structured,
         )
       },
     },

@@ -40,7 +40,7 @@ import {
   computeAliyunProofRange,
   encodeAliyunProofCode,
 } from '../server/cloud/aliyun.mjs';
-import { XunleiPanHttpProvider, signAliyunOssV1Request } from '../server/cloud/xunlei.mjs';
+import { XunleiPanHttpProvider, computeXunleiCaptchaSign, signAliyunOssV1Request } from '../server/cloud/xunlei.mjs';
 import { CaiyunPanHttpProvider, computeCaiyunMcloudSign } from '../server/cloud/caiyun.mjs';
 import {
   GoogleDriveColdBackupProvider,
@@ -6618,7 +6618,8 @@ test('39. DSH 0.2.2-rc.5 兼容（exports["./client"] / webServer.register 路�
 
   dshMod.apply(mockCtx, { dataDir: tmp, runtime: isolatedRuntime });
   assert.equal(registeredRoutes.length, 1, 'DSH webServer.register 应成功注册 1 条 prefix 路由');
-  assert.equal(registeredTools.length, 14, '14 个 DSH Cordis 工具应全部通过 output.render 强校验且 0 跳过');
+  assert.equal(registeredTools.length, dshMod.DSH_TOOL_NAMES.length, `${dshMod.DSH_TOOL_NAMES.length} 个 DSH Cordis 工具应全部通过 output.render 强校验且 0 跳过`);
+  assert.equal(registeredTools.length, 28, 'DSH Cordis 工具总数应同步更新为 28 个（含 auto_monetize_pipeline 及全部补齐工具）');
 
   // 用真实 Node HTTP Server 承载该 webServer handler，端到端校验 /health, /preferences, /ui/index.html, /events (SSE)
   const testServer = httpMod.createServer((req, res) => {
@@ -6671,7 +6672,7 @@ test('39. DSH 0.2.2-rc.5 兼容（exports["./client"] / webServer.register 路�
     if (obj.items) checkSchema(obj.items, `${p}[]`);
   };
   const mcpTools = mcpMod.buildMcpTools();
-  assert.ok(mcpTools.length >= 23, 'MCP 应暴露至少 23 个工具（含 share_cloud_files）');
+  assert.ok(mcpTools.length >= 35, 'MCP 应暴露至少 35 个工具（含 auto_monetize_pipeline 与全部补齐工具）');
   for (const t of mcpTools) checkSchema(t.inputSchema, `MCP.${t.name}`);
   for (const t of dshMod.buildCordisToolDefs()) checkSchema(t.parameters, `DSH.${t.name}`);
   assert.deepEqual(schemaIssues, [], `全部工具 Schema 不应存在不合规项: ${schemaIssues.join('; ')}`);
@@ -7493,6 +7494,7 @@ test('42. 跨盘转存3大故障根治：夸克412 Set-Cookie合并+手动302重
       sourceProvider: 'quark',
       targetProviders: ['baidu'],
       title: '零落盘412测试课',
+      bridgeCacheMode: 'zero_disk',
     });
     assert.equal(zdRes.ok, true, `零落盘 Pass 1 遭遇 412 自动刷新重试后应跨盘成功，实际: ${JSON.stringify(zdRes)}`);
     assert.equal(zeroDisk412Stage, 1);
@@ -7696,5 +7698,1845 @@ test('43. 个人资源站(custom_html)块内日期/体积防串台提取 + 详�
     } catch {
       // Windows SQLite WAL 延迟句柄不干扰断言结果
     }
+  }
+});
+
+test('44. 迅雷实时签名续签与精准错误分级 + 扫码完整写入会话捕获 + 补传切换新号 + 已存在完整文件秒跳过 + 跨盘单次拉取并发扇出提速', async () => {
+  const tmp = makeTempDir('heyang-pan-t44-');
+  try {
+    // 1) 迅雷 algorithms 动态实时计算 captcha_sign + 长任务中途 captcha_invalid/401 自动续签重试 + 非 captcha error_code=3 不再误报 CAPTCHA_REQUIRED + 探活反假绿灯
+    const customAlgs = ['heyang_salt_1', 'heyang_salt_2'];
+    const fixedTs = '1765000000123';
+    const expectedSign = computeXunleiCaptchaSign({
+      clientId: 'Xqp0kJBXWhwaTpB6',
+      clientVersion: '1.93.43',
+      packageName: 'pan.xunlei.com',
+      deviceId: 'dev_t44_001',
+      timestamp: fixedTs,
+      algorithms: customAlgs,
+    });
+    assert.ok(expectedSign.startsWith('1.') && expectedSign.length === 34);
+
+    const seenInitBodies = [];
+    const rotatedPayloads = [];
+    let postFilesAttempt = 0;
+    let authRefreshCalls = 0;
+    const xlDyn = new XunleiPanHttpProvider({
+      credential: {
+        refresh_token: 'xl_rt_t44_1',
+        access_token: 'xl_at_t44_old',
+        device_id: 'dev_t44_001',
+        user_id: 'uid_t44',
+        client_version: '1.93.43',
+        package_name: 'pan.xunlei.com',
+        expires_at_ms: Date.now() + 3600 * 1000,
+        captcha_token: 'xl_cap_stale_1',
+        captcha_expires_at_ms: Date.now() + 20 * 1000, // <60s 触发提前主动无感续签
+        captcha_sign: '1.old_expired_sign_should_not_reuse',
+        captcha_timestamp: '1700000000000',
+        algorithms: customAlgs,
+      },
+      onCredentialRotated: async (next) => {
+        rotatedPayloads.push(next);
+      },
+      httpClient: async (rawUrl, opts = {}) => {
+        const u = String(rawUrl);
+        if (u.includes('/v1/auth/token')) {
+          authRefreshCalls += 1;
+          return {
+            ok: true,
+            status: 200,
+            headers: new Headers({ 'content-type': 'application/json' }),
+            async text() {
+              return JSON.stringify({ access_token: 'xl_at_t44_fresh', refresh_token: 'xl_rt_t44_2', expires_in: 7200 });
+            },
+          };
+        }
+        if (u.includes('/v1/shield/captcha/init')) {
+          const body = JSON.parse(String(opts.body || '{}'));
+          seenInitBodies.push(body);
+          // 验证实时动态时间戳与 algorithms 签名匹配（绝不复用 1700000000000 旧时间戳！）
+          assert.notEqual(body.meta?.timestamp, '1700000000000', '拥有 algorithms 时必须用实时新时间戳重算 captcha_sign');
+          const recomputed = computeXunleiCaptchaSign({
+            clientId: body.client_id,
+            clientVersion: body.meta?.client_version,
+            packageName: body.meta?.package_name,
+            deviceId: body.device_id,
+            timestamp: body.meta?.timestamp,
+            algorithms: customAlgs,
+          });
+          assert.equal(body.meta?.captcha_sign, recomputed, 'captcha_sign 必须严格匹配实时链式 MD5 签名');
+          const seq = seenInitBodies.length;
+          return {
+            ok: true,
+            status: 200,
+            headers: new Headers({ 'content-type': 'application/json' }),
+            async text() {
+              return JSON.stringify({ captcha_token: `xl_cap_fresh_${seq}`, expires_in: 300 });
+            },
+          };
+        }
+        if (u.includes('/drive/v1/files') && opts.method === 'POST') {
+          const body = JSON.parse(String(opts.body || '{}'));
+          if (body.name === 'bad/name.mp4') {
+            // 模拟真实迅雷 gRPC INVALID_ARGUMENT (error_code=3)，绝不可误判为 CAPTCHA_REQUIRED！
+            return {
+              ok: false,
+              status: 400,
+              headers: new Headers({ 'content-type': 'application/json' }),
+              async text() {
+                return JSON.stringify({ error: 'file_name_with_illegal_chars', error_code: 3, error_description: '名称不能包含非法字符' });
+              },
+            };
+          }
+          postFilesAttempt += 1;
+          if (postFilesAttempt === 1) {
+            // 首次模拟长任务中途命中 captcha_invalid (error_code=9)，验证强刷清空旧 captcha_token 并自动重试成功
+            return {
+              ok: false,
+              status: 400,
+              headers: new Headers({ 'content-type': 'application/json' }),
+              async text() {
+                return JSON.stringify({ error: 'captcha_invalid', error_code: 9, error_description: '验证码无效' });
+              },
+            };
+          }
+          assert.equal(opts.headers?.['X-Captcha-Token'], 'xl_cap_fresh_2', '重试时必须携带强刷后的最新写入 captcha_token');
+          return {
+            ok: true,
+            status: 200,
+            headers: new Headers({ 'content-type': 'application/json' }),
+            async text() {
+              return JSON.stringify({
+                upload_type: 'UPLOAD_TYPE_UNKNOWN',
+                rapid_upload: true,
+                file: { id: 'xl_fid_recovered_1', phase: 'PHASE_TYPE_COMPLETE' },
+              });
+            },
+          };
+        }
+        return { ok: true, status: 200, headers: new Headers(), async text() { return '{}'; } };
+      },
+    });
+
+    const upRecovered = await xlDyn.uploadFromStreamSource({
+      fileName: '长任务续签测试.mp4',
+      size: 1024,
+      sha1: 'a'.repeat(40),
+      toParentId: 'dir_1',
+      readChunk: async () => Buffer.alloc(1024, 1),
+    });
+    assert.equal(upRecovered.ok, true, `长任务中途 captcha_invalid 自动续签后应成功，实际: ${JSON.stringify(upRecovered)}`);
+    assert.equal(upRecovered.fid, 'xl_fid_recovered_1');
+    assert.equal(postFilesAttempt, 2, '应在刷新 captcha_token 后自动重试当前文件');
+    assert.equal(seenInitBodies[1].captcha_token, '', 'force=true 强刷时严禁回传已失效的旧 captcha_token');
+    assert.ok(rotatedPayloads.some((p) => p.captcha_token === 'xl_cap_fresh_2' && Array.isArray(p.algorithms)));
+
+    // 验证非 captcha 的 error_code=3 不再被误报为 CAPTCHA_REQUIRED
+    const badNameRes = await xlDyn.uploadFromStreamSource({
+      fileName: 'bad/name.mp4',
+      size: 100,
+      sha1: 'b'.repeat(40),
+      toParentId: 'dir_1',
+      readChunk: async () => Buffer.alloc(100, 2),
+    });
+    assert.equal(badNameRes.ok, false);
+    assert.equal(badNameRes.code, 'XUNLEI_API_ERROR', 'error_code=3 非风控参数错绝不可误报为 CAPTCHA_REQUIRED');
+    assert.ok(badNameRes.message.includes('名称不能包含非法字符'));
+
+    // 验证 checkAuthAndQuota 反假绿灯：/about 成功但写入 POST:/drive/v1/files 触发风控 url 时，必须如实提示 writeCapable=false + writeWarning
+    const xlWriteWarnClient = new XunleiPanHttpProvider({
+      credential: {
+        access_token: 'xl_at_warn',
+        expires_at_ms: Date.now() + 3600 * 1000,
+        device_id: 'dev_warn',
+        captcha_sign: '1.warn_sign',
+        captcha_timestamp: '1765000000000',
+      },
+      httpClient: async (rawUrl, opts = {}) => {
+        const u = String(rawUrl);
+        if (u.includes('/v1/shield/captcha/init')) {
+          const b = JSON.parse(String(opts.body || '{}'));
+          if (b.action === 'POST:/drive/v1/files') {
+            return { ok: true, status: 200, headers: new Headers(), async text() { return JSON.stringify({ url: 'https://verify.xunlei.com/challenge' }); } };
+          }
+          return { ok: true, status: 200, headers: new Headers(), async text() { return JSON.stringify({ captcha_token: 'xl_get_only_tok', expires_in: 300 }); } };
+        }
+        if (u.includes('/drive/v1/about')) {
+          return { ok: true, status: 200, headers: new Headers(), async text() { return JSON.stringify({ quota: { limit: 10000, usage: 2000 } }); } };
+        }
+        return { ok: true, status: 200, headers: new Headers(), async text() { return '{}'; } };
+      },
+    });
+    const probeWarn = await xlWriteWarnClient.checkAuthAndQuota();
+    assert.equal(probeWarn.ok, true);
+    assert.equal(probeWarn.writeCapable, false, '写入令牌触发风控时探活绝不能给全绿无警告假绿灯');
+    assert.ok(probeWarn.writeWarning.includes('重新扫码'), `应返回明确写入受限提示，实际: ${probeWarn.writeWarning}`);
+
+    // 2) browser-login extractProviderCredential 迅雷完整写入凭据提取（真实 300s 过期时间 + algorithms + hasWriteSession）
+    const nowBefore = Date.now();
+    const xlExt = extractProviderCredential({
+      provider: 'xunlei',
+      storage: {
+        localStorage: {
+          credentials_Xqp0kJBXWhwaTpB6: JSON.stringify({ refresh_token: 'xl_rt_scan_ok_99', access_token: 'xl_at_scan_ok_99', sub: 'u_scan_99' }),
+          deviceid: 'dev_scan_ls_99',
+        },
+        sessionStorage: {},
+      },
+      capturedHeaders: {
+        'x-captcha-token': 'xl_cap_from_init_resp_99',
+        'x-xl-captcha-expires-at-ms': String(nowBefore + 300 * 1000),
+        'x-xl-captcha-sign': '1.abcdef0123456789abcdef0123456789',
+        'x-xl-captcha-timestamp': String(nowBefore),
+        'x-xl-client-version': '1.93.43',
+        'x-xl-package-name': 'pan.xunlei.com',
+        'x-xl-captcha-algorithms': JSON.stringify(['s1', 's2']),
+      },
+    });
+    assert.equal(xlExt.detected, true);
+    assert.equal(xlExt.hasWriteSession, true);
+    assert.equal(xlExt.credential.captcha_token, 'xl_cap_from_init_resp_99');
+    assert.deepEqual(xlExt.credential.algorithms, ['s1', 's2']);
+    assert.ok(xlExt.credential.captcha_expires_at_ms <= nowBefore + 310 * 1000, 'captcha_expires_at_ms 必须按真实 300s 记录而非 25 分钟');
+
+    // 3) 补传旧任务删除旧迅雷账号并重扫码添加新号 -> queue + bridge 自动切换最新在线账号 + 已存在同名同大小完整文件秒跳过
+    const usedTargetAccounts = [];
+    const uploadedToXunleiNames = [];
+    const srcDownloadCallsForSkip = [];
+    const fileContents = {
+      'f_done_1': Buffer.from('ALREADY_COMPLETE_FILE_ONE_CONTENT_123456'),
+      'f_done_2': Buffer.from('ALREADY_COMPLETE_FILE_TWO_CONTENT_ABCDEF'),
+      'f_miss_3': Buffer.from('REMAINING_MISSING_FILE_THREE_PAYLOAD_999'),
+    };
+
+    const srv = createPanWorkbenchServer({
+      dataDir: path.join(tmp, 'srv-data'),
+      startAutoPostTimer: false,
+      providerFactory: ({ account }) => {
+        if (account.provider === 'baidu') {
+          return {
+            httpClient: async (rawUrl) => {
+              const u = String(rawUrl);
+              const key = u.split('/').pop();
+              srcDownloadCallsForSkip.push(key);
+              const buf = fileContents[key];
+              return { ok: true, status: 200, headers: new Headers({ 'content-length': String(buf.length) }), body: buf };
+            },
+            async ensureDir({ dir }) { return { ok: true, dir: dir || '/HeyangPan_Bridge_Tmp', path: dir || '/HeyangPan_Bridge_Tmp' }; },
+            async transferShareUrl() { return { ok: true, saved_paths: ['/HeyangPan_Bridge_Tmp/j/a'], share_title: '补传断点跳过测试课' }; },
+            async listSavedFiles() {
+              return {
+                ok: true,
+                files: [
+                  { fid: 'f_done_1', fs_id: 1, file_name: '01_已传完整.mp4', relPath: '01_已传完整.mp4', size: fileContents.f_done_1.length },
+                  { fid: 'f_done_2', fs_id: 2, file_name: '02_已传完整.mp4', relPath: '02_已传完整.mp4', size: fileContents.f_done_2.length },
+                  { fid: 'f_miss_3', fs_id: 3, file_name: '03_待补传.mp4', relPath: '03_待补传.mp4', size: fileContents.f_miss_3.length },
+                ],
+                totalBytes: fileContents.f_done_1.length + fileContents.f_done_2.length + fileContents.f_miss_3.length,
+              };
+            },
+            async getDownloadUrl(f) {
+              const fid = typeof f === 'object' ? f.fid : f;
+              return { ok: true, download_url: `https://cdn.baidu.test/${fid}`, headers: {} };
+            },
+            async deleteFiles() { return { ok: true }; },
+            async listDir() { return { ok: true, files: [] }; },
+          };
+        }
+        if (account.provider === 'xunlei') {
+          return {
+            async ensureDir({ dirName }) { return { ok: true, id: `xl_dir_${dirName}`, fid: `xl_dir_${dirName}` }; },
+            async listDir() {
+              // 模拟迅雷目标目录里前 2 个文件已完整上传，第 3 个文件未完成（PHASE_TYPE_RUNNING）不应被误跳过
+              return {
+                ok: true,
+                files: [
+                  { id: 'xl_old_1', fid: 'xl_old_1', file_name: '01_已传完整.mp4', dir: false, size: fileContents.f_done_1.length, phase: 'PHASE_TYPE_COMPLETE' },
+                  { id: 'xl_old_2', fid: 'xl_old_2', file_name: '02_已传完整.mp4', dir: false, size: fileContents.f_done_2.length, phase: 'PHASE_TYPE_COMPLETE' },
+                  { id: 'xl_part_3', fid: 'xl_part_3', file_name: '03_待补传.mp4', dir: false, size: fileContents.f_miss_3.length, phase: 'PHASE_TYPE_RUNNING' },
+                ],
+              };
+            },
+            async uploadFromStreamSource({ fileName, size, readChunk }) {
+              usedTargetAccounts.push(account.id);
+              uploadedToXunleiNames.push(fileName);
+              const data = await readChunk(0, size);
+              assert.equal(data.toString('utf8'), fileContents.f_miss_3.toString('utf8'));
+              return { ok: true, id: 'xl_new_3', fid: 'xl_new_3', file_name: fileName, size, transferMode: 'zero_disk_stream', localDiskPeakBytes: 0 };
+            },
+            async createShareLink() {
+              return { ok: true, share_url: 'https://pan.xunlei.com/s/xl_retry_resumed_ok', passcode: 'xl44' };
+            },
+          };
+        }
+        return null;
+      },
+    });
+    const { url } = await srv.listen(0, '127.0.0.1');
+    try {
+      srv.runtime.pool.createAccount({ provider: 'baidu', name: '百度源号', credential: 'BDUSS=bd_t44; STOKEN=st_t44', quotaTotalBytes: 1e12, quotaFreeBytes: 9e11 });
+      const oldXlAcc = srv.runtime.pool.createAccount({ provider: 'xunlei', name: '旧迅雷号', credential: { refresh_token: 'old_xl_rt' }, quotaTotalBytes: 1e11, quotaFreeBytes: 9e10 });
+
+      // 构造一条指向已删 oldXlAcc 的历史失败任务，随后删除旧迅雷号并添加新扫码迅雷号
+      const origFailedTask = srv.runtime.tasks.createTask({
+        type: 'batch_relay',
+        title: '历史失败跨盘任务',
+        autoStart: false,
+        payload: {
+          targetProviders: ['baidu', 'xunlei'],
+          targetAccountIds: { xunlei: oldXlAcc.id },
+          items: [
+            {
+              title: '补传断点跳过测试课',
+              shareUrl: 'https://pan.baidu.com/s/1demo_t44_src',
+              provider: 'baidu',
+              targetAccountIds: { xunlei: oldXlAcc.id },
+            },
+          ],
+        },
+      });
+      srv.runtime.tasks.updateTaskProgress(origFailedTask.id, {
+        status: 'partial',
+        progress: 100,
+        result: {
+          perProvider: {
+            baidu: { ok: true, status: 'succeeded', shareUrl: 'https://pan.baidu.com/s/1bd_ok' },
+            xunlei: { ok: false, status: 'failed', code: 'CAPTCHA_REQUIRED', message: '旧会话失效' },
+          },
+        },
+      });
+
+      // 删除旧迅雷号，重新扫码添加新号
+      srv.runtime.pool.deleteAccount(oldXlAcc.id);
+      const newXlAcc = srv.runtime.pool.createAccount({ provider: 'xunlei', name: '新扫码迅雷号', credential: { refresh_token: 'new_xl_rt' }, quotaTotalBytes: 1e11, quotaFreeBytes: 9e10 });
+
+      // 调用 POST /api/tasks/:id/retry-failed 触发增量补跑
+      const retryResp = await (
+        await fetch(`${url}/api/tasks/${origFailedTask.id}/retry-failed`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({}),
+        })
+      ).json();
+      assert.equal(retryResp.ok, true);
+      assert.equal(retryResp.task?.payload?.targetAccountIds?.xunlei, undefined, 'queue.mjs 必须在创建补跑任务时自动清除已删旧迅雷 accountId');
+
+      let doneRetry = null;
+      for (let i = 0; i < 60; i++) {
+        await new Promise((r) => setTimeout(r, 25));
+        const t = (await (await fetch(`${url}/api/tasks/${retryResp.task.id}`)).json()).task;
+        if (['completed', 'partial', 'failed', 'cancelled'].includes(t.status)) {
+          doneRetry = t;
+          break;
+        }
+      }
+      assert.equal(doneRetry?.status, 'completed', `补跑切换新扫码迅雷号后应直接完成，实际: ${JSON.stringify(doneRetry)}`);
+      assert.deepEqual(usedTargetAccounts, [newXlAcc.id], '必须自动切换到新扫码在线迅雷账号');
+      assert.deepEqual(uploadedToXunleiNames, ['03_待补传.mp4'], '已完整上传的 2 个文件必须秒跳过，仅补传第 3 个缺失文件');
+      assert.deepEqual(srcDownloadCallsForSkip, ['f_miss_3'], '被跳过的前 2 个文件必须 0 次从源盘拉取');
+    } finally {
+      await srv.close();
+    }
+
+    // 4) 任务 B 工业级提速验证：4 目标盘（1 秒传 + 3 并发直传）× 4 文件 -> 每文件仅从源盘拉取 1 次 + 多盘真实并发扇出 + 0 B 落盘 + 0 残留
+    const fanoutFiles = [
+      { fid: 'mf1', name: 'lesson_01.mp4', buf: Buffer.alloc(256 * 1024, 0x11) },
+      { fid: 'mf2', name: 'lesson_02.mp4', buf: Buffer.alloc(256 * 1024, 0x22) },
+      { fid: 'mf3', name: 'lesson_03.mp4', buf: Buffer.alloc(256 * 1024, 0x33) },
+      { fid: 'mf4', name: 'lesson_04.mp4', buf: Buffer.alloc(256 * 1024, 0x44) },
+    ];
+    const sourcePullCountByFile = new Map();
+    let currentConcurrentUploads = 0;
+    let maxConcurrentUploads = 0;
+    const receivedHashesByTarget = new Map();
+
+    const fanSrcClient = {
+      httpClient: async (rawUrl) => {
+        const fid = String(rawUrl).split('/').pop();
+        sourcePullCountByFile.set(fid, (sourcePullCountByFile.get(fid) || 0) + 1);
+        const item = fanoutFiles.find((x) => x.fid === fid);
+        return {
+          ok: true,
+          status: 200,
+          headers: new Headers({ 'content-length': String(item.buf.length) }),
+          body: item.buf,
+        };
+      },
+      async ensureDir({ dir }) { return { ok: true, dir: dir || '/HeyangPan_Bridge_Tmp', path: dir || '/HeyangPan_Bridge_Tmp' }; },
+      async transferShareUrl() { return { ok: true, saved_paths: ['/HeyangPan_Bridge_Tmp/fan'], share_title: '并发扇出极速课' }; },
+      async listSavedFiles() {
+        return {
+          ok: true,
+          files: fanoutFiles.map((x, idx) => ({ fid: x.fid, fs_id: idx + 1, file_name: x.name, relPath: x.name, size: x.buf.length })),
+          totalBytes: fanoutFiles.reduce((s, x) => s + x.buf.length, 0),
+        };
+      },
+      async getDownloadUrl(f) {
+        const fid = typeof f === 'object' ? f.fid : f;
+        return { ok: true, download_url: `https://cdn.src.test/${fid}`, headers: {} };
+      },
+      async deleteFiles() { return { ok: true }; },
+      async listDir() { return { ok: true, files: [] }; },
+    };
+
+    const makeFanTarget = (provider, { rapid = false } = {}) => ({
+      async ensureDir({ dirName }) { return { ok: true, fid: `${provider}_dir_${dirName}`, id: `${provider}_dir_${dirName}`, file_id: `${provider}_dir_${dirName}` }; },
+      async listDir() { return { ok: true, files: [] }; },
+      async uploadFromStreamSource({ fileName, size, sha1, readChunk }) {
+        if (rapid) {
+          const rec = receivedHashesByTarget.get(provider) || new Map();
+          rec.set(fileName, sha1);
+          receivedHashesByTarget.set(provider, rec);
+          return { ok: true, fid: `${provider}_rapid_${fileName}`, rapid_upload: true, transferMode: 'zero_disk_instant', localDiskPeakBytes: 0 };
+        }
+        currentConcurrentUploads += 1;
+        maxConcurrentUploads = Math.max(maxConcurrentUploads, currentConcurrentUploads);
+        try {
+          await new Promise((r) => setTimeout(r, 45));
+          const data = await readChunk(0, size);
+          const gotHash = crypto.createHash('sha1').update(data).digest('hex');
+          const rec = receivedHashesByTarget.get(provider) || new Map();
+          rec.set(fileName, gotHash);
+          receivedHashesByTarget.set(provider, rec);
+          return { ok: true, fid: `${provider}_up_${fileName}`, id: `${provider}_up_${fileName}`, file_id: `${provider}_up_${fileName}`, transferMode: 'zero_disk_stream', localDiskPeakBytes: 0 };
+        } finally {
+          currentConcurrentUploads -= 1;
+        }
+      },
+      async createShareLink() {
+        return { ok: true, share_url: `https://pan.${provider}.test/s/fan_ok`, passcode: 'fast' };
+      },
+    });
+
+    const fanTargetsMap = {
+      quark: makeFanTarget('quark', { rapid: true }),
+      uc: makeFanTarget('uc', { rapid: false }),
+      xunlei: makeFanTarget('xunlei', { rapid: false }),
+      aliyun: makeFanTarget('aliyun', { rapid: false }),
+    };
+    const fanPool = {
+      selectNextAccount(p) { return { id: `acc_fan_${p}`, provider: p }; },
+      _createClientForRow(r) { return r.provider === 'baidu' ? fanSrcClient : fanTargetsMap[r.provider]; },
+    };
+
+    const fanBridge = new CrossDiskBridgeEngine({ pool: fanPool, dataDir: path.join(tmp, 'fan-data') });
+    const t0 = Date.now();
+    const fanRes = await fanBridge.bridgeShareToTargets({
+      shareUrl: 'https://pan.baidu.com/s/1fanout_fast',
+      sourceProvider: 'baidu',
+      targetProviders: ['quark', 'uc', 'xunlei', 'aliyun'],
+      title: '并发扇出极速课',
+      bridgeCacheMode: 'zero_disk',
+    });
+    const fanElapsedMs = Date.now() - t0;
+
+    assert.equal(fanRes.ok, true, `多目标盘单次拉取并发扇出应全部成功，实际: ${JSON.stringify(fanRes)}`);
+    assert.equal(fanRes.partial, false);
+    assert.equal(fanRes.links.length, 4);
+    assert.equal(fanRes.localDiskPeakBytes, 0, '单次拉取内存扇出落盘峰值必须严格为 0 B');
+    assert.equal(fs.existsSync(fanRes.cleanup.localDir), false, '结束后本地临时目录必须 0 残留');
+
+    // 核心验证 1：每个源文件只从源盘拉取 1 次（4 文件共 4 次，而非 4×5=20 次！）
+    for (const item of fanoutFiles) {
+      assert.equal(sourcePullCountByFile.get(item.fid), 1, `文件 ${item.name} 必须仅从源盘拉取 1 次`);
+      const expectedSha1 = crypto.createHash('sha1').update(item.buf).digest('hex');
+      for (const tp of ['quark', 'uc', 'xunlei', 'aliyun']) {
+        assert.equal(receivedHashesByTarget.get(tp)?.get(item.name), expectedSha1, `目标盘 ${tp} 收到的 ${item.name} 字节必须 100% 无损`);
+      }
+    }
+    // 核心验证 2：多目标盘 + 2 路小文件并发扇出真实并发度 >= 3，耗时远低于串行基线 (4*3*45ms=540ms)
+    assert.ok(maxConcurrentUploads >= 3, `多目标盘并发扇出最大并发度应 >= 3，实际: ${maxConcurrentUploads}`);
+    assert.ok(fanElapsedMs < 420, `并发扇出+小文件流水线总耗时应显著快于串行(540ms)，实际: ${fanElapsedMs}ms`);
+  } finally {
+    try {
+      fs.rmSync(tmp, { recursive: true, force: true, maxRetries: 8, retryDelay: 50 });
+    } catch {
+      // ignore Windows SQLite WAL handle delay
+    }
+  }
+});
+
+test('45. 智能跨盘双模引擎（默认50GB整包高速暂存+独立多盘全速队列+超阈值/低空间自动切零落盘）+ 每盘独立实时进度 + 阿里云盘每日建链限额优雅归类', async () => {
+  const tmp = makeTempDir('heyang-pan-t45-dualmode-');
+  const customCacheParent = path.join(tmp, 'PanBridgeCache');
+  fs.mkdirSync(customCacheParent, { recursive: true });
+
+  // A. 阿里云盘 createShareLink 每日建链上限识别（ALIYUN_SHARE_DAILY_LIMIT）
+  const aliLimitClient = new AliyunPanHttpProvider({
+    credential: { access_token: 'ali_tok_45', drive_id: 'drv_45', resource_drive_id: 'drv_45', expires_at_ms: Date.now() + 3600_000 },
+    httpClient: async (rawUrl) => {
+      if (String(rawUrl).includes('/adrive/v2/share_link/create')) {
+        return {
+          ok: false,
+          status: 429,
+          headers: new Headers({ 'content-type': 'application/json' }),
+          async text() {
+            return JSON.stringify({ code: 'DailyLimitExceeded', message: 'share_link create daily limit exceeded' });
+          },
+        };
+      }
+      return { ok: true, status: 200, headers: new Headers({ 'content-type': 'application/json' }), async text() { return '{}'; } };
+    },
+  });
+  const aliLimitShare = await aliLimitClient.createShareLink({ fileIds: ['ali_f_45'], title: '每日限额测试' });
+  assert.equal(aliLimitShare.ok, false);
+  assert.equal(aliLimitShare.code, 'ALIYUN_SHARE_DAILY_LIMIT');
+  assert.ok(aliLimitShare.message.includes('今日公开分享建链已达阿里官方每日上限'));
+
+  // B. 构造 6 个真实文件（其中 1 个全部目标盘已存在，测试阶段 1 省下载；其余 5 个走 3 路并发高速暂存）
+  const testFiles = [
+    { fid: 'f_skip', name: '00_已存在免下载.mp4', relPath: '第1章/00_已存在免下载.mp4', buf: Buffer.alloc(64 * 1024, 0x01) },
+    { fid: 'f_1', name: '01_课程.mp4', relPath: '第1章/01_课程.mp4', buf: Buffer.alloc(128 * 1024, 0x11) },
+    { fid: 'f_2', name: '02_课程.mp4', relPath: '第1章/02_课程.mp4', buf: Buffer.alloc(128 * 1024, 0x22) },
+    { fid: 'f_3', name: '03_课程.mp4', relPath: '第2章/03_课程.mp4', buf: Buffer.alloc(128 * 1024, 0x33) },
+    { fid: 'f_4', name: '04_课程.mp4', relPath: '第2章/04_课程.mp4', buf: Buffer.alloc(128 * 1024, 0x44) },
+    { fid: 'f_5', name: '05_课程.mp4', relPath: '第2章/05_课程.mp4', buf: Buffer.alloc(128 * 1024, 0x55) },
+  ];
+
+  let simulatedFreeDiskBytes = 128 * 1024 ** 3; // 128 GB
+  let curDlConcurrency = 0;
+  let maxDlConcurrency = 0;
+  const downloadedFids = [];
+  const finishTimeByProvider = {};
+  const receivedSha1ByProvider = new Map();
+
+  const srv = createPanWorkbenchServer({
+    dataDir: path.join(tmp, 'data'),
+    startAutoPostTimer: false,
+    getDiskSpaceFn: () => ({
+      ok: true,
+      totalBytes: 512 * 1024 ** 3,
+      usedBytes: 512 * 1024 ** 3 - simulatedFreeDiskBytes,
+      freeBytes: simulatedFreeDiskBytes,
+    }),
+    providerFactory: ({ account }) => {
+      if (account.provider === 'baidu') {
+        return {
+          httpClient: async (rawUrl) => {
+            const fid = String(rawUrl).split('/').pop();
+            downloadedFids.push(fid);
+            curDlConcurrency += 1;
+            maxDlConcurrency = Math.max(maxDlConcurrency, curDlConcurrency);
+            try {
+              await new Promise((r) => setTimeout(r, 35));
+              const item = testFiles.find((x) => x.fid === fid);
+              return {
+                ok: true,
+                status: 200,
+                headers: new Headers({ 'content-length': String(item.buf.length) }),
+                body: item.buf,
+              };
+            } finally {
+              curDlConcurrency -= 1;
+            }
+          },
+          async ensureDir({ dir }) { return { ok: true, dir: dir || '/HeyangPan_Bridge_Tmp', path: dir || '/HeyangPan_Bridge_Tmp' }; },
+          async transferShareUrl() { return { ok: true, saved_paths: ['/HeyangPan_Bridge_Tmp/t45'], share_title: '双模并发实战课' }; },
+          async listSavedFiles() {
+            return {
+              ok: true,
+              files: testFiles.map((x, idx) => ({ fid: x.fid, fs_id: idx + 1, file_name: x.name, relPath: x.relPath, size: x.buf.length })),
+              totalBytes: testFiles.reduce((s, x) => s + x.buf.length, 0),
+            };
+          },
+          async getDownloadUrl(f) {
+            const fid = typeof f === 'object' ? f.fid : f;
+            return { ok: true, download_url: `https://cdn.t45.test/${fid}`, headers: {} };
+          },
+          async deleteFiles() { return { ok: true }; },
+          async listDir() { return { ok: true, files: [] }; },
+        };
+      }
+      if (['quark', 'xunlei', 'uc', 'aliyun'].includes(account.provider)) {
+        const p = account.provider;
+        return {
+          async ensureDir({ dirName }) { return { ok: true, fid: `${p}_d_${dirName}`, id: `${p}_d_${dirName}`, file_id: `${p}_d_${dirName}` }; },
+          async listDir({ pdirFid, parentId, parentFileId }) {
+            const key = String(pdirFid || parentId || parentFileId || '');
+            if (key.includes('第1章')) {
+              return {
+                ok: true,
+                files: [{ fid: `${p}_exist_0`, id: `${p}_exist_0`, file_id: `${p}_exist_0`, file_name: '00_已存在免下载.mp4', dir: false, size: testFiles[0].buf.length, phase: 'PHASE_TYPE_COMPLETE' }],
+              };
+            }
+            return { ok: true, files: [] };
+          },
+          async uploadFromStreamSource({ fileName, size, sha1, readChunk, onProgress }) {
+            // UC 故意在第 2 个文件失败，验证独立多盘隔离（绝不影响其他 3 盘！）
+            if (p === 'uc' && fileName === '02_课程.mp4') {
+              return { ok: false, code: 'UC_UPSTREAM_ERR', message: '模拟 UC 单盘限流失败' };
+            }
+            // 夸克极速（10ms）、阿里中速（20ms）、迅雷慢速（95ms），验证快盘绝不等慢盘！
+            const delayMs = p === 'quark' ? 10 : p === 'aliyun' ? 20 : p === 'xunlei' ? 95 : 15;
+            if (onProgress) onProgress({ uploadedBytes: Math.floor(size / 2), totalBytes: size, percent: 50 });
+            await new Promise((r) => setTimeout(r, delayMs));
+            const data = await readChunk(0, size);
+            const realSha1 = crypto.createHash('sha1').update(data).digest('hex');
+            assert.equal(realSha1, sha1, `${p} 收到阶段1预计算哈希必须与真实文件内容一致`);
+            const rec = receivedSha1ByProvider.get(p) || new Map();
+            rec.set(fileName, realSha1);
+            receivedSha1ByProvider.set(p, rec);
+            if (onProgress) onProgress({ uploadedBytes: size, totalBytes: size, percent: 100 });
+            return { ok: true, fid: `${p}_f_${fileName}`, id: `${p}_f_${fileName}`, file_id: `${p}_f_${fileName}`, file_name: fileName, size };
+          },
+          async createShareLink() {
+            finishTimeByProvider[p] = Date.now();
+            if (p === 'aliyun') {
+              return {
+                ok: false,
+                code: 'ALIYUN_SHARE_DAILY_LIMIT',
+                message: '文件已安全存入阿里云盘（今日公开分享建链已达阿里官方每日上限，明日可在 05 云盘管理一键补建链）',
+              };
+            }
+            return { ok: true, share_url: `https://pan.${p}.test/s/t45_ok`, passcode: '45ok' };
+          },
+        };
+      }
+      return null;
+    },
+  });
+
+  const { url } = await srv.listen(0, '127.0.0.1');
+  try {
+    // 1) GET /api/settings/bridge 与双前缀默认 50 GB 持久化配置 + 磁盘实时空间
+    const defRes1 = await (await fetch(`${url}/api/settings/bridge`)).json();
+    const defRes2 = await (await fetch(`${url}/api/pan-workbench/settings/bridge`)).json();
+    assert.equal(defRes1.ok, true);
+    assert.equal(defRes1.bridgeCacheMode, 'smart');
+    assert.equal(defRes1.bridgeDiskThresholdGb, 50);
+    assert.equal(defRes1.bridgeTempDir, '');
+    assert.equal(defRes1.freeDiskBytes, 128 * 1024 ** 3);
+    assert.ok(defRes1.freeDiskText.includes('128.00 GB'));
+    assert.equal(defRes2.bridgeDiskThresholdGb, 50);
+
+    // 校验非法参数拦截（越界阈值 / 相对路径 / 系统根目录）
+    const badRange = await fetch(`${url}/api/settings/bridge`, {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ bridgeDiskThresholdGb: 0.1 }),
+    });
+    assert.equal(badRange.status, 400);
+
+    const badRootDir = await fetch(`${url}/api/settings/bridge`, {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ bridgeTempDir: process.platform === 'win32' ? 'C:\\' : '/' }),
+    });
+    assert.equal(badRootDir.status, 400);
+
+    const badRelDir = await fetch(`${url}/api/settings/bridge`, {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ bridgeTempDir: 'relative/cache/dir' }),
+    });
+    assert.equal(badRelDir.status, 400);
+
+    // 持久化自定义阈值与缓存目录，并验证 GET /api/settings 透传
+    const putBridge = await (
+      await fetch(`${url}/api/settings/bridge`, {
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ bridgeCacheMode: 'smart', bridgeDiskThresholdGb: 80, bridgeTempDir: customCacheParent }),
+      })
+    ).json();
+    assert.equal(putBridge.ok, true);
+    assert.equal(putBridge.bridgeDiskThresholdGb, 80);
+    assert.equal(putBridge.resolvedTempDir, path.resolve(customCacheParent));
+
+    const getAllSettings = await (await fetch(`${url}/api/settings`)).json();
+    assert.equal(getAllSettings.ok, true);
+    assert.equal(getAllSettings.settings.bridgeCacheMode, 'smart');
+    assert.equal(getAllSettings.settings.bridgeDiskThresholdGb, 80);
+    assert.equal(getAllSettings.settings.bridgeTempDir, path.resolve(customCacheParent));
+
+    // 2) 创建号池账号，运行异步 batch_relay（走 staged_disk_parallel），监听 task.update 实时进度！
+    srv.runtime.pool.createAccount({ provider: 'baidu', name: '百度源', credential: 'BDUSS=t45_bd; STOKEN=st45', quotaTotalBytes: 1e12, quotaFreeBytes: 9e11 });
+    srv.runtime.pool.createAccount({ provider: 'quark', name: '夸克快盘', credential: 'q_t45=1', quotaTotalBytes: 1e12, quotaFreeBytes: 9e11 });
+    srv.runtime.pool.createAccount({ provider: 'xunlei', name: '迅雷慢盘', credential: { refresh_token: 'xl_t45' }, quotaTotalBytes: 1e12, quotaFreeBytes: 9e11 });
+    srv.runtime.pool.createAccount({ provider: 'uc', name: 'UC故障盘', credential: 'uc_t45=1', quotaTotalBytes: 1e12, quotaFreeBytes: 9e11 });
+    srv.runtime.pool.createAccount({ provider: 'aliyun', name: '阿里限额盘', credential: { refresh_token: 'ali_t45' }, quotaTotalBytes: 1e12, quotaFreeBytes: 9e11 });
+
+    const taskUpdates = [];
+    srv.runtime.eventBus.on('task.update', (t) => taskUpdates.push(structuredClone(t)));
+
+    const relayResp = await fetch(`${url}/api/discover/relay`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        async: true,
+        targetProviders: ['quark', 'xunlei', 'uc', 'aliyun'],
+        items: [{ title: '双模并发实战课', shareUrl: 'https://pan.baidu.com/s/1t45dualmode', provider: 'baidu' }],
+      }),
+    });
+    assert.equal(relayResp.status, 202);
+    const { task: createdTask } = await relayResp.json();
+
+    let finalTask = null;
+    for (let i = 0; i < 120; i++) {
+      await new Promise((r) => setTimeout(r, 30));
+      const cur = (await (await fetch(`${url}/api/tasks/${createdTask.id}`)).json()).task;
+      if (['completed', 'partial', 'failed', 'cancelled'].includes(cur.status)) {
+        finalTask = cur;
+        break;
+      }
+    }
+    assert.equal(finalTask?.status, 'partial', `UC单盘失败时其余3盘应独立成功并归类 partial，实际: ${JSON.stringify(finalTask)}`);
+    const itemRes = finalTask.result.results[0];
+    assert.equal(itemRes.transferMode, 'staged_disk_parallel');
+    assert.equal(finalTask.result.transferMode, 'staged_disk_parallel');
+
+    // 验证阶段 1：所有盘都已存在的 00_已存在免下载.mp4 0 次下载，其余 5 文件走 3 路并发拉取
+    assert.equal(downloadedFids.includes('f_skip'), false, '全部目标盘都已存在的完整文件连下载都应省去');
+    assert.equal(downloadedFids.length, 5, '仅需下载缺失的 5 个文件，且每文件只下 1 次');
+    assert.ok(maxDlConcurrency >= 2, `阶段 1 整包并发拉取并发度应 >= 2，实际: ${maxDlConcurrency}`);
+
+    // 验证阶段 2：快盘（夸克）绝不等慢盘（迅雷），夸克建链完成时刻必须显著早于迅雷！
+    assert.ok(
+      finishTimeByProvider.quark && finishTimeByProvider.xunlei && finishTimeByProvider.xunlei - finishTimeByProvider.quark >= 80,
+      `快盘(夸克)应远早于慢盘(迅雷)完成建链，实际差值: ${finishTimeByProvider.xunlei - finishTimeByProvider.quark}ms`
+    );
+
+    // 验证阿里云盘每日建链限额优雅归类为 saved_no_share（ok=true，不触发失败重传）
+    assert.equal(itemRes.perProvider.aliyun.ok, true);
+    assert.equal(itemRes.perProvider.aliyun.status, 'saved_no_share');
+    assert.equal(itemRes.perProvider.aliyun.savedNoShare, true);
+    assert.equal(itemRes.perProvider.aliyun.code, 'ALIYUN_SHARE_DAILY_LIMIT');
+    assert.equal(itemRes.perProvider.quark.status, 'succeeded');
+    assert.equal(itemRes.perProvider.xunlei.status, 'succeeded');
+    assert.equal(itemRes.perProvider.uc.status, 'failed');
+
+    // 验证实时 SSE task.update 捕获到了 staged_downloading 下载进度与每盘独立 running 进度
+    assert.ok(
+      taskUpdates.some((t) => t.stage === 'staged_downloading' && t.result?.downloadProgress?.totalFiles === 5),
+      '任务进行中应实时推送 staged_downloading 与 downloadProgress'
+    );
+    assert.ok(
+      taskUpdates.some((t) => t.perProvider?.quark?.status === 'running' && t.perProvider?.quark?.totalFiles === 6),
+      '夸克上传期间应实时推送独立 perProvider.quark running 进度'
+    );
+    assert.ok(
+      taskUpdates.some((t) => t.perProvider?.quark?.status === 'succeeded' && t.perProvider?.xunlei?.status === 'running'),
+      '夸克完成变绿瞬间，迅雷仍在独立 running，彻底告别慢盘阻塞快盘'
+    );
+
+    // 验证阶段 3：结束后任务缓存子目录 100% 清理 0 残留，用户自定义父目录本身保留完好！
+    assert.equal(itemRes.cleanup.localCleaned, true);
+    assert.equal(fs.existsSync(itemRes.cleanup.localDir), false, '任务结束后本地暂存子目录必须 0 残留');
+    assert.equal(fs.existsSync(customCacheParent), true, '用户自定义的缓存父目录本身不得被误删');
+    assert.equal(fs.readdirSync(customCacheParent).length, 0, '自定义缓存父目录内应 0 文件残留');
+
+    // 3) 验证磁盘可用空间不足整包 + 2GB 安全余量时，自动降级切回零落盘流式引擎并给出清晰提示 + 零落盘同样实时上报每盘进度！
+    simulatedFreeDiskBytes = 512 * 1024 * 1024; // 仅剩 512 MB（< 总大小 + 2GB 余量）
+    const zeroDiskUpdates = [];
+    const fallbackRes = await srv.runtime.crossDiskBridge.bridgeShareToTargets({
+      shareUrl: 'https://pan.baidu.com/s/1t45fallback',
+      sourceProvider: 'baidu',
+      targetProviders: ['quark'],
+      title: '低空间自动回落零落盘测试',
+      onProgress: (p) => zeroDiskUpdates.push(structuredClone(p)),
+    });
+    assert.equal(fallbackRes.ok, true);
+    assert.equal(fallbackRes.transferMode, 'zero_disk_stream');
+    assert.equal(fallbackRes.localDiskPeakBytes, 0, '自动降级零落盘后本机落盘峰值必须为 0 B');
+    assert.ok(
+      String(fallbackRes.bridgeFallbackNotice || '').includes('当前磁盘可用空间不足整包暂存，已自动切回零落盘流式引擎'),
+      `应给出清晰降级提示，实际: ${fallbackRes.bridgeFallbackNotice}`
+    );
+    assert.ok(
+      zeroDiskUpdates.some((u) => u.perProvider?.quark?.status === 'running' && u.perProvider?.quark?.completedFiles >= 1),
+      '零落盘模式下也必须实时刷新每盘 perProvider running 进度与 completedFiles'
+    );
+
+    // 4) 验证当次覆盖参数 bridgeCacheMode: 'zero_disk' 立即生效（覆盖 DB 的 smart 设置）
+    simulatedFreeDiskBytes = 128 * 1024 ** 3;
+    const overrideRes = await (
+      await fetch(`${url}/api/discover/relay`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          shareUrl: 'https://pan.baidu.com/s/1t45override',
+          provider: 'baidu',
+          targetProviders: ['quark'],
+          title: '当次覆盖零落盘测试',
+          bridgeCacheMode: 'zero_disk',
+        }),
+      })
+    ).json();
+    assert.equal(overrideRes.ok, true);
+    assert.equal(overrideRes.transferMode, 'zero_disk_stream');
+    assert.equal(overrideRes.localDiskPeakBytes, 0);
+
+    // 5) 验证超出自定义阈值 bridgeDiskThresholdGb 时自动回落零落盘引擎（totalSizeBytes > thresholdBytes）
+    const origListSaved = srv.runtime.pool._createClientForRow;
+    const bigPkgRes = await (
+      await fetch(`${url}/api/discover/relay`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          shareUrl: 'https://pan.baidu.com/s/1t45overthreshold',
+          provider: 'baidu',
+          targetProviders: ['quark'],
+          title: '超阈值自动回落测试',
+          bridgeCacheMode: 'smart',
+          bridgeDiskThresholdGb: 0.5,
+        }),
+      })
+    ).json();
+    assert.equal(bigPkgRes.ok, true);
+    assert.equal(bigPkgRes.bridgeStrategy.thresholdGb, 0.5);
+    assert.equal(bigPkgRes.transferMode, 'staged_disk_parallel', '当前测试包(~700KB) <= 0.5GB 应走 staged_disk_parallel');
+
+    // 直接用独立 CrossDiskBridgeEngine 模拟 600MB 包超过 0.5GB(512MB) 阈值 -> 自动回落零落盘！
+    const thresholdPool = {
+      selectNextAccount(p) { return { id: `acc_th_${p}`, provider: p }; },
+      _createClientForRow(r) {
+        if (r.provider === 'baidu') {
+          const fakeBuf = Buffer.alloc(64 * 1024, 0x77);
+          return {
+            httpClient: async () => ({ ok: true, status: 200, headers: new Headers({ 'content-length': String(fakeBuf.length) }), body: fakeBuf }),
+            async ensureDir({ dir }) { return { ok: true, dir: dir || '/HeyangPan_Bridge_Tmp', path: dir || '/HeyangPan_Bridge_Tmp' }; },
+            async transferShareUrl() { return { ok: true, saved_paths: ['/HeyangPan_Bridge_Tmp/th'], share_title: '超阈值大包' }; },
+            async listSavedFiles() {
+              return {
+                ok: true,
+                files: [{ fid: 'big_1', fs_id: 99, file_name: '超阈值大包.bin', relPath: '超阈值大包.bin', size: fakeBuf.length }],
+                totalBytes: 600 * 1024 * 1024, // 模拟 600 MB > 0.5 GB (512 MB) 阈值
+              };
+            },
+            async getDownloadUrl() { return { ok: true, download_url: 'https://cdn.t45.test/big_1', headers: {} }; },
+            async deleteFiles() { return { ok: true }; },
+            async listDir() { return { ok: true, files: [] }; },
+          };
+        }
+        return {
+          async ensureDir({ dirName }) { return { ok: true, fid: `th_d_${dirName}` }; },
+          async listDir() { return { ok: true, files: [] }; },
+          async uploadFromStreamSource({ fileName, size, readChunk }) {
+            await readChunk(0, size);
+            return { ok: true, fid: 'th_f_1', file_name: fileName, size, transferMode: 'zero_disk_stream', localDiskPeakBytes: 0 };
+          },
+          async createShareLink() { return { ok: true, share_url: 'https://pan.quark.test/s/th_ok', passcode: 'th45' }; },
+        };
+      },
+    };
+    const thresholdBridge = new CrossDiskBridgeEngine({
+      pool: thresholdPool,
+      dataDir: path.join(tmp, 'th-data'),
+      getDiskSpaceFn: () => ({ ok: true, totalBytes: 512 * 1024 ** 3, freeBytes: 200 * 1024 ** 3, usedBytes: 312 * 1024 ** 3 }),
+    });
+    const overThresholdRes = await thresholdBridge.bridgeShareToTargets({
+      shareUrl: 'https://pan.baidu.com/s/1overth',
+      sourceProvider: 'baidu',
+      targetProviders: ['quark'],
+      title: '超阈值大包',
+      bridgeCacheMode: 'smart',
+      bridgeDiskThresholdGb: 0.5,
+    });
+    assert.equal(overThresholdRes.ok, true);
+    assert.equal(overThresholdRes.bridgeStrategy.effectiveMode, 'zero_disk', '600MB 超过 0.5GB 阈值时即使硬盘剩余 200GB 也应自动回落零落盘');
+    assert.equal(overThresholdRes.transferMode, 'zero_disk_stream');
+    assert.equal(overThresholdRes.localDiskPeakBytes, 0);
+    void origListSaved;
+  } finally {
+    await srv.close();
+    try {
+      fs.rmSync(tmp, { recursive: true, force: true, maxRetries: 8, retryDelay: 50 });
+    } catch {
+      // ignore Windows SQLite WAL handle delay
+    }
+  }
+});
+
+test('46. AI 领航全量工具补齐与旗舰「一键全自动变现流水线 (auto_monetize_pipeline)」端到端闭环 + 全端 Schema 严格校验', async () => {
+  const { createPanWorkbenchRuntime } = await import('../server/http-server.mjs');
+  const mcpMod = await import('../hosts/mcp/server.mjs');
+  const dshMod = await import('../hosts/dsh/index.js');
+
+  const tmp = makeTempDir('heyang-pan-autopipeline-');
+  const pushedPayloads = [];
+  const fakePayloadBytes = Buffer.from('HEYANG-AUTO-PIPELINE-COURSEWARE-DATA-2026', 'utf8');
+
+  // Mock 统一 HTTP 客户端：同时覆盖自定义聚合源搜盘、夸克免登录测活/钻取目录树、跨盘源直链拉取及聚合站推送
+  const mockHttpClient = async (url, init = {}) => {
+    const u = String(url || '');
+    // 1. 聚合搜索源（含 1 条死链 + 1 条活链，验证自动测活选优）
+    if (u.startsWith('https://search.t46.test/api')) {
+      return {
+        ok: true,
+        status: 200,
+        headers: new Headers({ 'content-type': 'application/json' }),
+        text: async () =>
+          JSON.stringify({
+            items: [
+              {
+                title: 'Python 自动化办公全套课件（失效旧链）',
+                url: 'https://pan.quark.cn/s/dead46000001',
+                provider: 'quark',
+              },
+              {
+                title: '2026 Python 办公自动化与 AI 提效实战合集',
+                url: 'https://pan.quark.cn/s/alive4600002',
+                provider: 'quark',
+                sizeBytes: 2 * 1024 * 1024,
+              },
+            ],
+          }),
+      };
+    }
+    // 2. 夸克免登录测活 / 目录树钻取 token
+    if (u.includes('quark.cn/1/clouddrive/share/sharepage/token')) {
+      const bodyObj = JSON.parse(String(init.body || '{}'));
+      if (bodyObj.pwd_id === 'dead46000001') {
+        return {
+          ok: true,
+          status: 200,
+          headers: new Headers({ 'content-type': 'application/json' }),
+          text: async () => JSON.stringify({ status: 404, code: 41004, message: '分享已失效' }),
+        };
+      }
+      return {
+        ok: true,
+        status: 200,
+        headers: new Headers({ 'content-type': 'application/json' }),
+        text: async () =>
+          JSON.stringify({
+            status: 200,
+            code: 0,
+            data: { stoken: 'stoken_t46_ok', title: '2026 Python 办公自动化与 AI 提效实战合集' },
+          }),
+      };
+    }
+    // 3. 夸克免登录分享目录树 detail
+    if (u.includes('quark.cn/1/clouddrive/share/sharepage/detail')) {
+      return {
+        ok: true,
+        status: 200,
+        headers: new Headers({ 'content-type': 'application/json' }),
+        text: async () =>
+          JSON.stringify({
+            status: 200,
+            code: 0,
+            data: {
+              share: { title: '2026 Python 办公自动化与 AI 提效实战合集' },
+              list: [
+                { fid: 'f_46_1', file_name: '01_Excel批量自动化脚本合集', dir: true, size: 6 * 1024 * 1024 * 1024 },
+                { fid: 'f_46_2', file_name: '02_Word与PDF智能处理实战', dir: true, size: 7 * 1024 * 1024 * 1024 },
+                { fid: 'f_46_ad', file_name: '扫码进群防失联.txt', dir: false, size: 512 },
+              ],
+            },
+          }),
+      };
+    }
+    // 4. 外部聚合推送站（禾杨智绘 · 聚合搜盘）真实写入回执
+    if (u.startsWith('https://so.heyangai.test/api/ingest')) {
+      const parsedBody = JSON.parse(String(init.body || '{}'));
+      pushedPayloads.push(parsedBody);
+      return {
+        ok: true,
+        status: 200,
+        headers: new Headers({ 'content-type': 'application/json' }),
+        text: async () => JSON.stringify({ ok: true, id: 'hub_post_46', message: '已收录上线至禾杨智绘 · 聚合搜盘' }),
+      };
+    }
+    // 5. 跨盘源直链拉取
+    if (u.startsWith('https://cdn.t46.test/')) {
+      return {
+        ok: true,
+        status: 200,
+        headers: new Headers({ 'content-length': String(fakePayloadBytes.length) }),
+        body: fakePayloadBytes,
+        arrayBuffer: async () => fakePayloadBytes.buffer.slice(fakePayloadBytes.byteOffset, fakePayloadBytes.byteOffset + fakePayloadBytes.byteLength),
+      };
+    }
+    return {
+      ok: false,
+      status: 404,
+      headers: new Headers({ 'content-type': 'application/json' }),
+      text: async () => JSON.stringify({ ok: false, message: `unmocked url: ${u}` }),
+    };
+  };
+
+  // Mock 夸克 + 百度双盘商业号池客户端（支持探活、目录浏览、目录体积统计与跨盘转存/上传/建链）
+  const providerFactory = ({ account } = {}) => {
+    const provider = account?.provider || '';
+    if (provider === 'quark') {
+      return {
+        httpClient: mockHttpClient,
+        async checkAuthAndQuota() {
+          return {
+            ok: true,
+            use_capacity: 100 * 1024 ** 3,
+            total_capacity: 6 * 1024 ** 4,
+            free_capacity: 5.9 * 1024 ** 4,
+            nickname: '夸克主号46',
+          };
+        },
+        async ensureDir({ dirName }) {
+          return { ok: true, fid: `qk_dir_${dirName || 'root'}` };
+        },
+        async listDir({ pdirFid = '', dirId = '' } = {}) {
+          const targetId = String(pdirFid || dirId || '0');
+          if (targetId === '0' || targetId === '') {
+            return {
+              ok: true,
+              files: [
+                { fid: 'qk_big_folder', file_name: '全栈AI工程大合集_15GB', isDir: true, dir: true, size: 0 },
+                { fid: 'qk_small_folder', file_name: '零散模板_200MB', isDir: true, dir: true, size: 0 },
+              ],
+            };
+          }
+          if (targetId === 'qk_big_folder') {
+            return {
+              ok: true,
+              files: [
+                { fid: 'qk_bf_1', file_name: '课程全集.mp4', isDir: false, dir: false, size: 15 * 1024 ** 3 },
+              ],
+            };
+          }
+          if (targetId === 'qk_small_folder') {
+            return {
+              ok: true,
+              files: [
+                { fid: 'qk_sf_1', file_name: '模板.pptx', isDir: false, dir: false, size: 200 * 1024 ** 2 },
+              ],
+            };
+          }
+          return { ok: true, files: [] };
+        },
+        async transferShareUrl() {
+          return { ok: true, saved_fids: ['qk_saved_46'], saved_names: ['2026 Python 办公自动化与 AI 提效实战合集'], share_title: '2026 Python 办公自动化与 AI 提效实战合集' };
+        },
+        async listSavedFiles() {
+          return {
+            ok: true,
+            files: [
+              { fid: 'qk_file_46_1', file_name: '01_Excel批量自动化脚本合集.zip', relPath: '01_Excel批量自动化脚本合集.zip', size: fakePayloadBytes.length },
+              { fid: 'qk_file_46_2', file_name: '02_Word与PDF智能处理实战.pdf', relPath: '02_Word与PDF智能处理实战.pdf', size: fakePayloadBytes.length },
+            ],
+            totalBytes: fakePayloadBytes.length * 2,
+          };
+        },
+        async getDownloadUrl({ fid }) {
+          return { ok: true, download_url: `https://cdn.t46.test/${fid}`, headers: {} };
+        },
+        async createShareLink() {
+          return { ok: true, share_url: 'https://pan.quark.cn/s/myown46quark', passcode: '' };
+        },
+        async deleteFiles() {
+          return { ok: true };
+        },
+      };
+    }
+    if (provider === 'baidu') {
+      return {
+        httpClient: mockHttpClient,
+        async checkAuthAndQuota() {
+          return {
+            ok: true,
+            use_capacity: 50 * 1024 ** 3,
+            total_capacity: 5 * 1024 ** 4,
+            free_capacity: 4.95 * 1024 ** 4,
+            nickname: '百度主号46',
+          };
+        },
+        async ensureDir({ dir }) {
+          return { ok: true, dir: dir || '/HeyangPan_Archive', path: dir || '/HeyangPan_Archive' };
+        },
+        async listDir() {
+          return { ok: true, files: [] };
+        },
+        async uploadLocalFile({ fileName, remoteDir }) {
+          return { ok: true, remote_path: `${remoteDir || '/HeyangPan_Archive'}/${fileName}`, path: `${remoteDir || '/HeyangPan_Archive'}/${fileName}`, fs_id: 4601 };
+        },
+        async uploadFromStreamSource({ fileName, size, readChunk, remoteDir }) {
+          await readChunk(0, size);
+          return { ok: true, remote_path: `${remoteDir || '/HeyangPan_Archive'}/${fileName}`, path: `${remoteDir || '/HeyangPan_Archive'}/${fileName}`, fs_id: 4602 };
+        },
+        async createShareLink() {
+          return { ok: true, share_url: 'https://pan.baidu.com/s/1myown46baidu', passcode: 'hy46' };
+        },
+        async deleteFiles() {
+          return { ok: true };
+        },
+      };
+    }
+    return null;
+  };
+
+  const runtime = createPanWorkbenchRuntime({
+    dataDir: tmp,
+    httpClient: mockHttpClient,
+    providerFactory,
+    startAutoPostTimer: false,
+    getDiskSpaceFn: () => ({ ok: true, totalBytes: 512 * 1024 ** 3, freeBytes: 220 * 1024 ** 3, usedBytes: 292 * 1024 ** 3 }),
+  });
+
+  const pulses = [];
+  runtime.eventBus.on('topology.pulse', (p) => pulses.push(p));
+
+  const execTool = async (name, args = {}) => {
+    const tool = runtime.agent._tools.find((t) => t.name === name);
+    assert.ok(tool, `Agent 工具 ${name} 必须已注册`);
+    return tool.execute(args);
+  };
+
+  try {
+    // 准备环境：1 个聚合源 + 夸克/百度双盘账号 + 1 个「禾杨智绘 · 聚合搜盘」外部推送站
+    const src = runtime.searchGateway.createSource({
+      name: '禾杨智绘聚合搜盘源',
+      type: 'custom_json',
+      baseUrl: 'https://search.t46.test/api?q={query}',
+      mapping: { itemsPath: 'items' },
+      apiKey: 'secret-t46-should-never-leak',
+      enabled: true,
+    });
+    const qkAcc = runtime.pool.createAccount({
+      provider: 'quark',
+      name: '夸克变现主号',
+      credential: 'cookie_quark_secret_46',
+      enabled: true,
+    });
+    runtime.pool.createAccount({
+      provider: 'baidu',
+      name: '百度变现主号',
+      credential: 'cookie_baidu_secret_46',
+      enabled: true,
+    });
+    const targetRes = runtime.agent.pushTargets.createTarget({
+      name: '禾杨智绘 · 聚合搜盘',
+      preset: 'custom_webhook',
+      endpoint: 'https://so.heyangai.test/api/ingest',
+      method: 'POST',
+      token: 'secret-push-token-46',
+      enabled: true,
+      isDefault: true,
+    });
+    assert.equal(targetRes.ok, true);
+
+    // 1. 验证 inspect_share_tree：免登录钻取目录树、识别 ≥ 10GB 大合集并过滤广告提取 subItems
+    const treeRes = await execTool('inspect_share_tree', { shareUrl: 'https://pan.quark.cn/s/alive4600002' });
+    assert.equal(treeRes.ok, true);
+    assert.equal(treeRes.isLargeCollection, true, '13GB 合集应识别为 ≥ 10GB 大合集');
+    assert.ok(treeRes.subItems.includes('01_Excel批量自动化脚本合集'));
+    assert.ok(treeRes.subItems.includes('02_Word与PDF智能处理实战'));
+    assert.equal(treeRes.subItems.some((s) => s.includes('扫码进群')), false, '广告文件应从 subItems 过滤');
+
+    // 2. 验证 manage_sources：list 脱敏 + toggle 启停 + test 测通
+    const srcList = await execTool('manage_sources', { action: 'list' });
+    assert.equal(srcList.ok, true);
+    assert.equal(srcList.total, 1);
+    assert.equal(JSON.stringify(srcList).includes('secret-t46-should-never-leak'), false, 'manage_sources 严禁泄露明文 apiKey');
+    const srcOff = await execTool('manage_sources', { action: 'toggle', sourceName: '禾杨智绘', enabled: false });
+    assert.equal(srcOff.ok, true);
+    assert.equal(srcOff.source.enabled, false);
+    const srcOn = await execTool('manage_sources', { action: 'toggle', sourceId: src.id, enabled: true });
+    assert.equal(srcOn.ok, true);
+    assert.equal(srcOn.source.enabled, true);
+    const srcTest = await execTool('manage_sources', { action: 'test', sourceId: src.id, keyword: 'Python' });
+    assert.equal(srcTest.ok, true);
+
+    // 3. 验证 get_bridge_policy & update_bridge_policy
+    const pol0 = await execTool('get_bridge_policy', {});
+    assert.equal(pol0.ok, true);
+    assert.equal(pol0.bridgeCacheMode, 'smart');
+    assert.equal(pol0.bridgeDiskThresholdGb, 50);
+    const pol1 = await execTool('update_bridge_policy', { bridgeCacheMode: 'smart', bridgeDiskThresholdGb: 64 });
+    assert.equal(pol1.ok, true);
+    assert.equal(pol1.bridgeDiskThresholdGb, 64);
+
+    // 4. 验证 get_folder_sizes：自动扫描账号根目录并识别 ≥ 10GB 高收益大合集
+    const sizesRes = await execTool('get_folder_sizes', { accountId: qkAcc.id, minLargeGb: 10 });
+    assert.equal(sizesRes.ok, true);
+    assert.equal(sizesRes.largeCollectionCount, 1);
+    assert.equal(sizesRes.largeCollections[0].name, '全栈AI工程大合集_15GB');
+
+    // 5. 验证 probe_pool_accounts：一键探活全部号池并汇报实时在线数与剩余空间
+    const probeRes = await execTool('probe_pool_accounts', {});
+    assert.equal(probeRes.ok, true);
+    assert.equal(probeRes.onlineCount, 2);
+    assert.ok(probeRes.totalFreeBytes > 10 * 1024 ** 4);
+
+    // 6. 验证旗舰工具 auto_monetize_pipeline：端到端串联 5 大环节
+    const pipeRes = await execTool('auto_monetize_pipeline', {
+      query: 'Python 办公自动化',
+      targetProviders: ['quark', 'baidu'],
+      pushToSite: true,
+      targetSiteName: '禾杨智绘 · 聚合搜盘',
+      promoPlatforms: ['xiaohongshu', 'qq_group', 'community'],
+      checkLinks: true,
+      autoSelectBest: true,
+    });
+    assert.equal(pipeRes.ok, true, `auto_monetize_pipeline 应成功执行: ${JSON.stringify(pipeRes)}`);
+    assert.equal(pipeRes.steps.searchAndSelect.status, 'succeeded');
+    assert.equal(pipeRes.selectedSource.shareUrl, 'https://pan.quark.cn/s/alive4600002', '应自动淘汰死链并选出存活源链接');
+    assert.equal(pipeRes.steps.relayAndIndex.status, 'succeeded');
+    assert.ok(pipeRes.libraryItemId, '应自动收录入 03 资料库');
+    assert.equal(pipeRes.newLinks.length, 2, '应产出夸克 + 百度双盘自有分享链');
+    assert.ok(pipeRes.subItems.includes('01_Excel批量自动化脚本合集'), '应自动将内层子作品名索引进资料库');
+    const savedItem = runtime.library.getItem(pipeRes.libraryItemId);
+    assert.ok(savedItem.aliases.includes('01_Excel批量自动化脚本合集'), '资料库 aliases 应包含内层子作品索引');
+    assert.equal(pipeRes.steps.pushToSite.status, 'succeeded', '应真实推送上线至「禾杨智绘 · 聚合搜盘」');
+    assert.equal(pushedPayloads.length, 1);
+    assert.equal(pipeRes.promos.length, 3, '应生成 3 套平台成品推广文案');
+    assert.ok(
+      pulses.some((p) => p.toolName === 'auto_monetize_pipeline' && p.stage === 1) &&
+        pulses.some((p) => p.toolName === 'auto_monetize_pipeline' && p.stage === 4) &&
+        pulses.some((p) => p.toolName === 'auto_monetize_pipeline' && p.stage === 5),
+      'auto_monetize_pipeline 应实时发射顶栏画布多阶段 topology.pulse 脉冲'
+    );
+
+    // 6.1 二次执行同关键词，验证私有库全覆盖直接复用（零重复转存）
+    const reuseRes = await execTool('auto_monetize_pipeline', {
+      query: 'Python 办公自动化',
+      targetProviders: ['quark', 'baidu'],
+      pushToSite: false,
+      promoPlatforms: ['xiaohongshu'],
+    });
+    assert.equal(reuseRes.ok, true);
+    assert.equal(reuseRes.steps.searchAndSelect.reusedLibrary, true);
+    assert.equal(reuseRes.steps.relayAndIndex.status, 'reused');
+    assert.equal(reuseRes.libraryItemId, pipeRes.libraryItemId);
+
+    // 7. 验证 update_library_item（修改标题/分类/subItems + 清理失效死链）
+    const updRes = await execTool('update_library_item', {
+      itemId: pipeRes.libraryItemId,
+      title: 'Python 办公自动化旗舰合集（2026 精校版）',
+      category: 'courseware',
+      subItems: ['03_PPT一键批量生成工具'],
+    });
+    assert.equal(updRes.ok, true);
+    assert.equal(updRes.item.title, 'Python 办公自动化旗舰合集（2026 精校版）');
+    assert.ok(updRes.item.aliases.includes('03_PPT一键批量生成工具'));
+    const deadItem = runtime.library.createItem({
+      title: '全死链测试条目46',
+      links: [{ provider: 'quark', shareUrl: 'https://pan.quark.cn/s/dead46x', status: 'dead', alive: false, isVoid: true }],
+    });
+    const cleanDeadRes = await execTool('update_library_item', { action: 'cleanup_dead', itemIds: [deadItem.id] });
+    assert.equal(cleanDeadRes.ok, true);
+    assert.equal(runtime.library.getItem(deadItem.id), null, '失效死链条目应被清理');
+
+    // 8. 验证 retry_failed_task：列出部分失败任务并仅补跑失败网盘
+    const partialTask = runtime.tasks.createTask({
+      type: 'batch_relay',
+      title: '双盘同步测试任务46',
+      payload: {
+        items: [{ title: '测试补跑', shareUrl: 'https://pan.quark.cn/s/alive4600002' }],
+        targetProviders: ['quark', 'baidu'],
+      },
+      autoStart: false,
+    });
+    runtime.tasks.updateTaskProgress(partialTask.id, {
+      status: 'completed',
+      progress: 100,
+      result: {
+        ok: true,
+        partial: true,
+        libraryItem: { id: pipeRes.libraryItemId },
+        perProvider: {
+          quark: { provider: 'quark', ok: true, status: 'succeeded', shareUrl: 'https://pan.quark.cn/s/myown46quark' },
+          baidu: { provider: 'baidu', ok: false, status: 'failed', message: '429 临时限流' },
+        },
+      },
+    });
+    const listFailed = await execTool('retry_failed_task', {});
+    assert.equal(listFailed.ok, true);
+    assert.equal(listFailed.mode, 'list_retryable');
+    assert.ok(listFailed.tasks.some((t) => t.id === partialTask.id));
+    const retried = await execTool('retry_failed_task', { taskId: partialTask.id });
+    assert.equal(retried.ok, true);
+    assert.deepEqual(retried.failedProviders, ['baidu']);
+    assert.deepEqual(retried.skippedSucceededProviders, ['quark']);
+    assert.equal(retried.mergeIntoLibraryItemId, pipeRes.libraryItemId);
+    // 等待异步补跑子任务自然完成，避免关闭测试库时产生后台异步写入竞态
+    for (let i = 0; i < 40; i++) {
+      const st = runtime.tasks.getTask(retried.task.id)?.status;
+      if (st === 'completed' || st === 'failed' || st === 'cancelled') break;
+      await new Promise((r) => setTimeout(r, 25));
+    }
+
+    // 9. 全端（Agent 38 + MCP 35 + DSH 28）严格 Schema 校验与安全红线验证
+    const agentSpecs = runtime.agent.getToolSpecs();
+    const mcpTools = mcpMod.buildMcpTools();
+    const dshTools = dshMod.buildCordisToolDefs();
+    assert.equal(agentSpecs.length, 38, 'AI 领航应注册全量 38 个真实业务工具');
+    assert.equal(mcpTools.length, 35, 'MCP 应同步暴露全量 35 个业务工具');
+    assert.equal(dshTools.length, 28, 'DSH 应同步暴露全量 28 个业务工具');
+
+    const mustHave = [
+      'inspect_share_tree',
+      'manage_sources',
+      'get_bridge_policy',
+      'update_bridge_policy',
+      'get_folder_sizes',
+      'probe_pool_accounts',
+      'retry_failed_task',
+      'update_library_item',
+      'auto_monetize_pipeline',
+    ];
+    for (const name of mustHave) {
+      assert.ok(agentSpecs.some((t) => t.name === name), `Agent 缺少 ${name}`);
+      assert.ok(mcpTools.some((t) => t.name === name), `MCP 缺少 ${name}`);
+      assert.ok(dshTools.some((t) => t.name === `pan_${name}`), `DSH 缺少 pan_${name}`);
+    }
+
+    // 严格安全红线：禁止暴露隔离舱 / 明文凭据导出 / 危险删文件工具
+    const allToolNames = [
+      ...agentSpecs.map((t) => t.name),
+      ...mcpTools.map((t) => t.name),
+      ...dshTools.map((t) => t.name),
+    ];
+    for (const n of allToolNames) {
+      assert.equal(/isolation|vault|export_credential|delete_cloud_file|delete_file/i.test(n), false, `安全红线拦截越权工具: ${n}`);
+    }
+
+    const schemaErrors = [];
+    const validateSchema = (node, p) => {
+      if (!node || typeof node !== 'object') return;
+      if (node.type === 'array' && !node.items) schemaErrors.push(`${p}: array 缺少 items`);
+      if (node.properties && typeof node.properties === 'object') {
+        for (const [k, v] of Object.entries(node.properties)) validateSchema(v, `${p}.${k}`);
+      }
+      if (node.items) validateSchema(node.items, `${p}[]`);
+    };
+    for (const t of agentSpecs) validateSchema(t.parameters, `Agent.${t.name}`);
+    for (const t of mcpTools) validateSchema(t.inputSchema, `MCP.${t.name}`);
+    for (const t of dshTools) validateSchema(t.parameters, `DSH.${t.name}`);
+    assert.deepEqual(schemaErrors, [], `全端 Schema 存在不合规项: ${schemaErrors.join('; ')}`);
+  } finally {
+    await runtime.close();
+    try {
+      fs.rmSync(tmp, { recursive: true, force: true, maxRetries: 8, retryDelay: 50 });
+    } catch {
+      // ignore Windows SQLite WAL handle delay
+    }
+  }
+});
+
+test('47. 全盘深度模糊搜索 GET /api/files/search（原生+BFS降级+大小写不敏感）+ 夸克公开分享链全层钻取 + 一键全库刷新内层索引并同步聚合站 POST /api/library/refresh-all-index', async () => {
+  const tmp = makeTempDir('heyang-t47-deep-search-');
+  const pushedPayloads = [];
+
+  const mockHttpClient = async (url, opts = {}) => {
+    const u = String(url || '');
+    // 1. 聚合站入库接口 Mock
+    if (u.startsWith('https://so.heyangai.test/api/ingest')) {
+      pushedPayloads.push(JSON.parse(String(opts.body || '{}')));
+      return {
+        ok: true,
+        status: 200,
+        headers: new Headers({ 'content-type': 'application/json' }),
+        text: async () => JSON.stringify({ ok: true, ingested: true }),
+      };
+    }
+    // 2. 夸克原生 /file/search + /file/sort?_fetch_full_path=1
+    if (u.includes('drive-pc.quark.cn/1/clouddrive/file/search')) {
+      const parsedUrl = new URL(u);
+      const q = parsedUrl.searchParams.get('q') || '';
+      assert.ok(q.toLowerCase().includes('minimax'), `夸克原生搜索应透传关键词，实际: ${q}`);
+      return {
+        ok: true,
+        status: 200,
+        headers: new Headers({ 'content-type': 'application/json' }),
+        text: async () =>
+          JSON.stringify({
+            code: 0,
+            data: {
+              list: [
+                {
+                  fid: 'qk_minimax_dir_47',
+                  file_name: 'minimax-h3全自动纯本地短剧工厂',
+                  pdir_fid: 'qk_galen_root_47',
+                  dir: true,
+                  file_type: 0,
+                  size: 0,
+                  updated_at: 1791492383000,
+                },
+                {
+                  fid: 'qk_minimax_file_47',
+                  file_name: 'MiniMax_H3_weights.safetensors',
+                  pdir_fid: 'qk_galen_root_47',
+                  dir: false,
+                  file_type: 1,
+                  size: 4096,
+                  updated_at: 1791492383000,
+                },
+                {
+                  fid: 'qk_noise_47',
+                  file_name: '无关干扰文件.txt',
+                  pdir_fid: '0',
+                  dir: false,
+                  file_type: 1,
+                  size: 128,
+                },
+              ],
+            },
+            metadata: { _total: 3 },
+          }),
+      };
+    }
+    if (u.includes('drive-pc.quark.cn/1/clouddrive/file/sort') && u.includes('_fetch_full_path=1')) {
+      return {
+        ok: true,
+        status: 200,
+        headers: new Headers({ 'content-type': 'application/json' }),
+        text: async () =>
+          JSON.stringify({
+            code: 0,
+            data: {
+              list: [],
+              full_path: [{ fid: 'qk_galen_root_47', file_name: 'G-盖伦工具' }],
+            },
+          }),
+      };
+    }
+    // 3. 夸克免登录分享链 G-盖伦工具（含顶层单目录穿透 + 合法 .exe 安装包 + 116.47GB 体积 + 广告过滤）
+    if (u.includes('drive-pc.quark.cn/1/clouddrive/share/sharepage/token')) {
+      return {
+        ok: true,
+        status: 200,
+        headers: new Headers({ 'content-type': 'application/json' }),
+        text: async () => JSON.stringify({ code: 0, data: { stoken: 'stoken_galen_47', title: 'G-盖伦工具' } }),
+      };
+    }
+    if (u.includes('drive-pc.quark.cn/1/clouddrive/share/sharepage/detail')) {
+      const parsedUrl = new URL(u);
+      const pdir = parsedUrl.searchParams.get('pdir_fid') || '0';
+      if (pdir === '0') {
+        return {
+          ok: true,
+          status: 200,
+          headers: new Headers({ 'content-type': 'application/json' }),
+          text: async () =>
+            JSON.stringify({
+              code: 0,
+              data: {
+                share: { title: 'G-盖伦工具', size: 125056965113, file_num: 25, status: 1 },
+                list: [{ fid: 'sh_galen_root', file_name: 'G-盖伦工具', dir: true, file_type: 0, size: 0 }],
+              },
+              metadata: { _total: 1 },
+            }),
+        };
+      }
+      if (pdir === 'sh_galen_root') {
+        return {
+          ok: true,
+          status: 200,
+          headers: new Headers({ 'content-type': 'application/json' }),
+          text: async () =>
+            JSON.stringify({
+              code: 0,
+              data: {
+                list: [
+                  { fid: 'sh_sub_1', file_name: '一键生成短片工具', dir: true, file_type: 0, size: 0 },
+                  { fid: 'sh_sub_2', file_name: 'minimax-h3全自动纯本地短剧工厂', dir: true, file_type: 0, size: 0 },
+                  { fid: 'sh_sub_3', file_name: 'YuE2-3B音乐生成歌曲翻唱整合包', dir: true, file_type: 0, size: 0 },
+                ],
+              },
+            }),
+        };
+      }
+      if (pdir === 'sh_sub_1') {
+        return {
+          ok: true,
+          status: 200,
+          headers: new Headers({ 'content-type': 'application/json' }),
+          text: async () =>
+            JSON.stringify({
+              code: 0,
+              data: {
+                list: [
+                  { fid: 'sh_f_exe', file_name: '冒个泡 AI_2.1.2_x64-setup.exe', dir: false, file_type: 1, size: 558048970 },
+                  { fid: 'sh_f_ad', file_name: '扫码进群免费领更多资源.jpg', dir: false, file_type: 1, size: 1024 },
+                ],
+              },
+            }),
+        };
+      }
+      if (pdir === 'sh_sub_2') {
+        return {
+          ok: true,
+          status: 200,
+          headers: new Headers({ 'content-type': 'application/json' }),
+          text: async () =>
+            JSON.stringify({
+              code: 0,
+              data: {
+                list: [{ fid: 'sh_f_patch', file_name: '盖伦哥_更新补丁.zip', dir: false, file_type: 1, size: 49381 }],
+              },
+            }),
+        };
+      }
+      if (pdir === 'sh_sub_3') {
+        return {
+          ok: true,
+          status: 200,
+          headers: new Headers({ 'content-type': 'application/json' }),
+          text: async () =>
+            JSON.stringify({
+              code: 0,
+              data: {
+                list: [{ fid: 'sh_f_yue', file_name: 'AI音乐工作室整合包.7z', dir: false, file_type: 1, size: 17356774511 }],
+              },
+            }),
+        };
+      }
+      return { ok: true, status: 200, headers: new Headers({ 'content-type': 'application/json' }), text: async () => JSON.stringify({ code: 0, data: { list: [] } }) };
+    }
+    // 4. 百度原生 /api/search
+    if (u.includes('pan.baidu.com/api/search')) {
+      return {
+        ok: true,
+        status: 200,
+        headers: new Headers({ 'content-type': 'application/json' }),
+        text: async () =>
+          JSON.stringify({
+            errno: 0,
+            list: [
+              {
+                fs_id: 9001,
+                path: '/G-盖伦工具/MiniMax-H3短剧工作流.zip',
+                server_filename: 'MiniMax-H3短剧工作流.zip',
+                isdir: 0,
+                size: 204800,
+                server_mtime: 1730000000,
+              },
+            ],
+          }),
+      };
+    }
+    // 5. 阿里云盘原生 /adrive/v3/file/search
+    if (u.includes('api.alipan.com/adrive/v3/file/search')) {
+      const parsedBody = JSON.parse(String(opts.body || '{}'));
+      assert.ok(String(parsedBody.query || '').includes("name match '"), '阿里原生搜索应构造 name match 表达式');
+      return {
+        ok: true,
+        status: 200,
+        headers: new Headers({ 'content-type': 'application/json' }),
+        text: async () =>
+          JSON.stringify({
+            items: [
+              {
+                file_id: 'ali_mm_1',
+                parent_file_id: 'root',
+                name: 'MiniMax_Audio_Toolkit',
+                type: 'folder',
+                size: 0,
+                updated_at: '2026-09-20T08:00:00.000Z',
+              },
+            ],
+          }),
+      };
+    }
+    // 6. UC 原生 /file/search 故意返回 500 触发优雅降级 BFS，并用 /file/sort 提供 4 层深嵌套目录树
+    if (u.includes('pc-api.uc.cn/1/clouddrive/file/search')) {
+      return {
+        ok: false,
+        status: 500,
+        headers: new Headers({ 'content-type': 'application/json' }),
+        text: async () => JSON.stringify({ code: 500, message: 'search temporarily unavailable' }),
+      };
+    }
+    if (u.includes('pc-api.uc.cn/1/clouddrive/file/sort')) {
+      const parsedUrl = new URL(u);
+      const pdir = parsedUrl.searchParams.get('pdir_fid') || '0';
+      const treeMap = {
+        '0': [
+          { fid: 'uc_d1', file_name: 'AI资源合集', dir: true, file_type: 0, size: 0 },
+          { fid: 'uc_sys', file_name: '我的备份', dir: true, file_type: 0, size: 0, backup_source: true },
+        ],
+        uc_d1: [{ fid: 'uc_d2', file_name: 'G-盖伦工具', dir: true, file_type: 0, size: 0 }],
+        uc_d2: [{ fid: 'uc_d3', file_name: '短剧工厂专区', dir: true, file_type: 0, size: 0 }],
+        uc_d3: [
+          { fid: 'uc_hit_dir', file_name: 'MiniMax-H3全自动纯本地短剧工厂', dir: true, file_type: 0, size: 0 },
+          { fid: 'uc_hit_file', file_name: 'minimax_v3_guide.pdf', dir: false, file_type: 1, size: 65536 },
+        ],
+        uc_hit_dir: [{ fid: 'uc_deep_f', file_name: 'MINIMAX_MODEL.bin', dir: false, file_type: 1, size: 1048576 }],
+      };
+      return {
+        ok: true,
+        status: 200,
+        headers: new Headers({ 'content-type': 'application/json' }),
+        text: async () => JSON.stringify({ code: 0, data: { list: treeMap[pdir] || [] }, metadata: { _total: (treeMap[pdir] || []).length } }),
+      };
+    }
+    return { ok: false, status: 404, headers: new Headers({ 'content-type': 'application/json' }), text: async () => JSON.stringify({ message: `unmocked ${u}` }) };
+  };
+
+  // Google Drive rclone lsjson --recursive 模拟
+  const mockExecFile = async (bin, args = []) => {
+    const argv = Array.isArray(args) ? args : [];
+    if (argv.includes('version')) return { stdout: 'rclone v1.68.2\n', stderr: '' };
+    if (argv.includes('listremotes')) return { stdout: 'gdrive:\n', stderr: '' };
+    if (argv.includes('lsjson') && argv.includes('--recursive')) {
+      return {
+        stdout: JSON.stringify([
+          { ID: 'gd_1', Name: 'G-盖伦工具', Path: 'G-盖伦工具', IsDir: true, Size: -1, ModTime: '2026-09-20T09:00:00Z' },
+          { ID: 'gd_2', Name: 'MiniMax-H3-Backup.tar.gz', Path: 'G-盖伦工具/MiniMax-H3-Backup.tar.gz', IsDir: false, Size: 8192, ModTime: '2026-09-20T09:10:00Z' },
+          { ID: 'gd_3', Name: 'other.txt', Path: 'other.txt', IsDir: false, Size: 10, ModTime: '2026-09-20T09:10:00Z' },
+        ]),
+        stderr: '',
+      };
+    }
+    throw new Error(`unexpected rclone args: ${argv.join(' ')}`);
+  };
+
+  const srv = createPanWorkbenchServer({
+    dataDir: tmp,
+    httpClient: mockHttpClient,
+    execFileFn: mockExecFile,
+    startAutoPostTimer: false,
+  });
+  const { url } = await srv.listen(0, '127.0.0.1');
+
+  try {
+    const qkAcc = srv.runtime.pool.createAccount({ provider: 'quark', name: '夸克深搜测试号', credential: 'demo_qk=1' });
+    const ucAcc = srv.runtime.pool.createAccount({ provider: 'uc', name: 'UC降级BFS测试号', credential: 'demo_uc=1' });
+    const bdAcc = srv.runtime.pool.createAccount({ provider: 'baidu', name: '百度深搜测试号', credential: 'BDUSS=demo_bd47; STOKEN=demo_st47' });
+    const aliAcc = srv.runtime.pool.createAccount({
+      provider: 'aliyun',
+      name: '阿里深搜测试号',
+      credential: { access_token: 'demo_ali_at47', drive_id: 'drv_47', expires_at_ms: Date.now() + 3600_000 },
+    });
+    const gdAcc = srv.runtime.pool.createAccount({
+      provider: 'google_drive',
+      name: 'Google深搜测试号',
+      credential: { remote: 'gdrive', rclone_bin: 'rclone' },
+    });
+
+    // 1. 夸克原生全盘深搜（大小写不敏感搜 MINIMAX 命中 minimax-h3全自动纯本地短剧工厂 + 完整父路径）
+    const qkSearch = await (await fetch(`${url}/api/files/search?accountId=${encodeURIComponent(qkAcc.id)}&query=MINIMAX&limit=50`)).json();
+    assert.equal(qkSearch.ok, true);
+    assert.equal(qkSearch.provider, 'quark');
+    assert.equal(qkSearch.strategy, 'native_search');
+    assert.equal(qkSearch.total, 2, '应精准过滤掉不匹配的干扰文件并大小写不敏感命中 2 项');
+    const qkHit = qkSearch.entries.find((e) => e.id === 'qk_minimax_dir_47');
+    assert.ok(qkHit, '应命中深层文件夹 minimax-h3全自动纯本地短剧工厂');
+    assert.equal(qkHit.path, '/G-盖伦工具/minimax-h3全自动纯本地短剧工厂');
+    assert.equal(qkHit.parentPath, '/G-盖伦工具');
+    assert.equal(qkHit.parentId, 'qk_galen_root_47');
+    assert.equal(qkHit.isDir, true);
+
+    // 2. 双前缀 /api/pan-workbench/files/search + UC 原生失败自动优雅降级深层 BFS（4 层嵌套 + 大小写不敏感）
+    const ucSearch = await (await fetch(`${url}/api/pan-workbench/files/search?accountId=${encodeURIComponent(ucAcc.id)}&query=minimax&limit=50`)).json();
+    assert.equal(ucSearch.ok, true);
+    assert.equal(ucSearch.provider, 'uc');
+    assert.equal(ucSearch.strategy, 'deep_bfs', 'UC 原生搜索失败后必须自动降级 deep_bfs');
+    assert.equal(ucSearch.total, 3, '应穿透 4~5 层目录找到全部 3 项大小写变体命中');
+    const ucDirHit = ucSearch.entries.find((e) => e.id === 'uc_hit_dir');
+    assert.equal(ucDirHit?.path, '/AI资源合集/G-盖伦工具/短剧工厂专区/MiniMax-H3全自动纯本地短剧工厂');
+    assert.equal(ucDirHit?.parentPath, '/AI资源合集/G-盖伦工具/短剧工厂专区');
+    assert.ok(ucSearch.entries.some((e) => e.id === 'uc_deep_f' && e.path.endsWith('/MINIMAX_MODEL.bin')), '应支持继续下钻并大小写不敏感匹配全大写文件名');
+
+    // 3. 百度 / 阿里 / Google Drive rclone 原生全盘深搜验证
+    const bdSearch = await (await fetch(`${url}/api/files/search?accountId=${encodeURIComponent(bdAcc.id)}&query=minimax`)).json();
+    assert.equal(bdSearch.ok, true);
+    assert.equal(bdSearch.strategy, 'native_search');
+    assert.equal(bdSearch.entries[0]?.path, '/G-盖伦工具/MiniMax-H3短剧工作流.zip');
+    assert.equal(bdSearch.entries[0]?.parentPath, '/G-盖伦工具');
+
+    const aliSearch = await (await fetch(`${url}/api/files/search?accountId=${encodeURIComponent(aliAcc.id)}&query=minimax`)).json();
+    assert.equal(aliSearch.ok, true);
+    assert.equal(aliSearch.strategy, 'native_search');
+    assert.equal(aliSearch.entries[0]?.name, 'MiniMax_Audio_Toolkit');
+
+    const gdSearch = await (await fetch(`${url}/api/files/search?accountId=${encodeURIComponent(gdAcc.id)}&query=minimax`)).json();
+    assert.equal(gdSearch.ok, true);
+    assert.equal(gdSearch.strategy, 'native_search');
+    assert.equal(gdSearch.entries.length, 1);
+    assert.equal(gdSearch.entries[0]?.path, '/G-盖伦工具/MiniMax-H3-Backup.tar.gz');
+    assert.equal(gdSearch.entries[0]?.parentPath, '/G-盖伦工具');
+
+    // 4. 配置默认外部聚合站推送目标，写入老资料 G-盖伦工具（初始 subItems=[]、sizeBytes=0）与已有索引条目
+    const pt = await (
+      await fetch(`${url}/api/push-targets`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          name: '禾杨智绘 · 聚合搜盘',
+          preset: 'custom_webhook',
+          endpoint: 'https://so.heyangai.test/api/ingest',
+          method: 'POST',
+          enabled: true,
+          isDefault: true,
+        }),
+      })
+    ).json();
+    assert.equal(pt.ok, true);
+
+    const legacyItem = srv.runtime.library.createItem({
+      title: 'G-盖伦工具',
+      sizeBytes: 0,
+      subItems: [],
+      links: [{ provider: 'quark', shareUrl: 'https://pan.quark.cn/s/afa54e569efa', status: 'alive' }],
+    });
+    const alreadyIndexedItem = srv.runtime.library.createItem({
+      title: '已有内层索引合集',
+      sizeBytes: 1024 * 1024,
+      subItems: ['已存在子项目A'],
+      links: [{ provider: 'quark', shareUrl: 'https://pan.quark.cn/s/afa54e569efa', status: 'alive' }],
+    });
+
+    // 刷新前搜 minimax 查不到 G-盖伦工具
+    const beforeLib = await (await fetch(`${url}/api/library?q=minimax`)).json();
+    assert.equal(beforeLib.total, 0);
+
+    // 5. 调用 POST /api/pan-workbench/library/refresh-all-index（onlyEmpty=true + syncPushTargets=true）
+    const refreshRes = await (
+      await fetch(`${url}/api/pan-workbench/library/refresh-all-index`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ onlyEmpty: true, syncPushTargets: true }),
+      })
+    ).json();
+    assert.equal(refreshRes.ok, true, `全库刷新应成功: ${JSON.stringify(refreshRes)}`);
+    assert.equal(refreshRes.total, 2);
+    assert.equal(refreshRes.refreshed, 1, 'onlyEmpty=true 应只刷新尚无内层索引的老条目');
+    assert.equal(refreshRes.skipped, 1, '已有内层索引的条目应跳过');
+    assert.equal(refreshRes.failed, 0);
+    assert.equal(refreshRes.pushed, 1, '刷新出内层索引的条目应自动推送同步聚合站');
+    assert.ok(refreshRes.totalSubItems >= 6, `应提取全部子目录与合法安装包，实际: ${refreshRes.totalSubItems}`);
+
+    const updatedGalen = srv.runtime.library.getItem(legacyItem.id);
+    assert.equal(updatedGalen.sizeBytes, 125056965113);
+    assert.equal(updatedGalen.sizeText, '116.47 GB');
+    assert.ok(updatedGalen.subItems.includes('minimax-h3全自动纯本地短剧工厂'));
+    assert.ok(updatedGalen.subItems.includes('一键生成短片工具'));
+    assert.ok(updatedGalen.subItems.includes('YuE2-3B音乐生成歌曲翻唱整合包'));
+    assert.ok(updatedGalen.subItems.includes('冒个泡 AI_2.1.2_x64-setup'), '合法工具安装包 .exe 不应被误判广告过滤');
+    assert.equal(updatedGalen.subItems.some((s) => s.includes('扫码进群')), false, '推广广告仍应被过滤');
+
+    // 验证同步推送聚合站的 JSON 载荷带完整 subItems 与 116.47 GB 体积
+    assert.equal(pushedPayloads.length, 1);
+    assert.equal(pushedPayloads[0].title, 'G-盖伦工具');
+    assert.equal(pushedPayloads[0].sizeText, '116.47 GB');
+    assert.ok(pushedPayloads[0].subItems.includes('minimax-h3全自动纯本地短剧工厂'));
+
+    // 6. 验证资料库大小写不敏感模糊搜 minimax / MINIMAX 100% 命中 G-盖伦工具
+    for (const kw of ['minimax', 'MINIMAX', 'MiniMax']) {
+      const libSearch = await (await fetch(`${url}/api/library?q=${encodeURIComponent(kw)}`)).json();
+      assert.equal(libSearch.ok, true);
+      assert.equal(libSearch.total, 1, `搜索 ${kw} 应命中 G-盖伦工具`);
+      assert.equal(libSearch.items[0].id, legacyItem.id);
+      assert.equal(libSearch.items[0].matchedSubItem, 'minimax-h3全自动纯本地短剧工厂');
+      assert.equal(libSearch.items[0].isCollectionMatch, true);
+    }
+
+    // 7. 验证 POST /api/library/refresh-all-index（onlyEmpty=false）刷新全库全部 2 条
+    const refreshAllRes = await (
+      await fetch(`${url}/api/library/refresh-all-index`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ onlyEmpty: false, syncPushTargets: false }),
+      })
+    ).json();
+    assert.equal(refreshAllRes.ok, true);
+    assert.equal(refreshAllRes.total, 2);
+    assert.equal(refreshAllRes.refreshed, 2);
+    assert.equal(refreshAllRes.pushed, 0);
+    assert.ok(srv.runtime.library.getItem(alreadyIndexedItem.id).subItems.includes('minimax-h3全自动纯本地短剧工厂'));
+  } finally {
+    await srv.close();
+    try {
+      fs.rmSync(tmp, { recursive: true, force: true, maxRetries: 8, retryDelay: 50 });
+    } catch {
+      // ignore Windows SQLite WAL handle delay
+    }
+  }
+});
+
+test('48. 自动依赖自举器 bootstrap-deps（随包 bin/ 优先探测 + 环境变量注入 + /api/health 节点与版本回报）', async () => {
+  const {
+    applyBundledBinaryEnv,
+    detectDependencies,
+    resolveBundledPaths,
+  } = await import('../scripts/bootstrap-deps.mjs');
+
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'heyang-pan-t48-'));
+  const prevEnv = {
+    FFMPEG_BIN: process.env.FFMPEG_BIN,
+    FFPROBE_BIN: process.env.FFPROBE_BIN,
+    RCLONE_BIN: process.env.RCLONE_BIN,
+    PATH: process.env.PATH,
+  };
+  let srv = null;
+  try {
+    const ext = process.platform === 'win32' ? '.exe' : '';
+    const fakeRoot = path.join(tmp, 'portable-root');
+    const fakeBin = path.join(fakeRoot, 'bin');
+    const fakeData = path.join(fakeRoot, 'data');
+    fs.mkdirSync(fakeBin, { recursive: true });
+    fs.mkdirSync(fakeData, { recursive: true });
+
+    const bundledFfmpeg = path.join(fakeBin, `ffmpeg${ext}`);
+    const bundledFfprobe = path.join(fakeBin, `ffprobe${ext}`);
+    const bundledRclone = path.join(fakeBin, `rclone${ext}`);
+    fs.writeFileSync(bundledFfmpeg, 'stub', 'utf8');
+    fs.writeFileSync(bundledFfprobe, 'stub', 'utf8');
+    fs.writeFileSync(bundledRclone, 'stub', 'utf8');
+
+    delete process.env.FFMPEG_BIN;
+    delete process.env.FFPROBE_BIN;
+    delete process.env.RCLONE_BIN;
+
+    const bundledPaths = resolveBundledPaths(fakeRoot, fakeData);
+    assert.equal(bundledPaths.ffmpeg, bundledFfmpeg);
+    assert.equal(bundledPaths.rclone, bundledRclone);
+
+    const mockExecFile = async (bin, args) => {
+      const low = String(bin || '').toLowerCase();
+      if (low === bundledFfmpeg.toLowerCase()) return { stdout: 'ffmpeg version 7.1.1-bundled-mock\n', stderr: '' };
+      if (low === bundledFfprobe.toLowerCase()) return { stdout: 'ffprobe version 7.1.1-bundled-mock\n', stderr: '' };
+      if (low === bundledRclone.toLowerCase()) return { stdout: 'rclone v1.76.0\n', stderr: '' };
+      throw new Error(`unexpected binary: ${bin} ${args.join(' ')}`);
+    };
+
+    const detected = await detectDependencies({
+      rootDir: fakeRoot,
+      dataDir: fakeData,
+      execFileFn: mockExecFile,
+    });
+    assert.equal(detected.ok, true);
+    assert.equal(detected.allOptionalReady, true);
+    assert.equal(detected.ffmpeg.source, 'bundled');
+    assert.equal(detected.ffmpeg.binary, bundledFfmpeg);
+    assert.equal(detected.ffprobe.source, 'bundled');
+    assert.equal(detected.rclone.source, 'bundled');
+    assert.equal(detected.rclone.version, 'v1.76.0');
+
+    const applied = applyBundledBinaryEnv({ rootDir: fakeRoot, dataDir: fakeData });
+    assert.equal(applied.ffmpeg, bundledFfmpeg);
+    assert.equal(applied.ffprobe, bundledFfprobe);
+    assert.equal(applied.rclone, bundledRclone);
+    assert.equal(process.env.FFMPEG_BIN, bundledFfmpeg);
+    assert.equal(process.env.RCLONE_BIN, bundledRclone);
+
+    // 验证 /api/health 正确回传 package.json 最新版本号及 tools.node / bundled ffmpeg & rclone
+    srv = createPanWorkbenchServer({
+      host: '127.0.0.1',
+      port: 0,
+      repoRoot: fakeRoot,
+      dataDir: fakeData,
+      execFileFn: mockExecFile,
+      seedOfficialSource: false,
+    });
+    const { url } = await srv.listen();
+    const health = await (await fetch(`${url}/api/health`)).json();
+    assert.equal(health.ok, true);
+    assert.equal(health.version, '1.1.1');
+    assert.equal(health.tools.node.installed, true);
+    assert.equal(health.tools.ffmpeg.installed, true);
+    assert.equal(health.tools.ffmpeg.binary, bundledFfmpeg);
+    assert.equal(health.tools.rclone.installed, true);
+    assert.equal(health.tools.rclone.binary, bundledRclone);
+  } finally {
+    if (srv) await srv.close();
+    for (const [k, v] of Object.entries(prevEnv)) {
+      if (v === undefined) delete process.env[k];
+      else process.env[k] = v;
+    }
+    try {
+      fs.rmSync(tmp, { recursive: true, force: true, maxRetries: 8, retryDelay: 50 });
+    } catch {}
   }
 });

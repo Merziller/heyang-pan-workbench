@@ -1152,3 +1152,387 @@ button.rc-title:hover, button.row-title:hover { color: var(--accent); }
   border-color: rgba(110, 86, 230, .34);
   background: rgba(110, 86, 230, .09);
 }
+
+/* =====================================================================
+   05 云盘管理文件夹大小异步单元格 + 聚合搜索源官方推荐徽章 · 三皮肤 × 明暗 6 形态适配
+   ===================================================================== */
+
+/* --- 皮肤 A · 轨道云港 Orbital --- */
+:root[data-skin="orbital"][data-theme="dark"] .dir-size-cell.is-loading {
+  border-color: rgba(0, 229, 255, .42);
+  background: rgba(0, 229, 255, .08);
+  color: #B9EEFF;
+}
+:root[data-skin="orbital"][data-theme="dark"] .dir-size-val {
+  color: #E7F7FF;
+}
+:root[data-skin="orbital"][data-theme="dark"] .dir-size-count {
+  border-color: rgba(0, 229, 255, .26);
+  background: rgba(0, 229, 255, .09);
+  color: #7BE6FF;
+}
+:root[data-skin="orbital"][data-theme="dark"] .dir-size-empty {
+  border-color: rgba(120, 190, 230, .2);
+  background: rgba(120, 190, 230, .06);
+  color: #7D99B5;
+}
+:root[data-skin="orbital"][data-theme="dark"] .badge.official {
+  background: linear-gradient(120deg, #00E5FF, #10F29A);
+  color: #031521;
+  box-shadow: 0 0 14px rgba(0, 229, 255, .32);
+}
+:root[data-skin="orbital"][data-theme="light"] .dir-size-cell.is-loading {
+  border-color: rgba(0, 102, 255, .34);
+  background: rgba(0, 102, 255, .06);
+  color: #164886;
+}
+:root[data-skin="orbital"][data-theme="light"] .dir-size-val {
+  color: #0B2545;
+}
+:root[data-skin="orbital"][data-theme="light"] .dir-size-count {
+  border-color: rgba(0, 102, 255, .22);
+  background: rgba(0, 102, 255, .07);
+  color: #0058D6;
+}
+:root[data-skin="orbital"][data-theme="light"] .badge.official {
+  background: linear-gradient(120deg, #0066FF, #00A870);
+  color: #FFFFFF;
+}
+
+/* --- 皮肤 B · 天工物流枢 Depot --- */
+:root[data-skin="depot"] .dir-size-cell.is-loading,
+:root[data-skin="depot"] .dir-size-count,
+:root[data-skin="depot"] .dir-size-empty,
+:root[data-skin="depot"] .dir-size-act-btn,
+:root[data-skin="depot"] .src-type-card,
+:root[data-skin="depot"] .badge.official,
+:root[data-skin="depot"] .badge.rec-primary {
+  border-radius: 1px;
+}
+:root[data-skin="depot"] .list-row.is-official-src {
+  box-shadow: inset 4px 0 0 var(--accent);
+}
+:root[data-skin="depot"][data-theme="dark"] .dir-size-cell.is-loading {
+  border-style: solid;
+  border-color: rgba(255, 90, 31, .48);
+  background: rgba(255, 90, 31, .1);
+  color: #FFD2BF;
+}
+:root[data-skin="depot"][data-theme="dark"] .dir-size-val {
+  color: #F4F1EA;
+}
+:root[data-skin="depot"][data-theme="dark"] .dir-size-count {
+  border-color: rgba(255, 194, 26, .38);
+  background: rgba(255, 194, 26, .1);
+  color: #FFC21A;
+}
+:root[data-skin="depot"][data-theme="dark"] .badge.official {
+  background: #FF5A1F;
+  color: #0E1012;
+  box-shadow: 2px 2px 0 rgba(255, 255, 255, .22);
+}
+:root[data-skin="depot"][data-theme="dark"] .badge.rec-primary {
+  box-shadow: 2px 2px 0 rgba(255, 255, 255, .18);
+}
+:root[data-skin="depot"][data-theme="light"] .dir-size-cell.is-loading {
+  border-style: solid;
+  border-color: rgba(224, 58, 27, .42);
+  background: rgba(224, 58, 27, .07);
+  color: #8A2411;
+}
+:root[data-skin="depot"][data-theme="light"] .dir-size-val {
+  color: #141414;
+}
+:root[data-skin="depot"][data-theme="light"] .dir-size-count {
+  border-color: rgba(20, 20, 20, .28);
+  background: #EFEBE2;
+  color: #2B2B2B;
+}
+:root[data-skin="depot"][data-theme="light"] .badge.official {
+  background: #E03A1B;
+  color: #FFFFFF;
+  box-shadow: 2px 2px 0 #141414;
+}
+:root[data-skin="depot"][data-theme="light"] .badge.rec-primary {
+  box-shadow: 2px 2px 0 #141414;
+}
+
+/* --- 皮肤 C · 琉璃星图 Prism --- */
+:root[data-skin="prism"] .dir-size-cell.is-loading,
+:root[data-skin="prism"] .dir-size-count,
+:root[data-skin="prism"] .dir-size-empty {
+  backdrop-filter: blur(10px);
+  -webkit-backdrop-filter: blur(10px);
+}
+:root[data-skin="prism"] .dir-size-act-btn {
+  border-radius: 999px;
+}
+:root[data-skin="prism"][data-theme="dark"] .dir-size-cell.is-loading {
+  border-color: rgba(92, 225, 230, .45);
+  background: linear-gradient(120deg, rgba(155, 123, 255, .14), rgba(92, 225, 230, .12));
+  color: #D9F7FA;
+}
+:root[data-skin="prism"][data-theme="dark"] .dir-size-val {
+  color: #F2F0FF;
+}
+:root[data-skin="prism"][data-theme="dark"] .dir-size-count {
+  border-color: rgba(92, 225, 230, .36);
+  background: rgba(92, 225, 230, .12);
+  color: #5CE1E6;
+}
+:root[data-skin="prism"][data-theme="dark"] .badge.official {
+  background: linear-gradient(120deg, #9B7BFF, #5CE1E6 65%, #FF8AD0);
+  color: #08091A;
+  box-shadow: 0 4px 16px rgba(155, 123, 255, .36);
+}
+:root[data-skin="prism"][data-theme="dark"] .badge.rec-primary {
+  background: linear-gradient(120deg, #9B7BFF, #5CE1E6);
+  color: #08091A;
+  border-color: transparent;
+}
+:root[data-skin="prism"][data-theme="light"] .dir-size-cell.is-loading {
+  border-color: rgba(110, 86, 230, .36);
+  background: linear-gradient(120deg, rgba(110, 86, 230, .08), rgba(15, 165, 176, .08));
+  color: #4635A8;
+}
+:root[data-skin="prism"][data-theme="light"] .dir-size-val {
+  color: #1F1B4D;
+}
+:root[data-skin="prism"][data-theme="light"] .dir-size-count {
+  border-color: rgba(110, 86, 230, .28);
+  background: rgba(110, 86, 230, .09);
+  color: #5840CC;
+}
+:root[data-skin="prism"][data-theme="light"] .badge.official {
+  background: linear-gradient(120deg, #6E56E6, #0FA5B0);
+  color: #FFFFFF;
+  box-shadow: 0 4px 14px rgba(110, 86, 230, .26);
+}
+:root[data-skin="prism"][data-theme="light"] .badge.rec-primary {
+  background: linear-gradient(120deg, #6E56E6, #0FA5B0);
+  color: #FFFFFF;
+  border-color: transparent;
+}
+
+/* =====================================================================
+   双模跨盘缓存策略 + 每盘独立实时进度胶囊 · 三皮肤 × 明暗 6 形态深度适配
+   ===================================================================== */
+
+/* --- 皮肤 A · 轨道云港 Orbital --- */
+:root[data-skin="orbital"][data-theme="dark"] .bridge-mode-card.active,
+:root[data-skin="orbital"][data-theme="dark"] .bridge-mode-card:has(input:checked) {
+  border-color: #00E5FF;
+  background: linear-gradient(135deg, rgba(0, 229, 255, .14), rgba(16, 242, 154, .06));
+  box-shadow: 0 0 16px rgba(0, 229, 255, .16);
+}
+:root[data-skin="orbital"][data-theme="dark"] .staged-dl-fill,
+:root[data-skin="orbital"][data-theme="dark"] .prov-outcome .po-bar-fill {
+  background: linear-gradient(90deg, #00E5FF, #10F29A);
+  box-shadow: 0 0 8px rgba(0, 229, 255, .6);
+}
+:root[data-skin="orbital"][data-theme="light"] .bridge-mode-card.active,
+:root[data-skin="orbital"][data-theme="light"] .bridge-mode-card:has(input:checked) {
+  border-color: #0066FF;
+  background: linear-gradient(135deg, rgba(0, 102, 255, .09), rgba(0, 168, 112, .05));
+}
+:root[data-skin="orbital"][data-theme="light"] .staged-dl-fill,
+:root[data-skin="orbital"][data-theme="light"] .prov-outcome .po-bar-fill {
+  background: linear-gradient(90deg, #0066FF, #00A870);
+}
+
+/* --- 皮肤 B · 天工物流枢 Depot --- */
+:root[data-skin="depot"] .bridge-mode-card,
+:root[data-skin="depot"] .bmc-ico,
+:root[data-skin="depot"] .bridge-threshold-box,
+:root[data-skin="depot"] .bridge-disk-pill,
+:root[data-skin="depot"] .bridge-dir-box,
+:root[data-skin="depot"] .bridge-quick-pill,
+:root[data-skin="depot"] .staged-dl-bar,
+:root[data-skin="depot"] .staged-dl-track,
+:root[data-skin="depot"] .staged-dl-fill,
+:root[data-skin="depot"] .prov-outcome {
+  border-radius: 1px;
+}
+:root[data-skin="depot"] .bridge-mode-card.active,
+:root[data-skin="depot"] .bridge-mode-card:has(input:checked) {
+  border-width: 1.5px;
+  box-shadow: 2px 2px 0 var(--accent);
+}
+:root[data-skin="depot"] .staged-dl-fill,
+:root[data-skin="depot"] .prov-outcome .po-bar-fill {
+  background: repeating-linear-gradient(90deg, var(--accent) 0 6px, color-mix(in srgb, var(--accent) 55%, transparent) 6px 8px);
+}
+:root[data-skin="depot"][data-theme="light"] .bridge-quick-pill {
+  border-color: var(--text);
+  background: #F4EFE4;
+}
+:root[data-skin="depot"][data-theme="dark"] .bridge-quick-pill {
+  border-color: rgba(255, 90, 31, .52);
+  background: rgba(255, 90, 31, .09);
+}
+
+/* --- 皮肤 C · 琉璃星图 Prism --- */
+:root[data-skin="prism"] .bridge-mode-card,
+:root[data-skin="prism"] .bridge-threshold-box,
+:root[data-skin="prism"] .bridge-dir-box,
+:root[data-skin="prism"] .bridge-quick-pill,
+:root[data-skin="prism"] .staged-dl-bar {
+  backdrop-filter: blur(14px) saturate(1.35);
+  -webkit-backdrop-filter: blur(14px) saturate(1.35);
+}
+:root[data-skin="prism"] .bridge-mode-card,
+:root[data-skin="prism"] .bridge-quick-pill {
+  border-radius: 14px;
+}
+:root[data-skin="prism"] .bmc-ico {
+  border-radius: 9px;
+  background: linear-gradient(135deg, var(--accent-2-soft), var(--accent-soft));
+}
+:root[data-skin="prism"] .staged-dl-fill,
+:root[data-skin="prism"] .prov-outcome .po-bar-fill {
+  background: linear-gradient(90deg, var(--accent-2), var(--accent), var(--cv-3));
+}
+:root[data-skin="prism"][data-theme="dark"] .bridge-mode-card.active,
+:root[data-skin="prism"][data-theme="dark"] .bridge-mode-card:has(input:checked) {
+  border-color: rgba(92, 225, 230, .62);
+  background: linear-gradient(135deg, rgba(155, 123, 255, .18), rgba(92, 225, 230, .12));
+  box-shadow: 0 6px 22px rgba(155, 123, 255, .22);
+}
+:root[data-skin="prism"][data-theme="light"] .bridge-mode-card.active,
+:root[data-skin="prism"][data-theme="light"] .bridge-mode-card:has(input:checked) {
+  border-color: rgba(110, 86, 230, .55);
+  background: linear-gradient(135deg, rgba(110, 86, 230, .1), rgba(15, 165, 176, .08));
+}
+
+/* =====================================================================
+   05 云盘全盘深搜状态条/路径面包屑 + 03 批量刷新索引弹窗 · 三皮肤 × 明暗 6 形态适配
+   ===================================================================== */
+
+/* --- 皮肤 A · 轨道云港 Orbital --- */
+:root[data-skin="orbital"][data-theme="dark"] .files-search-banner {
+  background: linear-gradient(90deg, rgba(0, 229, 255, .11), rgba(16, 242, 154, .05) 65%, rgba(10, 22, 36, .75));
+  border-bottom-color: rgba(0, 229, 255, .28);
+}
+:root[data-skin="orbital"][data-theme="dark"] .files-search-banner.is-error {
+  background: linear-gradient(90deg, rgba(255, 184, 77, .12), rgba(10, 22, 36, .78));
+  border-bottom-color: rgba(255, 184, 77, .34);
+}
+:root[data-skin="orbital"][data-theme="dark"] .files-path-crumb {
+  border-color: rgba(0, 229, 255, .24);
+  background: rgba(6, 18, 32, .68);
+  color: #93B8D6;
+}
+:root[data-skin="orbital"][data-theme="dark"] .files-hit-mark {
+  background: rgba(0, 229, 255, .2);
+  color: #7CEFFF;
+}
+:root[data-skin="orbital"][data-theme="dark"] .lib-sub-match-badge {
+  border-color: rgba(0, 229, 255, .38);
+  background: rgba(0, 229, 255, .12);
+  color: #7CEFFF;
+}
+:root[data-skin="orbital"][data-theme="light"] .files-search-banner {
+  background: linear-gradient(90deg, rgba(0, 102, 255, .08), rgba(0, 168, 112, .04) 70%, #F5FAFF);
+  border-bottom-color: rgba(0, 102, 255, .22);
+}
+:root[data-skin="orbital"][data-theme="light"] .files-path-crumb {
+  border-color: rgba(0, 102, 255, .18);
+  background: #F1F7FE;
+  color: #365980;
+}
+:root[data-skin="orbital"][data-theme="light"] .files-hit-mark {
+  background: rgba(0, 102, 255, .14);
+  color: #0052CC;
+}
+:root[data-skin="orbital"][data-theme="light"] .lib-sub-match-badge {
+  border-color: rgba(0, 102, 255, .28);
+  background: rgba(0, 102, 255, .09);
+  color: #0052CC;
+}
+
+/* --- 皮肤 B · 天工物流枢 Depot --- */
+:root[data-skin="depot"] .files-search-clear,
+:root[data-skin="depot"] .fsb-strategy,
+:root[data-skin="depot"] .files-path-crumb,
+:root[data-skin="depot"] .files-hit-mark,
+:root[data-skin="depot"] .lib-rai-check,
+:root[data-skin="depot"] .lib-rai-progress,
+:root[data-skin="depot"] .lib-rai-detail-list {
+  border-radius: 1px;
+}
+:root[data-skin="depot"] .files-search-banner {
+  box-shadow: inset 4px 0 0 var(--accent);
+}
+:root[data-skin="depot"] .files-search-banner.is-error {
+  box-shadow: inset 4px 0 0 var(--warn);
+}
+:root[data-skin="depot"] .fsb-strategy {
+  font-family: var(--font-display);
+  letter-spacing: .04em;
+  text-transform: uppercase;
+}
+:root[data-skin="depot"][data-theme="dark"] .files-search-banner {
+  background: #1A1E23;
+  border-bottom-color: #323840;
+}
+:root[data-skin="depot"][data-theme="dark"] .files-path-crumb {
+  border-color: #30363E;
+  background: #121518;
+  color: #B6BCC4;
+}
+:root[data-skin="depot"][data-theme="dark"] .files-hit-mark {
+  background: rgba(255, 90, 31, .26);
+  color: #FFAD8C;
+}
+:root[data-skin="depot"][data-theme="light"] .files-search-banner {
+  background: #F4EFE4;
+  border-bottom-color: #141414;
+}
+:root[data-skin="depot"][data-theme="light"] .files-path-crumb {
+  border-color: #C7C0B2;
+  background: #EFEBE2;
+  color: #3A3834;
+}
+:root[data-skin="depot"][data-theme="light"] .files-hit-mark {
+  background: rgba(224, 58, 27, .16);
+  color: #B82E12;
+}
+
+/* --- 皮肤 C · 琉璃星图 Prism --- */
+:root[data-skin="prism"] .files-search-banner,
+:root[data-skin="prism"] .files-path-crumb,
+:root[data-skin="prism"] .lib-rai-check,
+:root[data-skin="prism"] .lib-rai-progress {
+  backdrop-filter: blur(14px) saturate(1.35);
+  -webkit-backdrop-filter: blur(14px) saturate(1.35);
+}
+:root[data-skin="prism"] .files-path-crumb {
+  border-radius: 999px;
+  padding: 1px 9px 1px 7px;
+}
+:root[data-skin="prism"][data-theme="dark"] .files-search-banner {
+  background: linear-gradient(120deg, rgba(155, 123, 255, .18), rgba(92, 225, 230, .12) 65%, rgba(20, 21, 43, .72));
+  border-bottom-color: rgba(155, 123, 255, .34);
+}
+:root[data-skin="prism"][data-theme="dark"] .files-path-crumb {
+  border-color: rgba(92, 225, 230, .3);
+  background: rgba(18, 20, 44, .65);
+  color: #BFC4E8;
+}
+:root[data-skin="prism"][data-theme="dark"] .files-hit-mark {
+  background: linear-gradient(120deg, rgba(155, 123, 255, .32), rgba(92, 225, 230, .28));
+  color: #9BF3F6;
+}
+:root[data-skin="prism"][data-theme="light"] .files-search-banner {
+  background: linear-gradient(120deg, rgba(110, 86, 230, .1), rgba(15, 165, 176, .08) 65%, rgba(255, 255, 255, .82));
+  border-bottom-color: rgba(110, 86, 230, .24);
+}
+:root[data-skin="prism"][data-theme="light"] .files-path-crumb {
+  border-color: rgba(110, 86, 230, .22);
+  background: rgba(255, 255, 255, .78);
+  color: #46427A;
+}
+:root[data-skin="prism"][data-theme="light"] .files-hit-mark {
+  background: linear-gradient(120deg, rgba(110, 86, 230, .16), rgba(15, 165, 176, .14));
+  color: #5239C6;
+}

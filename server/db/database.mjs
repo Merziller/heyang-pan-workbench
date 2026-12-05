@@ -22,6 +22,9 @@ export const DEFAULT_PREFERENCES = Object.freeze({
   autoCleanupEmptyDirs: true,
   reclaimedBytesTotal: 0,
   crossDiskMaxBytes: 20 * 1024 * 1024 * 1024, // 20 GiB 默认跨盘临时缓存上限
+  bridgeCacheMode: 'smart', // 'smart' | 'staged_disk' | 'zero_disk'
+  bridgeDiskThresholdGb: 50, // 默认 50 GB（允许 0.5 ~ 2000 GB）
+  bridgeTempDir: '', // 空表示使用 <dataDir>/tmp-bridge
   hotFolder: {
     enabled: false,
     dir: '',

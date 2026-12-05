@@ -48,11 +48,18 @@ export function computeXunleiCaptchaSign({
   packageName = XUNLEI_PACKAGE_NAME,
   deviceId = '',
   timestamp = Date.now(),
-  salts = XUNLEI_CAPTCHA_SALTS,
+  salts = null,
+  algorithms = null,
 } = {}) {
+  const effectiveSalts =
+    Array.isArray(algorithms) && algorithms.length > 0
+      ? algorithms
+      : Array.isArray(salts) && salts.length > 0
+        ? salts
+        : XUNLEI_CAPTCHA_SALTS;
   const ts = String(timestamp);
   let digest = `${clientId}${clientVersion}${packageName}${deviceId}${ts}`;
-  for (const salt of salts) {
+  for (const salt of effectiveSalts) {
     digest = crypto.createHash('md5').update(`${digest}${salt}`, 'utf8').digest('hex');
   }
   return `1.${digest}`;
@@ -152,15 +159,38 @@ export class XunleiPanHttpProvider extends BaseNetdiskProvider {
     this._clientId = resolvedCid === 'Xqp0kJBXWhwatpB6' ? XUNLEI_DEFAULT_CLIENT_ID : resolvedCid;
     this._userId = String(userId || this._staticCred?.user_id || '').trim();
     this._captchaToken = String(this._staticCred?.captcha_token || '').trim();
-    this._captchaExpiresAtMs = Number(this._staticCred?.captcha_expires_at_ms || (this._captchaToken ? Date.now() + 25 * 60 * 1000 : 0));
+    // 迅雷 captcha_token 默认有效周期约 300s，缺失显式过期时间时按 240s 估算以提前无感续签（不再误设 25 分钟）
+    this._captchaExpiresAtMs = Number(this._staticCred?.captcha_expires_at_ms || (this._captchaToken ? Date.now() + 240 * 1000 : 0));
+    this._captchaTokenAction = '';
+    this._captchaTokensByAction = new Map();
     this._captchaSign = String(this._staticCred?.captcha_sign || '').trim();
     this._captchaTimestamp = String(this._staticCred?.captcha_timestamp || '').trim();
+    const rawAlgs = this._staticCred?.algorithms || this._staticCred?.captcha_algorithms;
+    this._algorithms = Array.isArray(rawAlgs) ? rawAlgs.map((s) => String(s || '')).filter(Boolean) : [];
     this._clientVersion = String(this._staticCred?.client_version || XUNLEI_CLIENT_VERSION).trim() || XUNLEI_CLIENT_VERSION;
     this._packageName = String(this._staticCred?.package_name || XUNLEI_PACKAGE_NAME).trim() || XUNLEI_PACKAGE_NAME;
     this.authBaseUrl = trimTrailingSlash(authBaseUrl || XUNLEI_DEFAULT_AUTH_BASE_URL);
     this.apiBaseUrl = trimTrailingSlash(apiBaseUrl || XUNLEI_DEFAULT_API_BASE_URL);
     this.pollIntervalMs = Math.max(0, Number(pollIntervalMs ?? 300));
     this.maxPollAttempts = Math.max(1, Number(maxPollAttempts || 80));
+  }
+
+  _buildPersistedCredential(extra = {}) {
+    return {
+      refresh_token: this._refreshToken,
+      access_token: this._accessToken,
+      device_id: this._deviceId,
+      client_id: this._clientId,
+      user_id: this._userId,
+      ...(this._accessExpiresAtMs ? { expires_at_ms: this._accessExpiresAtMs } : {}),
+      ...(this._captchaToken ? { captcha_token: this._captchaToken, captcha_expires_at_ms: this._captchaExpiresAtMs } : {}),
+      ...(this._captchaSign ? { captcha_sign: this._captchaSign } : {}),
+      ...(this._captchaTimestamp ? { captcha_timestamp: this._captchaTimestamp } : {}),
+      ...(this._algorithms.length > 0 ? { algorithms: [...this._algorithms] } : {}),
+      ...(this._clientVersion ? { client_version: this._clientVersion } : {}),
+      ...(this._packageName ? { package_name: this._packageName } : {}),
+      ...extra,
+    };
   }
 
   getCapabilities() {
@@ -192,10 +222,14 @@ export class XunleiPanHttpProvider extends BaseNetdiskProvider {
         if (raw.expires_at_ms && !this._accessExpiresAtMs) this._accessExpiresAtMs = Number(raw.expires_at_ms || 0);
         if (raw.captcha_token && !this._captchaToken) {
           this._captchaToken = String(raw.captcha_token).trim();
-          this._captchaExpiresAtMs = Number(raw.captcha_expires_at_ms || Date.now() + 25 * 60 * 1000);
+          this._captchaExpiresAtMs = Number(raw.captcha_expires_at_ms || Date.now() + 240 * 1000);
         }
         if (raw.captcha_sign && !this._captchaSign) this._captchaSign = String(raw.captcha_sign).trim();
         if (raw.captcha_timestamp && !this._captchaTimestamp) this._captchaTimestamp = String(raw.captcha_timestamp).trim();
+        const rawAlgs = raw.algorithms || raw.captcha_algorithms;
+        if (Array.isArray(rawAlgs) && rawAlgs.length > 0 && this._algorithms.length === 0) {
+          this._algorithms = rawAlgs.map((s) => String(s || '')).filter(Boolean);
+        }
         if (raw.client_version) this._clientVersion = String(raw.client_version).trim() || XUNLEI_CLIENT_VERSION;
         if (raw.package_name) this._packageName = String(raw.package_name).trim() || XUNLEI_PACKAGE_NAME;
       } else if (typeof raw === 'string' && raw.trim()) {
@@ -216,6 +250,7 @@ export class XunleiPanHttpProvider extends BaseNetdiskProvider {
       userId,
       captchaSign: this._captchaSign,
       captchaTimestamp: this._captchaTimestamp,
+      algorithms: this._algorithms,
       clientVersion: this._clientVersion || XUNLEI_CLIENT_VERSION,
       packageName: this._packageName || XUNLEI_PACKAGE_NAME,
     };
@@ -282,20 +317,12 @@ export class XunleiPanHttpProvider extends BaseNetdiskProvider {
       this._accessExpiresAtMs = expiresAtMs;
       if (payload.sub || payload.user_id) this._userId = String(payload.sub || payload.user_id).trim();
 
-      await this._notifyCredentialRotated({
-        refresh_token: this._refreshToken,
-        access_token: this._accessToken,
-        device_id: this._deviceId,
-        client_id: this._clientId,
-        user_id: this._userId,
-        expires_at_ms: expiresAtMs,
-        ...(this._captchaToken ? { captcha_token: this._captchaToken, captcha_expires_at_ms: this._captchaExpiresAtMs } : {}),
-        ...(this._captchaSign ? { captcha_sign: this._captchaSign } : {}),
-        ...(this._captchaTimestamp ? { captcha_timestamp: this._captchaTimestamp } : {}),
-        ...(this._clientVersion ? { client_version: this._clientVersion } : {}),
-        ...(this._packageName ? { package_name: this._packageName } : {}),
-        refresh_token_rotated: rotated,
-      });
+      await this._notifyCredentialRotated(
+        this._buildPersistedCredential({
+          expires_at_ms: expiresAtMs,
+          refresh_token_rotated: rotated,
+        })
+      );
 
       return { ok: true, access_token: this._accessToken, rotated };
     } catch (err) {
@@ -303,91 +330,189 @@ export class XunleiPanHttpProvider extends BaseNetdiskProvider {
     }
   }
 
-  async ensureCaptchaToken({ action = 'GET:/drive/v1/about', force = false } = {}) {
-    this._resolveCredentialMaterial();
-    if (!force && this._captchaToken && this._captchaExpiresAtMs > Date.now() + 30000) {
-      return { ok: true, captcha_token: this._captchaToken };
-    }
+  async ensureCaptchaToken({ action = 'GET:/drive/v1/about', force = false, _retriedAuth = false } = {}) {
     const mat = this._resolveCredentialMaterial();
-    // 优先使用扫码登录时从官方网页合法捕获的原始会话元数据向 /v1/shield/captcha/init 正常刷新令牌；
-    // 若服务端返回需要交互式人机验证 url，严格遵守合规底线绝不绕过，直接提示用户在号池重新扫码同步。
+    const actionKey = String(action || 'GET:/drive/v1/about').trim();
+    const PROACTIVE_MARGIN_MS = 60 * 1000;
+    const now = Date.now();
+
+    if (!force) {
+      const actionCached = this._captchaTokensByAction.get(actionKey);
+      if (actionCached && actionCached.token && actionCached.expiresAtMs > now + PROACTIVE_MARGIN_MS) {
+        return { ok: true, captcha_token: actionCached.token, cached: true, action: actionKey };
+      }
+      // 通用初始令牌（尚未绑定特定 action 或同为读操作）在有效期内可复用；
+      // 若通用令牌仅由 GET 刷出且当前为写操作（POST/PATCH/DELETE）且具备续签元数据，则主动为写操作申请独立最新令牌
+      const isWriteAction = /^(?:POST|PATCH|PUT|DELETE):/i.test(actionKey);
+      const canRenewWrite = Boolean(
+        (Array.isArray(mat.algorithms) && mat.algorithms.length > 0) || (mat.captchaSign && mat.captchaTimestamp)
+      );
+      const sameOrGeneralAction =
+        !this._captchaTokenAction ||
+        this._captchaTokenAction === actionKey ||
+        (!isWriteAction && !canRenewWrite) ||
+        (!isWriteAction && /^GET:/i.test(this._captchaTokenAction));
+      if (this._captchaToken && this._captchaExpiresAtMs > now + PROACTIVE_MARGIN_MS && sameOrGeneralAction) {
+        return { ok: true, captcha_token: this._captchaToken, cached: true, action: actionKey };
+      }
+    }
+
+    // 构建合法签名尝试序列：
+    // 1. 若凭据含有效 algorithms 链式盐，按当前实时毫秒时间戳计算全新 captcha_sign（绝不复用过期时间戳）；
+    // 2. 否则优先使用扫码登录时从官方网页合法捕获的 (captcha_sign, captcha_timestamp) 向 /v1/shield/captcha/init 正常续签；
+    // 3. 兜底使用内置默认盐按当前实时时间戳签名；
+    // 若服务端返回交互式人机验证 url，严格遵守合规底线绝不绕过，直接诚实上报并提示用户重扫或分批续传。
+    const signCandidates = [];
+    const hasCustomAlgorithms = Array.isArray(mat.algorithms) && mat.algorithms.length > 0;
     const hasCapturedSessionMeta = Boolean(mat.captchaSign && mat.captchaTimestamp);
-    const timestamp = hasCapturedSessionMeta ? mat.captchaTimestamp : String(Date.now());
-    const captchaSign = hasCapturedSessionMeta
-      ? mat.captchaSign
-      : computeXunleiCaptchaSign({
+    if (hasCustomAlgorithms) {
+      const freshTs = String(Date.now());
+      signCandidates.push({
+        source: 'dynamic_algorithms',
+        timestamp: freshTs,
+        captchaSign: computeXunleiCaptchaSign({
           clientId: mat.clientId,
           clientVersion: mat.clientVersion,
           packageName: mat.packageName,
           deviceId: mat.deviceId,
-          timestamp,
-        });
-    try {
-      const raw = await this.httpClient(`${this.authBaseUrl}/v1/shield/captcha/init`, {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json;charset=UTF-8',
-          'User-Agent': DEFAULT_BROWSER_UA,
-          'X-Client-Id': mat.clientId,
-          'X-Device-Id': mat.deviceId,
-          ...(mat.accessToken ? { Authorization: `Bearer ${mat.accessToken}` } : {}),
-          Origin: 'https://pan.xunlei.com',
-          Referer: 'https://pan.xunlei.com/',
-        },
-        body: JSON.stringify({
-          client_id: mat.clientId,
-          action,
-          device_id: mat.deviceId,
-          captcha_token: this._captchaToken || '',
-          meta: {
-            captcha_sign: captchaSign,
-            client_version: mat.clientVersion || XUNLEI_CLIENT_VERSION,
-            package_name: mat.packageName || XUNLEI_PACKAGE_NAME,
-            timestamp,
-            user_id: mat.userId,
-          },
+          timestamp: freshTs,
+          algorithms: mat.algorithms,
         }),
-        timeoutMs: this.timeoutMs,
       });
-      const parsed = await readHttpResponse(raw);
-      const challengeUrl = String(parsed.json?.url || '').trim();
-      const token = String(parsed.json?.captcha_token || '').trim();
-      if (challengeUrl) {
-        // 服务端要求人工交互校验，严禁尝试任何绕过，直接诚实上报并提示分批或重扫同步
-        return {
-          ok: false,
-          code: 'CAPTCHA_REQUIRED',
-          requiresInteractiveSession: true,
-          captcha_token: '',
-          captcha_sign: captchaSign,
-          message: '迅雷连续写入超过会话风控周期后服务端要求人工验证（当前账号仍可浏览目录，建议单次分批控制上传数量或在号池点迅雷「重新扫码同步」刷新会话令牌）',
-        };
-      }
-      if (parsed.ok && token) {
-        this._captchaToken = token;
-        this._captchaExpiresAtMs = Date.now() + Math.max(60, Number(parsed.json?.expires_in || 300)) * 1000;
-        if (mat.refreshToken || mat.accessToken) {
-          await this._notifyCredentialRotated({
-            refresh_token: mat.refreshToken,
-            access_token: mat.accessToken,
-            device_id: mat.deviceId,
-            client_id: mat.clientId,
-            user_id: mat.userId,
-            ...(this._accessExpiresAtMs ? { expires_at_ms: this._accessExpiresAtMs } : {}),
-            captcha_token: this._captchaToken,
-            captcha_expires_at_ms: this._captchaExpiresAtMs,
-            ...(this._captchaSign ? { captcha_sign: this._captchaSign } : {}),
-            ...(this._captchaTimestamp ? { captcha_timestamp: this._captchaTimestamp } : {}),
-            ...(this._clientVersion ? { client_version: this._clientVersion } : {}),
-            ...(this._packageName ? { package_name: this._packageName } : {}),
-          }).catch(() => {});
-        }
-        return { ok: true, captcha_token: token, captcha_sign: captchaSign };
-      }
-      return { ok: true, captcha_token: this._captchaToken || '', captcha_sign: captchaSign };
-    } catch {
-      return { ok: true, captcha_token: this._captchaToken || '', captcha_sign: captchaSign };
     }
+    if (hasCapturedSessionMeta) {
+      signCandidates.push({
+        source: 'captured_session_meta',
+        timestamp: mat.captchaTimestamp,
+        captchaSign: mat.captchaSign,
+      });
+    }
+    if (!hasCustomAlgorithms) {
+      const fallbackTs = String(Date.now());
+      signCandidates.push({
+        source: 'default_salts',
+        timestamp: fallbackTs,
+        captchaSign: computeXunleiCaptchaSign({
+          clientId: mat.clientId,
+          clientVersion: mat.clientVersion,
+          packageName: mat.packageName,
+          deviceId: mat.deviceId,
+          timestamp: fallbackTs,
+        }),
+      });
+    }
+
+    let lastStatus = 0;
+    let lastError = '';
+    let lastSign = signCandidates[0]?.captchaSign || '';
+
+    for (let ci = 0; ci < signCandidates.length; ci++) {
+      const cand = signCandidates[ci];
+      lastSign = cand.captchaSign;
+      try {
+        const raw = await this.httpClient(`${this.authBaseUrl}/v1/shield/captcha/init`, {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json;charset=UTF-8',
+            'User-Agent': DEFAULT_BROWSER_UA,
+            'X-Client-Id': mat.clientId,
+            'X-Device-Id': mat.deviceId,
+            ...(mat.accessToken ? { Authorization: `Bearer ${mat.accessToken}` } : {}),
+            Origin: 'https://pan.xunlei.com',
+            Referer: 'https://pan.xunlei.com/',
+          },
+          body: JSON.stringify({
+            client_id: mat.clientId,
+            action: actionKey,
+            device_id: mat.deviceId,
+            // 强制刷新时严禁把已失效的旧 captcha_token 回传给服务端，统一传空串换全新令牌
+            captcha_token: force ? '' : this._captchaToken || '',
+            meta: {
+              captcha_sign: cand.captchaSign,
+              client_version: mat.clientVersion || XUNLEI_CLIENT_VERSION,
+              package_name: mat.packageName || XUNLEI_PACKAGE_NAME,
+              timestamp: cand.timestamp,
+              user_id: mat.userId,
+            },
+          }),
+          timeoutMs: this.timeoutMs,
+        });
+        const parsed = await readHttpResponse(raw);
+        lastStatus = parsed.status;
+        lastError = String(parsed.json?.error_description || parsed.json?.error || '');
+
+        if (parsed.status === 401 && !_retriedAuth && mat.refreshToken) {
+          const refreshed = await this.refreshAccessToken({ force: true });
+          if (refreshed.ok) {
+            return this.ensureCaptchaToken({ action: actionKey, force: true, _retriedAuth: true });
+          }
+        }
+
+        const challengeUrl = String(parsed.json?.url || '').trim();
+        const token = String(parsed.json?.captcha_token || '').trim();
+        if (challengeUrl) {
+          // 服务端要求人工交互校验，严禁尝试任何绕过，直接诚实上报并提示分批或重扫同步
+          return {
+            ok: false,
+            code: 'CAPTCHA_REQUIRED',
+            requiresInteractiveSession: true,
+            captcha_token: '',
+            captcha_sign: cand.captchaSign,
+            message: '迅雷连续写入超过会话风控周期后服务端要求人工验证（已上传文件支持补传秒跳过，建议稍后补跑或在号池点迅雷「重新扫码同步」刷新会话令牌）',
+          };
+        }
+
+        if (parsed.ok && token) {
+          const expiresInSec = Math.max(60, Number(parsed.json?.expires_in || 300));
+          const expiresAtMs = Date.now() + expiresInSec * 1000;
+          this._captchaToken = token;
+          this._captchaExpiresAtMs = expiresAtMs;
+          this._captchaTokenAction = actionKey;
+          this._captchaTokensByAction.set(actionKey, { token, expiresAtMs });
+          if (cand.source === 'dynamic_algorithms') {
+            this._captchaSign = cand.captchaSign;
+            this._captchaTimestamp = cand.timestamp;
+          }
+          if (mat.refreshToken || mat.accessToken) {
+            await this._notifyCredentialRotated(this._buildPersistedCredential()).catch(() => {});
+          }
+          return {
+            ok: true,
+            captcha_token: token,
+            captcha_sign: cand.captchaSign,
+            expires_in: expiresInSec,
+            expires_at_ms: expiresAtMs,
+            sign_source: cand.source,
+          };
+        }
+
+        // 若首个候选命中 invalid captcha_sign / 400，继续尝试下一候选签名方案
+        if (parsed.status === 400 && ci + 1 < signCandidates.length) {
+          continue;
+        }
+      } catch (err) {
+        lastError = sanitizeDiagnosticMessage(err?.message || err);
+      }
+    }
+
+    if (force) {
+      return {
+        ok: false,
+        code: 'CAPTCHA_INIT_FAILED',
+        http_status: lastStatus,
+        captcha_token: '',
+        captcha_sign: lastSign,
+        message: sanitizeDiagnosticMessage(lastError || '迅雷刷新会话令牌失败'),
+      };
+    }
+    return {
+      ok: Boolean(this._captchaToken),
+      code: this._captchaToken ? 'OK' : 'CAPTCHA_INIT_FAILED',
+      http_status: lastStatus,
+      captcha_token: this._captchaToken || '',
+      captcha_sign: lastSign,
+      ...(this._captchaToken ? {} : { message: sanitizeDiagnosticMessage(lastError || '迅雷获取会话令牌失败') }),
+    };
   }
 
   async _requestJson(method, endpointPath, { query = {}, body = null, headers = {}, retryAuth = true, retryCaptcha = true } = {}) {
@@ -396,7 +521,8 @@ export class XunleiPanHttpProvider extends BaseNetdiskProvider {
     if (!tokenRes.ok) return tokenRes;
 
     const cleanPath = endpointPath.startsWith('/') ? endpointPath : `/${endpointPath}`;
-    const captchaRes = await this.ensureCaptchaToken({ action: `${method}:${cleanPath}` });
+    const actionKey = `${String(method || 'GET').toUpperCase()}:${cleanPath}`;
+    const captchaRes = await this.ensureCaptchaToken({ action: actionKey });
     const mat = this._resolveCredentialMaterial();
 
     const url = new URL(`${this.apiBaseUrl}${cleanPath}`);
@@ -429,7 +555,11 @@ export class XunleiPanHttpProvider extends BaseNetdiskProvider {
 
       if (parsed.status === 401 && retryAuth && mat.refreshToken) {
         const refreshed = await this.refreshAccessToken({ force: true });
-        if (refreshed.ok) return this._requestJson(method, endpointPath, { query, body, headers, retryAuth: false, retryCaptcha });
+        if (refreshed.ok) {
+          this._captchaExpiresAtMs = 0;
+          this._captchaTokensByAction.delete(actionKey);
+          return this._requestJson(method, endpointPath, { query, body, headers, retryAuth: false, retryCaptcha });
+        }
         return refreshed;
       }
       if (parsed.status === 401 || parsed.status === 403) {
@@ -438,18 +568,44 @@ export class XunleiPanHttpProvider extends BaseNetdiskProvider {
       if (parsed.status === 429) {
         return { ok: false, code: 'RATE_LIMITED', mode: 'live_http', provider: 'xunlei', http_status: 429, message: '迅雷触发频控 HTTP 429' };
       }
+
+      // 精准识别真正的风控/会话令牌失效错误：
+      // 严禁将 gRPC INVALID_ARGUMENT (error_code=3，如文件名非法/参数错) 或非 captcha 的 FAILED_PRECONDITION (error_code=9) 一刀切误报为 CAPTCHA_REQUIRED！
+      const errStr = String(payload?.error || '').toLowerCase();
+      const errDesc = String(payload?.error_description || payload?.message || '');
+      const errCodeNum = Number(payload?.error_code || 0);
       const isCaptchaErr =
-        payload &&
-        (payload.error === 'captcha_required' ||
-          payload.error === 'captcha_invalid' ||
-          Number(payload.error_code) === 3 ||
-          Number(payload.error_code) === 9);
+        Boolean(payload) &&
+        (errStr === 'captcha_required' ||
+          errStr === 'captcha_invalid' ||
+          /captcha|验证码/i.test(`${errStr} ${errDesc}`) ||
+          (errCodeNum === 9 && (!errStr || errStr.includes('captcha'))));
+
       if (isCaptchaErr) {
         if (retryCaptcha) {
           this._captchaExpiresAtMs = 0;
-          const nextCap = await this.ensureCaptchaToken({ action: `${method}:${cleanPath}`, force: true });
-          if (!nextCap.requiresInteractiveSession && nextCap.captcha_token && nextCap.captcha_token !== captchaRes.captcha_token) {
-            return this._requestJson(method, endpointPath, { query, body, headers, retryAuth, retryCaptcha: false });
+          this._captchaTokensByAction.delete(actionKey);
+          let nextCap = await this.ensureCaptchaToken({ action: actionKey, force: true });
+          // 长任务中若 access_token 与 captcha_token 同时陈旧导致首次续签失败，联动强刷 access_token 后再续签一次
+          if (!nextCap.ok && !nextCap.requiresInteractiveSession && retryAuth && mat.refreshToken) {
+            const refreshed = await this.refreshAccessToken({ force: true });
+            if (refreshed.ok) {
+              nextCap = await this.ensureCaptchaToken({ action: actionKey, force: true });
+            }
+          }
+          if (nextCap.ok && !nextCap.requiresInteractiveSession && nextCap.captcha_token) {
+            return this._requestJson(method, endpointPath, { query, body, headers, retryAuth: false, retryCaptcha: false });
+          }
+          if (nextCap.requiresInteractiveSession) {
+            return {
+              ok: false,
+              code: 'CAPTCHA_REQUIRED',
+              requiresInteractiveSession: true,
+              mode: 'live_http',
+              provider: 'xunlei',
+              http_status: parsed.status,
+              message: nextCap.message || '迅雷连续写入触发人机验证，请在号池点击迅雷「重新扫码同步」后点补同步（已传文件会自动跳过）',
+            };
           }
         }
         return {
@@ -462,7 +618,16 @@ export class XunleiPanHttpProvider extends BaseNetdiskProvider {
         };
       }
       if (!parsed.ok || (payload && payload.error)) {
-        return { ok: false, code: 'XUNLEI_API_ERROR', mode: 'live_http', provider: 'xunlei', http_status: parsed.status, message: sanitizeDiagnosticMessage(payload?.error_description || payload?.message || `迅雷接口异常 HTTP ${parsed.status}`) };
+        return {
+          ok: false,
+          code: 'XUNLEI_API_ERROR',
+          mode: 'live_http',
+          provider: 'xunlei',
+          http_status: parsed.status,
+          upstream_error: payload?.error || '',
+          upstream_error_code: payload?.error_code ?? null,
+          message: sanitizeDiagnosticMessage(payload?.error_description || payload?.message || payload?.error || `迅雷接口异常 HTTP ${parsed.status}`),
+        };
       }
       return { ok: true, code: 'OK', mode: 'live_http', provider: 'xunlei', http_status: parsed.status, data: payload ?? {} };
     } catch (err) {
@@ -477,6 +642,26 @@ export class XunleiPanHttpProvider extends BaseNetdiskProvider {
       const total = Number(quota.limit ?? res.data?.total ?? 0);
       const used = Number(quota.usage ?? res.data?.used ?? 0);
       const free = Math.max(0, total - used);
+
+      // 消灭「探活全绿但一写入就报需要最新网页会话令牌」假绿灯：
+      // 对写入动作 POST:/drive/v1/files 做一次无害会话令牌校验/刷新并落库
+      let writeCapable = true;
+      let writeWarning = '';
+      const mat = this._resolveCredentialMaterial();
+      const hasRenewMeta = Boolean(
+        (Array.isArray(mat.algorithms) && mat.algorithms.length > 0) || (mat.captchaSign && mat.captchaTimestamp)
+      );
+      const writeCap = await this.ensureCaptchaToken({ action: 'POST:/drive/v1/files', force: false });
+      if (!writeCap.ok || !writeCap.captcha_token || writeCap.requiresInteractiveSession) {
+        writeCapable = false;
+        writeWarning = writeCap.requiresInteractiveSession
+          ? '目录正常 · 写入触发风控，请重新扫码同步'
+          : '目录正常 · 缺少可续签写入令牌，上传前请重新扫码同步';
+      } else if (!hasRenewMeta && this._captchaExpiresAtMs <= Date.now() + 60 * 1000) {
+        writeCapable = false;
+        writeWarning = '目录正常 · 会话令牌即将过期且缺少续签签名，请重新扫码同步';
+      }
+
       return {
         ok: true,
         code: 'OK',
@@ -484,7 +669,8 @@ export class XunleiPanHttpProvider extends BaseNetdiskProvider {
         provider: 'xunlei',
         authenticated: true,
         quotaFallback: false,
-        writeWarning: '',
+        writeCapable,
+        writeWarning,
         total_capacity: total,
         use_capacity: used,
         free_capacity: free,
@@ -494,7 +680,7 @@ export class XunleiPanHttpProvider extends BaseNetdiskProvider {
       };
     }
     // 迅雷 /drive/v1/about 强制校验短效 X-Captcha-Token，但 /drive/v1/files 仅需 OAuth Bearer access_token 即可正常浏览；
-    // 当配额接口受短效风控令牌限制时，立即通过 listDir 探测真实登录态，存活则保活 active 并保留已有配额，同时透传温和 writeWarning 提醒！
+    // 当配额接口受短效风控令牌限制时，立即通过 listDir 探测真实登录态，存活则保活 active 并保留已有配额，同时透传明确 writeWarning 提醒！
     if (res.code === 'CAPTCHA_REQUIRED') {
       const dirProbe = await this.listDir({ parentId: '', limit: 1 });
       if (dirProbe?.ok) {
@@ -506,14 +692,15 @@ export class XunleiPanHttpProvider extends BaseNetdiskProvider {
           authenticated: true,
           quotaFallback: true,
           preserveExistingQuota: true,
-          writeWarning: '目录正常 · 写入若受限请重扫',
+          writeCapable: false,
+          writeWarning: '目录正常 · 写入会话令牌失效，请重新扫码同步',
           total_capacity: 0,
           use_capacity: 0,
           free_capacity: 0,
           total: 0,
           used: 0,
           free: 0,
-          message: '迅雷账号目录浏览正常（写入/转存若受最新网页会话令牌限制，请在号池点击迅雷「重新扫码同步」）',
+          message: '迅雷账号目录浏览正常（写入/转存需要最新网页会话令牌，请在号池点击迅雷「重新扫码同步」）',
         };
       }
     }
@@ -541,10 +728,52 @@ export class XunleiPanHttpProvider extends BaseNetdiskProvider {
         parent_id: String(f.parent_id || normalizedPid),
         dir: f.kind === 'drive#folder',
         size: Number(f.size || 0),
+        phase: String(f.phase || ''),
+        hash: String(f.hash || ''),
         folder_type: String(f.folder_type || ''),
         writable: f.writable !== false,
         system: Boolean(f.system),
       })),
+    };
+  }
+
+  /** 迅雷原生搜索尝试（若服务端不支持 name contains 过滤则返回错误，由 file-manager 自动降级 BFS） */
+  async searchFiles({ query = '', limit = 100, pageToken = '' } = {}) {
+    if (!this.hasCredential()) return unconfiguredResult('xunlei');
+    const keyword = String(query || '').trim();
+    if (!keyword) {
+      return { ok: true, code: 'OK', mode: 'live_http', provider: 'xunlei', query: '', files: [], total: 0 };
+    }
+    const safeLimit = Math.max(1, Math.min(200, Number(limit || 100)));
+    const res = await this._requestJson('GET', '/drive/v1/files', {
+      query: {
+        limit: safeLimit,
+        page_token: pageToken || '',
+        filters: JSON.stringify({ trashed: { eq: false }, name: { contains: keyword } }),
+      },
+    });
+    if (!res.ok) return res;
+    const files = Array.isArray(res.data?.files) ? res.data.files : [];
+    return {
+      ok: true,
+      code: 'OK',
+      mode: 'live_http',
+      provider: 'xunlei',
+      query: keyword,
+      files: files.map((f) => ({
+        id: String(f.id || ''),
+        fid: String(f.id || ''),
+        file_name: String(f.name || ''),
+        parent_id: String(f.parent_id || ''),
+        pdir_fid: String(f.parent_id || ''),
+        dir: f.kind === 'drive#folder',
+        size: Number(f.size || 0),
+        mod_time: String(f.modified_time || f.created_time || ''),
+        folder_type: String(f.folder_type || ''),
+        writable: f.writable !== false,
+        system: Boolean(f.system),
+      })),
+      total: files.length,
     };
   }
 
@@ -728,6 +957,32 @@ export class XunleiPanHttpProvider extends BaseNetdiskProvider {
     };
     const SINGLE_PUT_MAX = 10 * 1024 * 1024;
 
+    const putWithRetry = async (url, reqOpts, maxAttempts = 2) => {
+      let lastParsed = null;
+      let lastErr = null;
+      for (let attempt = 0; attempt < maxAttempts; attempt++) {
+        try {
+          const raw = await this.httpClient(url, reqOpts);
+          const parsed = await readHttpResponse(raw);
+          lastParsed = parsed;
+          if (parsed.ok) return { ok: true, parsed };
+          if (parsed.status >= 500 && attempt + 1 < maxAttempts) {
+            await delay(300 * (attempt + 1));
+            continue;
+          }
+          return { ok: false, parsed };
+        } catch (err) {
+          lastErr = err;
+          if (attempt + 1 < maxAttempts) {
+            await delay(300 * (attempt + 1));
+            continue;
+          }
+        }
+      }
+      if (lastParsed) return { ok: false, parsed: lastParsed };
+      throw lastErr || new Error('迅雷 OSS 请求异常');
+    };
+
     if (totalSize <= SINGLE_PUT_MAX) {
       const fileBuf = totalSize > 0 ? await readSliceFn(0, totalSize) : Buffer.alloc(0);
       const signed = signAliyunOssV1Request({
@@ -735,14 +990,14 @@ export class XunleiPanHttpProvider extends BaseNetdiskProvider {
         method: 'PUT',
         contentType: mimeType,
       });
-      const putRaw = await this.httpClient(signed.url, {
+      const putRes = await putWithRetry(signed.url, {
         method: 'PUT',
         headers: signed.headers,
         body: fileBuf,
         timeoutMs: Math.max(this.timeoutMs, 180000),
       });
-      const putParsed = await readHttpResponse(putRaw);
-      if (!putParsed.ok) {
+      if (!putRes.ok) {
+        const putParsed = putRes.parsed;
         return {
           ok: false,
           code: 'UPLOAD_PART_FAILED',
@@ -799,14 +1054,14 @@ export class XunleiPanHttpProvider extends BaseNetdiskProvider {
         contentType: 'application/octet-stream',
         subresource: `partNumber=${partNumber}&uploadId=${uploadId}`,
       });
-      const partRaw = await this.httpClient(partSigned.url, {
+      const partRes = await putWithRetry(partSigned.url, {
         method: 'PUT',
         headers: partSigned.headers,
         body: chunkBuf,
         timeoutMs: Math.max(this.timeoutMs, 180000),
       });
-      const partParsed = await readHttpResponse(partRaw);
-      if (!partParsed.ok) {
+      const partParsed = partRes.parsed;
+      if (!partRes.ok) {
         return {
           ok: false,
           code: 'UPLOAD_PART_FAILED',

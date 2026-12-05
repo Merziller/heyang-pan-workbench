@@ -18,7 +18,30 @@ import { detectNetdiskProvider } from '../cloud/link-checker.mjs';
 import { GoogleDriveColdBackupProvider } from '../cloud/google-drive.mjs';
 import { isIncompleteDownloadFile } from '../media/processor.mjs';
 
-export const DEFAULT_MIN_FREE_BYTES = 5 * 1024 * 1024 * 1024; // 5 GiB
+export const DEFAULT_MIN_FREE_BYTES = 5 * 1024 * 1024 * 1024; // 5 GiB（大容量盘默认警戒阈值）
+export const SMALL_DRIVE_THRESHOLD_BYTES = 25 * 1024 * 1024 * 1024; // 25 GiB 以下视为小容量免费盘
+export const SMALL_DRIVE_MIN_FREE_BYTES = 500 * 1024 * 1024; // 500 MiB（10GB~25GB 免费盘智能默认阈值）
+export const SPACE_EXHAUSTED_BYTES = 20 * 1024 * 1024; // 20 MiB（仅低于此值视为真正爆盘不可写）
+
+const AUTH_OR_ERROR_STATUSES = new Set(['error', 'auth_expired', 'invalid', 'failed', 'disabled', 'unconfigured']);
+const LEGACY_LOW_SPACE_STATUSES = new Set(['low_space', 'quota_low']);
+
+/** 根据网盘总容量计算自适应安全警戒阈值（支持将小容量盘旧默认 5 GiB 幂等下调为 500 MiB） */
+export function resolveAdaptiveMinFreeBytes(totalBytes, currentMinFreeBytes = null) {
+  const total = Math.max(0, Number(totalBytes || 0));
+  const isSmallDrive = total > 0 && total <= SMALL_DRIVE_THRESHOLD_BYTES;
+  if (currentMinFreeBytes === null || currentMinFreeBytes === undefined || currentMinFreeBytes === '') {
+    return isSmallDrive ? SMALL_DRIVE_MIN_FREE_BYTES : DEFAULT_MIN_FREE_BYTES;
+  }
+  const cur = Math.max(0, Number(currentMinFreeBytes));
+  if (!Number.isFinite(cur)) {
+    return isSmallDrive ? SMALL_DRIVE_MIN_FREE_BYTES : DEFAULT_MIN_FREE_BYTES;
+  }
+  if (isSmallDrive && cur === DEFAULT_MIN_FREE_BYTES) {
+    return SMALL_DRIVE_MIN_FREE_BYTES;
+  }
+  return cur;
+}
 
 export class AccountPoolManager {
   constructor({
@@ -40,6 +63,42 @@ export class AccountPoolManager {
     this.providerFactory = providerFactory;
     this.brandKit = brandKit;
     this._swrrWeights = new Map();
+    this._normalizeLegacySmallDriveThresholds();
+  }
+
+  /**
+   * 温和的一次性幂等修复：
+   * 1. 若小容量免费盘（totalBytes <= 25 GiB）仍沿用旧默认 5 GiB 警戒阈值，自动下调为 500 MiB；
+   * 2. 解耦历史上被旧逻辑误标为 low_space / quota_low 的在线账号，恢复为 active 避免顶栏和转存弹窗漏盘。
+   */
+  _normalizeLegacySmallDriveThresholds() {
+    if (!this.db?.db) return;
+    try {
+      const ts = nowIso();
+      this.db.db
+        .prepare(
+          `UPDATE pool_accounts
+           SET min_free_bytes = ?, updated_at = ?
+           WHERE quota_total_bytes > 0
+             AND quota_total_bytes <= ?
+             AND min_free_bytes = ?`
+        )
+        .run(SMALL_DRIVE_MIN_FREE_BYTES, ts, SMALL_DRIVE_THRESHOLD_BYTES, DEFAULT_MIN_FREE_BYTES);
+
+      this.db.db
+        .prepare(
+          `UPDATE pool_accounts
+           SET status = 'active',
+               circuit_open_until = NULL,
+               updated_at = ?
+           WHERE status IN ('low_space', 'quota_low')
+             AND enabled = 1
+             AND credential_enc != ''`
+        )
+        .run(ts);
+    } catch {
+      // 表尚未初始化或只读连接时静默跳过
+    }
   }
 
   setBrandKit(brandKit) {
@@ -55,12 +114,25 @@ export class AccountPoolManager {
   _serializeAccount(row) {
     if (!row) return null;
     const nowMs = Date.now();
+    const rawStatus = String(row.status || 'unconfigured').trim().toLowerCase();
     const circuitUntilMs = row.circuit_open_until ? Date.parse(row.circuit_open_until) : 0;
-    const circuitOpen = Boolean(circuitUntilMs && circuitUntilMs > nowMs);
+    const rawCircuitOpen = Boolean(circuitUntilMs && circuitUntilMs > nowMs);
+    const isLegacySpaceStatus = LEGACY_LOW_SPACE_STATUSES.has(rawStatus);
+    const circuitOpen = rawCircuitOpen && !isLegacySpaceStatus;
     const total = Number(row.quota_total_bytes || 0);
     const used = Number(row.quota_used_bytes || 0);
     const free = Number(row.quota_free_bytes || 0);
     const usagePercent = total > 0 ? Math.min(100, Math.round((used / total) * 1000) / 10) : 0;
+    const minFreeBytes = resolveAdaptiveMinFreeBytes(total, row.min_free_bytes);
+    const lowSpace = Boolean(free > 0 && free < minFreeBytes);
+    const spaceExhausted = Boolean(total > 0 && free < SPACE_EXHAUSTED_BYTES);
+    const normalizedStatus = circuitOpen ? 'circuit_open' : isLegacySpaceStatus ? 'active' : row.status;
+    const hasCredential = Boolean(row.credential_enc);
+    const isOnline =
+      Boolean(row.enabled) &&
+      hasCredential &&
+      !circuitOpen &&
+      !AUTH_OR_ERROR_STATUSES.has(String(normalizedStatus || '').toLowerCase());
 
     const extra = safeJsonParse(row.extra_json, {});
     return {
@@ -72,18 +144,22 @@ export class AccountPoolManager {
       tier: Number(row.tier || 1),
       weight: Number(row.weight || 10),
       enabled: Boolean(row.enabled),
-      status: circuitOpen ? 'circuit_open' : row.status,
-      hasCredential: Boolean(row.credential_enc),
+      status: normalizedStatus,
+      isOnline,
+      lowSpace,
+      spaceExhausted,
+      spaceHint: spaceExhausted ? '空间已满（< 20 MB）' : lowSpace ? '空间偏低 · 适合小资料' : '',
+      hasCredential,
       credentialHint: row.credential_hint || '',
       quotaTotalBytes: total,
       quotaUsedBytes: used,
       quotaFreeBytes: free,
       usagePercent,
-      minFreeBytes: Number(row.min_free_bytes || DEFAULT_MIN_FREE_BYTES),
+      minFreeBytes,
       tempDir: row.temp_dir || '/HeyangPan_Temp',
       tempTtlHours: Number(row.temp_ttl_hours || 24),
       circuitOpen,
-      circuitOpenUntil: row.circuit_open_until || null,
+      circuitOpenUntil: circuitOpen ? (row.circuit_open_until || null) : null,
       failCount: Number(row.fail_count || 0),
       lastError: row.last_error || '',
       lastProbedAt: row.last_probed_at || null,
@@ -130,10 +206,8 @@ export class AccountPoolManager {
     const credential = input.credential ?? input.cookie ?? input.token ?? '';
     const credEnc = credential ? this.vault.encrypt(credential) : '';
     const credHint = credential ? buildCredentialHint(credential) : '';
-    const minFree = Math.max(
-      0,
-      Number(input.minFreeBytes ?? input.min_free_bytes ?? DEFAULT_MIN_FREE_BYTES)
-    );
+    const explicitMinFree = input.minFreeBytes ?? input.min_free_bytes;
+    const minFree = resolveAdaptiveMinFreeBytes(input.quotaTotalBytes || 0, explicitMinFree);
 
     this.db.db
       .prepare(
@@ -297,8 +371,11 @@ export class AccountPoolManager {
       const free = keepExisting && Number(res.free_capacity ?? res.free ?? 0) <= 0 && total > 0
         ? Number(row.quota_free_bytes || Math.max(0, total - used))
         : Number(res.free_capacity ?? res.free ?? Math.max(0, total - used));
-      const minFree = Number(row.min_free_bytes || DEFAULT_MIN_FREE_BYTES);
-      const status = total > 0 && free < minFree ? 'low_space' : 'active';
+      const minFree = resolveAdaptiveMinFreeBytes(total, row.min_free_bytes);
+      const lowSpace = Boolean(free > 0 && free < minFree);
+      const spaceExhausted = Boolean(total > 0 && free < SPACE_EXHAUSTED_BYTES);
+      // 探活鉴权有效即视为在线 active；空间偏低/爆盘由独立字段 lowSpace / spaceExhausted 表达，不再与在线状态混淆
+      const status = 'active';
       const prevExtra = safeJsonParse(row.extra_json, {});
       const nextExtra = {
         ...prevExtra,
@@ -310,10 +387,11 @@ export class AccountPoolManager {
         .prepare(
           `UPDATE pool_accounts
            SET status = ?, quota_total_bytes = ?, quota_used_bytes = ?, quota_free_bytes = ?,
-               circuit_open_until = NULL, fail_count = 0, last_error = '', last_probed_at = ?, extra_json = ?, updated_at = ?
+               min_free_bytes = ?, circuit_open_until = NULL, fail_count = 0, last_error = '',
+               last_probed_at = ?, extra_json = ?, updated_at = ?
            WHERE id = ?`
         )
-        .run(status, total, used, free, ts, JSON.stringify(nextExtra), ts, row.id);
+        .run(status, total, used, free, minFree, ts, JSON.stringify(nextExtra), ts, row.id);
 
       const updated = this.getAccount(row.id);
       this._emit('pool.quota', {
@@ -322,7 +400,11 @@ export class AccountPoolManager {
         total,
         used,
         free,
+        minFreeBytes: minFree,
         status,
+        isOnline: Boolean(updated?.isOnline),
+        lowSpace,
+        spaceExhausted,
         quotaFallback: Boolean(res.quotaFallback),
         writeWarning: String(res.writeWarning || ''),
       });
@@ -346,44 +428,10 @@ export class AccountPoolManager {
     return { ok: false, code: res.code || 'PROBE_FAILED', message: res.message || '探活失败', account: this.getAccount(row.id), probe: res };
   }
 
-  /**
-   * 分层平滑加权轮询 (Tiered SWRR) 选出下一个可用账号。
-   * 支持可选 preferredAccountId：若用户显式指定了同网盘合法账号，优先精确选中该账号；
-   * 否则过滤禁用、熔断冷却中、以及已知剩余空间严格低于 max(min_free_bytes, requiredBytes) 的账号并执行 SWRR。
-   */
-  selectNextAccount(provider, { requiredBytes = 0, excludeIds = [], ignoreSpaceCheck = false, preferredAccountId = '' } = {}) {
-    const pid = String(provider || '').trim().toLowerCase();
-    const exclude = new Set(excludeIds);
-    const nowMs = Date.now();
-    const rows = this.db.db
-      .prepare(
-        `SELECT * FROM pool_accounts
-         WHERE provider = ? AND enabled = 1 AND credential_enc != ''
-         ORDER BY tier ASC, weight DESC, created_at ASC`
-      )
-      .all(pid);
-
-    const eligible = rows.filter((r) => {
-      if (exclude.has(r.id)) return false;
-      if (r.circuit_open_until && Date.parse(r.circuit_open_until) > nowMs) return false;
-      if (!ignoreSpaceCheck && Number(r.quota_total_bytes || 0) > 0) {
-        const threshold = Math.max(Number(r.min_free_bytes || DEFAULT_MIN_FREE_BYTES), Number(requiredBytes || 0));
-        if (Number(r.quota_free_bytes || 0) < threshold) return false;
-      }
-      return true;
-    });
-
-    if (eligible.length === 0) return null;
-
-    const cleanPreferred = String(preferredAccountId || '').trim();
-    if (cleanPreferred && cleanPreferred !== 'auto') {
-      const exact = eligible.find((r) => r.id === cleanPreferred);
-      if (exact) return exact;
-    }
-
-    // 仅在最高优先级 tier 内执行标准 SWRR
-    const bestTier = Math.min(...eligible.map((r) => Number(r.tier || 1)));
-    const tierCandidates = eligible.filter((r) => Number(r.tier || 1) === bestTier);
+  _pickByTieredSwrr(candidates = []) {
+    if (!Array.isArray(candidates) || candidates.length === 0) return null;
+    const bestTier = Math.min(...candidates.map((r) => Number(r.tier || 1)));
+    const tierCandidates = candidates.filter((r) => Number(r.tier || 1) === bestTier);
 
     let totalWeight = 0;
     let bestRow = null;
@@ -407,6 +455,88 @@ export class AccountPoolManager {
   }
 
   /**
+   * 分层平滑加权轮询 (Tiered SWRR) 选出下一个可用账号（智能两阶段空间选号）：
+   * 1. 支持可选 preferredAccountId：若用户显式指定了同网盘在线且装得下当前文件的账号，优先精确选中；
+   * 2. 第一阶段优先从空间充裕（剩余 >= max(自适应 minFreeBytes, requiredBytes)）的在线账号中按 Tiered SWRR 选号；
+   * 3. 第二阶段若同网盘暂无更充裕账号，但存在未爆盘（>= 20 MiB）且装得下 requiredBytes 的低空间在线账号，照常放行，绝不一刀切拒绝小资料转存。
+   */
+  selectNextAccount(provider, { requiredBytes = 0, excludeIds = [], ignoreSpaceCheck = false, preferredAccountId = '' } = {}) {
+    const pid = String(provider || '').trim().toLowerCase();
+    const exclude = new Set(excludeIds);
+    const nowMs = Date.now();
+    const need = Math.max(0, Number(requiredBytes || 0));
+    const rows = this.db.db
+      .prepare(
+        `SELECT * FROM pool_accounts
+         WHERE provider = ? AND enabled = 1 AND credential_enc != ''
+         ORDER BY tier ASC, weight DESC, created_at ASC`
+      )
+      .all(pid);
+
+    const onlineRows = rows.filter((r) => {
+      if (exclude.has(r.id)) return false;
+      const st = String(r.status || '').trim().toLowerCase();
+      if (AUTH_OR_ERROR_STATUSES.has(st)) return false;
+      const isLegacySpaceStatus = LEGACY_LOW_SPACE_STATUSES.has(st);
+      if (!isLegacySpaceStatus && r.circuit_open_until && Date.parse(r.circuit_open_until) > nowMs) return false;
+      return true;
+    });
+
+    if (onlineRows.length === 0) return null;
+
+    const cleanPreferred = String(preferredAccountId || '').trim();
+    if (ignoreSpaceCheck) {
+      if (cleanPreferred && cleanPreferred !== 'auto') {
+        const exact = onlineRows.find((r) => r.id === cleanPreferred);
+        if (exact) return exact;
+      }
+      return this._pickByTieredSwrr(onlineRows);
+    }
+
+    const hardNeed = Math.max(SPACE_EXHAUSTED_BYTES, need);
+    const plentyRows = [];
+    const usableLowSpaceRows = [];
+
+    for (const r of onlineRows) {
+      const total = Number(r.quota_total_bytes || 0);
+      const free = Number(r.quota_free_bytes || 0);
+      if (total <= 0) {
+        plentyRows.push(r);
+        continue;
+      }
+      const minFree = resolveAdaptiveMinFreeBytes(total, r.min_free_bytes);
+      const comfortThreshold = Math.max(minFree, need);
+      if (free >= comfortThreshold) {
+        plentyRows.push(r);
+      } else if (free >= hardNeed) {
+        usableLowSpaceRows.push(r);
+      }
+    }
+
+    if (cleanPreferred && cleanPreferred !== 'auto') {
+      const exactPlenty = plentyRows.find((r) => r.id === cleanPreferred);
+      if (exactPlenty) return exactPlenty;
+      const exactUsable = usableLowSpaceRows.find((r) => r.id === cleanPreferred);
+      if (exactUsable) return exactUsable;
+    }
+
+    if (plentyRows.length > 0) {
+      return this._pickByTieredSwrr(plentyRows);
+    }
+    if (usableLowSpaceRows.length > 0) {
+      // 无更充裕账号时，优先挑剩余空间最大的可用账号放行
+      const sorted = [...usableLowSpaceRows].sort((a, b) => Number(b.quota_free_bytes || 0) - Number(a.quota_free_bytes || 0));
+      return sorted[0];
+    }
+    return null;
+  }
+
+  /** 兼容别名：按网盘挑选最合适可用账号 */
+  pickAccountForProvider(provider, options = {}) {
+    return this.selectNextAccount(provider, options);
+  }
+
+  /**
    * 跨盘桥接前置容量预检：检查目标网盘是否存在可用账号，以及最大可用剩余容量是否装得下待同步资源。
    */
   inspectTargetQuotaCapacity(provider, { requiredBytes = 0, preferredAccountId = '' } = {}) {
@@ -421,8 +551,10 @@ export class AccountPoolManager {
       .all(pid);
 
     const healthy = rows.filter((r) => {
-      if (r.circuit_open_until && Date.parse(r.circuit_open_until) > nowMs) return false;
-      if (r.status === 'error' || r.status === 'auth_expired' || r.status === 'circuit_open') return false;
+      const st = String(r.status || '').trim().toLowerCase();
+      if (AUTH_OR_ERROR_STATUSES.has(st) || st === 'circuit_open') return false;
+      const isLegacySpaceStatus = LEGACY_LOW_SPACE_STATUSES.has(st);
+      if (!isLegacySpaceStatus && r.circuit_open_until && Date.parse(r.circuit_open_until) > nowMs) return false;
       return true;
     });
 
@@ -431,6 +563,8 @@ export class AccountPoolManager {
         hasAccount: false,
         enough: false,
         knownQuota: false,
+        lowSpace: false,
+        spaceExhausted: false,
         maxFreeBytes: 0,
         accountId: '',
         accountName: '',
@@ -451,6 +585,8 @@ export class AccountPoolManager {
         hasAccount: true,
         enough: true,
         knownQuota: false,
+        lowSpace: false,
+        spaceExhausted: false,
         maxFreeBytes: Number(unknownQuota.quota_free_bytes || 0),
         accountId: unknownQuota.id,
         accountName: unknownQuota.name,
@@ -462,11 +598,18 @@ export class AccountPoolManager {
       if (Number(r.quota_free_bytes || 0) > Number(best.quota_free_bytes || 0)) best = r;
     }
     const maxFreeBytes = Math.max(0, Number(best.quota_free_bytes || 0));
+    const bestTotal = Number(best.quota_total_bytes || 0);
+    const bestMinFree = resolveAdaptiveMinFreeBytes(bestTotal, best.min_free_bytes);
     const need = Math.max(0, Number(requiredBytes || 0));
+    const hardNeed = Math.max(SPACE_EXHAUSTED_BYTES, need);
+    const spaceExhausted = Boolean(bestTotal > 0 && maxFreeBytes < SPACE_EXHAUSTED_BYTES);
+    const lowSpace = Boolean(maxFreeBytes > 0 && maxFreeBytes < bestMinFree);
     return {
       hasAccount: true,
-      enough: need <= 0 || maxFreeBytes >= need,
+      enough: maxFreeBytes >= hardNeed,
       knownQuota: true,
+      lowSpace,
+      spaceExhausted,
       maxFreeBytes,
       accountId: best.id,
       accountName: best.name,
@@ -618,34 +761,36 @@ export class AccountPoolManager {
     const triedIds = [];
     const attempts = [];
 
+    const hardNeed = Math.max(SPACE_EXHAUSTED_BYTES, Math.max(0, Number(requiredBytes || 0)));
+
     for (let round = 0; round < 6; round++) {
       let row = this.selectNextAccount(targetProvider, { requiredBytes, excludeIds: triedIds, preferredAccountId });
-      // 如果因空间熔断没有直接候选，尝试对低空间账号做一次临时区回收再检
+      // 如果因真正爆盘 (< 20 MiB) 或装不下 requiredBytes 没有直接候选，尝试清理临时区回收空间再检
       if (!row) {
-        const lowSpaceCandidate = this.selectNextAccount(targetProvider, {
+        const exhaustedCandidate = this.selectNextAccount(targetProvider, {
           requiredBytes,
           excludeIds: triedIds,
           ignoreSpaceCheck: true,
           preferredAccountId,
         });
-        if (!lowSpaceCandidate) break;
-        const threshold = Math.max(Number(lowSpaceCandidate.min_free_bytes || DEFAULT_MIN_FREE_BYTES), Number(requiredBytes || 0));
-        if (Number(lowSpaceCandidate.quota_total_bytes || 0) > 0 && Number(lowSpaceCandidate.quota_free_bytes || 0) < threshold) {
-          await this.cleanupTempSpace({ accountId: lowSpaceCandidate.id, forceAll: true });
-          const refreshed = this.getAccountRow(lowSpaceCandidate.id);
-          if (refreshed && Number(refreshed.quota_free_bytes || 0) < threshold) {
-            this.tripCircuit(refreshed.id, {
-              reason: `可用空间不足阈值 (${Math.round(threshold / (1024 ** 3))} GiB)`,
-              cooldownMinutes: 30,
-              status: 'low_space',
-            });
+        if (!exhaustedCandidate) break;
+        if (Number(exhaustedCandidate.quota_total_bytes || 0) > 0 && Number(exhaustedCandidate.quota_free_bytes || 0) < hardNeed) {
+          await this.cleanupTempSpace({ accountId: exhaustedCandidate.id, forceAll: true });
+          const refreshed = this.getAccountRow(exhaustedCandidate.id);
+          if (refreshed && Number(refreshed.quota_free_bytes || 0) < hardNeed) {
             triedIds.push(refreshed.id);
-            attempts.push({ accountId: refreshed.id, code: 'LOW_SPACE_CIRCUIT', message: '空间低于熔断阈值，已跳过' });
+            const freeMb = Math.round(Number(refreshed.quota_free_bytes || 0) / (1024 * 1024));
+            const needMb = Math.round(hardNeed / (1024 * 1024));
+            attempts.push({
+              accountId: refreshed.id,
+              code: Number(refreshed.quota_free_bytes || 0) < SPACE_EXHAUSTED_BYTES ? 'SPACE_EXHAUSTED' : 'INSUFFICIENT_SPACE',
+              message: `清理临时区后剩余 ${freeMb} MB，不足以容纳当前文件（需 ${needMb} MB），已跳过`,
+            });
             continue;
           }
           row = refreshed;
         } else {
-          row = lowSpaceCandidate;
+          row = exhaustedCandidate;
         }
       }
 
@@ -655,11 +800,13 @@ export class AccountPoolManager {
       const client = this._createClientForRow(row);
       if (!client) continue;
 
-      // 严格容量预检：若该账号已知总量且低于阈值则熔断切换
-      const threshold = Math.max(Number(row.min_free_bytes || DEFAULT_MIN_FREE_BYTES), Number(requiredBytes || 0));
-      if (Number(row.quota_total_bytes || 0) > 0 && Number(row.quota_free_bytes || 0) < threshold) {
-        this.tripCircuit(row.id, { reason: '容量低于安全阈值触发熔断', cooldownMinutes: 30, status: 'low_space' });
-        attempts.push({ accountId: row.id, code: 'LOW_SPACE_CIRCUIT', message: '容量熔断跳过' });
+      // 爆盘/单文件容量兜底校验：仅当真正不足 20 MiB 或装不下当前文件时跳过，不再一刀切按警戒线熔断踢出在线盘
+      if (Number(row.quota_total_bytes || 0) > 0 && Number(row.quota_free_bytes || 0) < hardNeed) {
+        attempts.push({
+          accountId: row.id,
+          code: Number(row.quota_free_bytes || 0) < SPACE_EXHAUSTED_BYTES ? 'SPACE_EXHAUSTED' : 'INSUFFICIENT_SPACE',
+          message: '账号剩余空间不足以容纳当前文件，已跳过',
+        });
         continue;
       }
 
@@ -1338,7 +1485,11 @@ export class AccountPoolManager {
 
     const providers = PROVIDER_MATRIX.map((meta) => {
       const list = byProvider.get(meta.id) || [];
-      const activeCount = list.filter((a) => a.enabled && a.hasCredential && !a.circuitOpen && a.status !== 'error').length;
+      const onlineList = list.filter((a) => a.isOnline);
+      const onlineCount = onlineList.length;
+      const activeCount = onlineCount;
+      const lowSpaceCount = onlineList.filter((a) => a.lowSpace).length;
+      const spaceExhaustedCount = onlineList.filter((a) => a.spaceExhausted).length;
       const circuitOpenCount = list.filter((a) => a.circuitOpen).length;
       const totalBytes = list.reduce((s, a) => s + a.quotaTotalBytes, 0);
       const usedBytes = list.reduce((s, a) => s + a.quotaUsedBytes, 0);
@@ -1346,7 +1497,13 @@ export class AccountPoolManager {
       return {
         ...meta,
         accountCount: list.length,
+        onlineCount,
         activeCount,
+        isOnline: onlineCount > 0,
+        lowSpaceCount,
+        spaceExhaustedCount,
+        lowSpace: onlineCount > 0 && lowSpaceCount === onlineCount,
+        spaceExhausted: onlineCount > 0 && spaceExhaustedCount === onlineCount,
         circuitOpenCount,
         quotaTotalBytes: totalBytes,
         quotaUsedBytes: usedBytes,
@@ -1356,17 +1513,33 @@ export class AccountPoolManager {
       };
     });
 
+    const managedProvidersList = providers.filter((p) => !(p.capabilities || []).includes('link_check_only'));
+    const onlineProvidersList = managedProvidersList.filter((p) => p.isOnline).map((p) => p.id);
+    const onlineAccountsCount = accounts.filter((a) => a.isOnline).length;
+
     return {
       providers,
       accounts,
+      readyProviders: onlineProvidersList,
+      onlineProviders: onlineProvidersList,
       totals: {
         accountCount: accounts.length,
-        activeAccounts: accounts.filter((a) => a.enabled && a.hasCredential && !a.circuitOpen).length,
+        activeAccounts: onlineAccountsCount,
+        onlineAccounts: onlineAccountsCount,
+        onlineProviders: onlineProvidersList.length,
+        managedProviders: managedProvidersList.length,
+        lowSpaceAccounts: accounts.filter((a) => a.isOnline && a.lowSpace).length,
+        spaceExhaustedAccounts: accounts.filter((a) => a.isOnline && a.spaceExhausted).length,
         circuitOpenAccounts: accounts.filter((a) => a.circuitOpen).length,
         quotaTotalBytes: accounts.reduce((s, a) => s + a.quotaTotalBytes, 0),
         quotaUsedBytes: accounts.reduce((s, a) => s + a.quotaUsedBytes, 0),
         quotaFreeBytes: accounts.reduce((s, a) => s + a.quotaFreeBytes, 0),
       },
     };
+  }
+
+  /** 兼容别名：返回号池全景总览 */
+  async getPoolOverview(options = {}) {
+    return this.getOverview(options);
   }
 }

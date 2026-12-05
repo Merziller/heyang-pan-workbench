@@ -1,6 +1,6 @@
 {
   "name": "heyang-pan-workbench",
-  "version": "1.1.0",
+  "version": "1.1.1",
   "description": "禾杨云盘工坊 (Heyang CloudDrive Studio) — 全品类多网盘聚合搜源、洗白加工、8+1 号池转存换链、SyncPan 资料库、四重私密隔离舱与真 AI Agent 工作台",
   "license": "MIT",
   "author": "绍兴市柯桥区禾杨智绘软件开发工作室（禾杨智绘） & Merziller（子墨） <k26789228@gmail.com>",
@@ -59,7 +59,10 @@
   "scripts": {
     "start": "node ./server/index.mjs",
     "test": "node --test ./tests/backend.test.mjs",
-    "guard": "node ./scripts/release-guard.mjs"
+    "guard": "node ./scripts/release-guard.mjs",
+    "setup-deps": "node ./scripts/bootstrap-deps.mjs --install",
+    "check-deps": "node ./scripts/bootstrap-deps.mjs --check",
+    "build:portable": "node ./scripts/build-portable-green-zip.mjs"
   },
   "dsh": {
     "bundle": {

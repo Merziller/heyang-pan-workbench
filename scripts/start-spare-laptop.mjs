@@ -22,6 +22,7 @@ import {
   openUrlInBrowser,
   probeWorkbenchHealth,
 } from './start-local.mjs'
+import { applyBundledBinaryEnv } from './bootstrap-deps.mjs'
 
 const __filename = fileURLToPath(import.meta.url)
 
@@ -77,6 +78,7 @@ function listLanUrls(port) {
 
 async function main() {
   const opts = parseArgs(process.argv.slice(2))
+  applyBundledBinaryEnv({ rootDir: REPO_ROOT, dataDir: opts.dataDir })
   fs.mkdirSync(opts.dataDir, { recursive: true })
   fs.mkdirSync(opts.hotFolder, { recursive: true })
 

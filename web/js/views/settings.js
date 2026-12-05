@@ -9,14 +9,15 @@
  *   6) backup   · 加密备份与换机迁移
  * Copyright © 2026 绍兴市柯桥区禾杨智绘软件开发工作室（禾杨智绘） & Merziller（子墨）
  */
-import { get, post, put, patch, del, asList } from '../api.js';
+import { get, post, put, patch, del, asList, bridgeSettingsApi } from '../api.js';
 import { icon } from '../icons.js';
 import { esc, delegate, toast, toastError, busy, badge, switchEl, confirmDialog, formData, copyText } from '../ui.js';
-import { pick } from '../domain.js';
+import { pick, BRIDGE_MODES, BRIDGE_THRESHOLD_PRESETS, normalizeBridgeSettings, formatBridgeStrategyText } from '../domain.js';
 import { openSourcesModal, sourceRows } from '../sources.js';
 import { mountPushTargetsSection, fetchPushTargets } from '../push-targets.js';
 import { mountBrandKitSection, fetchBrandKit, getBrandKitSummary } from '../brand-kit.js';
 import { mountNotifySection, mountBackupSection } from '../pool-extras.js';
+import { openFsPicker } from '../fs-picker.js';
 
 const DEPLOY_ICON = {
   local: 'monitor',
@@ -50,8 +51,8 @@ export const SETTING_MODULES = [
     icon: 'brain',
     title: '引擎与 AI 设置',
     short: '引擎与 AI',
-    sub: 'AI 模型预设、聚合搜索源、商用合规过滤与演示数据管理',
-    desc: '集中配置本机免费 Magpie / 禾杨 AI 网关 / BYOK 自带密钥，管理多源聚合搜索源、商用合规拦截规则及演示样例数据。',
+    sub: '智能跨盘缓存策略、AI 模型预设、聚合搜索源与商用合规过滤',
+    desc: '配置智能跨盘双模缓存（默认 50 GB 整包暂存并发 / 零落盘）、AI 模型预设、多源聚合搜索源、商用合规规则及演示数据。',
   },
   {
     id: 'deploy',
@@ -113,6 +114,7 @@ export default {
     const { state } = ctx;
     let agentCfg = state.agentConfig || null;
     let prefs = state.prefs || {};
+    let bridgeCfg = normalizeBridgeSettings(state.bridgeSettings);
     let profiles = null;
     let sourcesList = null;
     let pushTargetsList = Array.isArray(state.pushTargets) ? state.pushTargets : null;
@@ -162,6 +164,10 @@ export default {
         const enabledSrc = Array.isArray(sourcesList) ? sourcesList.filter((s) => s.enabled !== false).length : null;
         const cf = prefs.complianceFilter;
         const cfOn = cf === undefined ? true : typeof cf === 'object' ? cf.enabled !== false : Boolean(cf);
+        const brModeObj = BRIDGE_MODES.find((m) => m.id === bridgeCfg.bridgeCacheMode) || BRIDGE_MODES[0];
+        const brMetric = bridgeCfg.bridgeCacheMode === 'smart'
+          ? `跨盘：${brModeObj.short} ≤ ${bridgeCfg.bridgeDiskThresholdGb} GB`
+          : `跨盘：${brModeObj.short}`;
         return {
           statusBadge: connected === true
             ? badge('模型已连通', 'ok live')
@@ -169,6 +175,7 @@ export default {
               ? badge('模型未连通', 'warn')
               : badge(pInfo.id === 'magpie' ? 'Magpie 默认' : pInfo.name, 'accent plain'),
           metrics: [
+            brMetric,
             `模型：${String(modelName).slice(0, 22)}`,
             enabledSrc !== null ? `搜索源：${enabledSrc}/${sourcesList.length} 启用` : '搜索源：加载中',
             cfOn ? '商用合规过滤：开' : '商用合规过滤：关',
@@ -272,6 +279,13 @@ export default {
     function mountEngineModule(container) {
       container.innerHTML = `
         <div class="stack" style="gap:16px">
+          <div class="panel" id="bridge-cache-policy-section">
+            <div class="panel-head">
+              <h3>${icon('hardDrive')}智能跨盘缓存策略</h3>
+              <span class="badge plain ok mono" data-bridge-free-badge hidden></span>
+            </div>
+            <div class="panel-body" data-bridge></div>
+          </div>
           <div class="panel" id="ai-model-config-section">
             <div class="panel-head"><h3>${icon('brain')}AI 模型配置</h3><span class="panel-sub" data-ai-status></span></div>
             <div class="panel-body" data-ai></div>
@@ -295,6 +309,180 @@ export default {
         </div>`;
 
       const $c = (s) => container.querySelector(s);
+
+      // 智能跨盘双模缓存策略本地编辑草稿
+      let bridgeDraft = { ...bridgeCfg };
+
+      function syncBridgeMetaNodes() {
+        const freeBadge = $c('[data-bridge-free-badge]');
+        if (freeBadge) {
+          if (bridgeDraft.freeDiskText) {
+            freeBadge.hidden = false;
+            freeBadge.textContent = `当前可用磁盘：${bridgeDraft.freeDiskText}`;
+          } else {
+            freeBadge.hidden = true;
+            freeBadge.textContent = '';
+          }
+        }
+        const freeInline = $c('[data-bridge-free-inline]');
+        if (freeInline) {
+          freeInline.textContent = bridgeDraft.freeDiskText
+            ? `当前可用磁盘：${bridgeDraft.freeDiskText}`
+            : '正在探测临时目录所在磁盘可用空间…';
+        }
+        const resolvedEl = $c('[data-bridge-resolved-dir]');
+        if (resolvedEl) {
+          resolvedEl.textContent = bridgeDraft.resolvedTempDir
+            ? `当前生效目录：${bridgeDraft.resolvedTempDir}（传完自动清空 0 残留）`
+            : '留空使用工坊默认临时目录（任务结束后自动彻底清空，0 残留）';
+        }
+      }
+
+      function renderBridgePolicy() {
+        const box = $c('[data-bridge]');
+        if (!box) return;
+        const mode = bridgeDraft.bridgeCacheMode;
+        const gb = bridgeDraft.bridgeDiskThresholdGb;
+        const isZero = mode === 'zero_disk';
+        const hasCustomDir = Boolean(String(bridgeDraft.bridgeTempDir || '').trim());
+
+        box.innerHTML = `
+          <form class="stack" data-bridge-form style="gap:14px" autocomplete="off">
+            <div class="bridge-mode-grid" role="radiogroup" aria-label="跨盘缓存模式">
+              ${BRIDGE_MODES.map((m) => `
+                <label class="bridge-mode-card ${mode === m.id ? 'active' : ''}" data-bridge-mode-card="${esc(m.id)}">
+                  <input type="radio" name="bridgeCacheMode" value="${esc(m.id)}" ${mode === m.id ? 'checked' : ''} />
+                  <div class="bmc-head">
+                    <span class="bmc-ico">${icon(m.icon, 'sm')}</span>
+                    <span class="bmc-name">${esc(m.name)}</span>
+                    <span class="bmc-tick">${icon('check', 'sm')}</span>
+                  </div>
+                  <div class="bmc-desc">${esc(m.desc)}</div>
+                </label>`).join('')}
+            </div>
+
+            <div class="bridge-threshold-box ${isZero ? 'is-dimmed' : ''}" data-bridge-threshold-box>
+              <div class="row between" style="gap:8px;flex-wrap:wrap">
+                <div class="row" style="gap:6px">
+                  <b class="small">整包暂存上限阈值（GB）</b>
+                  <span class="tiny muted">${isZero ? '当前为纯内存零落盘模式，阈值暂不触发' : '单任务总大小不超过该上限时走整包高速暂存 + 多盘独立全速并发'}</span>
+                </div>
+                <span class="bridge-disk-pill mono" data-bridge-free-inline></span>
+              </div>
+              <div class="bridge-threshold-row mt-s">
+                <div class="chips" role="group" aria-label="快捷阈值档位">
+                  ${BRIDGE_THRESHOLD_PRESETS.map((v) => `<button type="button" class="chip mono" data-bridge-preset="${v}" aria-pressed="${Number(gb) === v}">${v} GB</button>`).join('')}
+                </div>
+                <div class="bridge-gb-input-wrap">
+                  <input class="input mono" type="number" name="bridgeDiskThresholdGb" min="0.5" max="2000" step="0.5" value="${esc(String(gb))}" aria-label="自定义整包暂存上限（GB）" />
+                  <span class="bridge-gb-unit mono">GB</span>
+                </div>
+              </div>
+              <div class="tiny muted mt-s">允许范围 <span class="mono">0.5 ~ 2000 GB</span>（默认 <span class="mono">50 GB</span>）；执行前自动校验所在盘余量（需留足 2 GB 安全余量），空间不足自动无损降级至零落盘流式引擎。</div>
+            </div>
+
+            <div class="bridge-dir-box">
+              <label class="field">
+                <span>可选自定义缓存目录（传完自动清理 0 残留）</span>
+                <div class="input-group">
+                  <input class="input mono" name="bridgeTempDir" value="${esc(bridgeDraft.bridgeTempDir || '')}" placeholder="留空使用默认目录，例如 D:\\PanBridgeCache" />
+                  <button type="button" class="btn sm" data-eng="bridge-pick-dir">${icon('folder', 'sm')}浏览选择目录</button>
+                  ${hasCustomDir ? `<button type="button" class="btn sm ghost" data-eng="bridge-clear-dir">恢复默认</button>` : ''}
+                </div>
+                <span class="field-hint mono" data-bridge-resolved-dir></span>
+              </label>
+            </div>
+
+            <div class="row between" style="gap:8px;flex-wrap:wrap">
+              <div class="row" style="gap:8px">
+                <button type="submit" class="btn primary" data-bridge-save>${icon('check', 'sm')}保存跨盘缓存策略</button>
+                <button type="button" class="btn ghost sm" data-eng="bridge-reset">恢复推荐默认（50 GB）</button>
+              </div>
+              <span class="tiny muted">任务完成或异常终止均自动递归清理缓存目录</span>
+            </div>
+          </form>`;
+
+        syncBridgeMetaNodes();
+
+        const form = box.querySelector('[data-bridge-form]');
+        const gbInput = form.querySelector('input[name="bridgeDiskThresholdGb"]');
+        const dirInput = form.querySelector('input[name="bridgeTempDir"]');
+
+        const syncPresetActive = (val) => {
+          const num = Number(val);
+          form.querySelectorAll('[data-bridge-preset]').forEach((btn) => {
+            btn.setAttribute('aria-pressed', String(Number(btn.dataset.bridgePreset) === num));
+          });
+        };
+
+        form.addEventListener('change', (e) => {
+          if (e.target.name === 'bridgeCacheMode') {
+            bridgeDraft.bridgeCacheMode = e.target.value;
+            form.querySelectorAll('[data-bridge-mode-card]').forEach((card) => {
+              card.classList.toggle('active', card.dataset.bridgeModeCard === bridgeDraft.bridgeCacheMode);
+            });
+            const thBox = form.querySelector('[data-bridge-threshold-box]');
+            if (thBox) thBox.classList.toggle('is-dimmed', bridgeDraft.bridgeCacheMode === 'zero_disk');
+            const subHint = thBox?.querySelector('.tiny.muted');
+            if (subHint) {
+              subHint.textContent = bridgeDraft.bridgeCacheMode === 'zero_disk'
+                ? '当前为纯内存零落盘模式，阈值暂不触发'
+                : '单任务总大小不超过该上限时走整包高速暂存 + 多盘独立全速并发';
+            }
+          }
+        });
+
+        form.addEventListener('input', (e) => {
+          if (e.target === gbInput) {
+            const v = Number(gbInput.value);
+            if (Number.isFinite(v)) bridgeDraft.bridgeDiskThresholdGb = v;
+            syncPresetActive(v);
+          } else if (e.target === dirInput) {
+            bridgeDraft.bridgeTempDir = dirInput.value;
+          }
+        });
+
+        form.addEventListener('click', (e) => {
+          const presetBtn = e.target.closest('[data-bridge-preset]');
+          if (presetBtn) {
+            const val = Number(presetBtn.dataset.bridgePreset);
+            if (Number.isFinite(val)) {
+              bridgeDraft.bridgeDiskThresholdGb = val;
+              if (gbInput) gbInput.value = String(val);
+              syncPresetActive(val);
+            }
+          }
+        });
+
+        form.addEventListener('submit', (e) => {
+          e.preventDefault();
+          const rawGb = Number(gbInput?.value ?? bridgeDraft.bridgeDiskThresholdGb);
+          if (!Number.isFinite(rawGb) || rawGb < 0.5 || rawGb > 2000) {
+            toast('上限阈值超出范围', '请输入 0.5 ~ 2000 GB 之间的数值', 'warn', 3200);
+            gbInput && gbInput.focus();
+            return;
+          }
+          const payload = {
+            bridgeCacheMode: bridgeDraft.bridgeCacheMode,
+            bridgeDiskThresholdGb: Math.round(rawGb * 10) / 10,
+            bridgeTempDir: String(dirInput?.value ?? bridgeDraft.bridgeTempDir ?? '').trim(),
+          };
+          busy(form.querySelector('[data-bridge-save]'), async () => {
+            try {
+              const saved = await bridgeSettingsApi.put(payload);
+              bridgeCfg = normalizeBridgeSettings(saved || payload);
+              bridgeDraft = { ...bridgeCfg };
+              state.bridgeSettings = bridgeCfg;
+              ctx.bus.emit('bridge:settings', bridgeCfg);
+              renderBridgePolicy();
+              renderGrid();
+              toast('智能跨盘缓存策略已保存', formatBridgeStrategyText(bridgeCfg), 'ok', 3000);
+            } catch (err) {
+              toastError(err, '保存跨盘缓存策略失败');
+            }
+          });
+        });
+      }
 
       // 三套 AI 模型预设独立分槽草稿（切来切去永不丢 BYOK / 禾杨 AI 已填内容，且 availableModels/connected 严格按槽隔离）
       const normModelList = (raw) => {
@@ -554,7 +742,27 @@ export default {
         const b = e.target.closest('[data-eng], [data-act]');
         if (!b) return;
         const act = b.dataset.eng || b.dataset.act;
-        if (act === 'sources') {
+        if (act === 'bridge-pick-dir') {
+          openFsPicker({
+            mode: 'dirs',
+            multiple: false,
+            initialPath: bridgeDraft.bridgeTempDir || bridgeDraft.resolvedTempDir || '',
+            title: '选择跨盘高速暂存缓存目录',
+            onConfirm: (list) => {
+              if (!list || !list.length) return;
+              bridgeDraft.bridgeTempDir = String(list[0] || '').trim();
+              renderBridgePolicy();
+              toast('已填入缓存目录', '点击「保存跨盘缓存策略」即可生效并刷新该盘余量', 'info', 2600);
+            },
+          });
+        } else if (act === 'bridge-clear-dir') {
+          bridgeDraft.bridgeTempDir = '';
+          renderBridgePolicy();
+        } else if (act === 'bridge-reset') {
+          bridgeDraft = { ...bridgeDraft, bridgeCacheMode: 'smart', bridgeDiskThresholdGb: 50, bridgeTempDir: '' };
+          renderBridgePolicy();
+          toast('已恢复推荐草稿（智能双模 · 50 GB）', '点击「保存跨盘缓存策略」立即生效', 'info', 2400);
+        } else if (act === 'sources') {
           openSourcesModal({ onChange: renderSources });
         } else if (act === 'src-edit') {
           openSourcesModal({ editId: b.dataset.id, onChange: renderSources });
@@ -675,9 +883,17 @@ export default {
       container.addEventListener('click', onClick);
       container.addEventListener('change', onChange);
 
+      renderBridgePolicy();
       renderAi();
       renderPrefs();
       renderSources();
+      bridgeSettingsApi.get().then((r) => {
+        bridgeCfg = normalizeBridgeSettings(r);
+        bridgeDraft = { ...bridgeCfg };
+        state.bridgeSettings = bridgeCfg;
+        renderBridgePolicy();
+        renderGrid();
+      }).catch(() => {});
       get('/agent/config').then((r) => {
         agentCfg = (r && r.config) || r;
         state.agentConfig = agentCfg;
@@ -835,10 +1051,25 @@ export default {
       renderGrid();
     }
 
-    function openDrawer(modId) {
+    function openDrawer(modId, opts = {}) {
       const targetMod = SETTING_MODULES.find((m) => m.id === modId) || SETTING_MODULES[0];
+      const focusTargetSection = () => {
+        const sid = opts && opts.sectionId ? String(opts.sectionId) : '';
+        if (!sid || !drawerHost) return;
+        requestAnimationFrame(() => {
+          const target = drawerHost && drawerHost.querySelector(`#${CSS.escape(sid)}`);
+          if (!target) return;
+          target.scrollIntoView({ behavior: 'smooth', block: 'start' });
+          clearTimeout(target._flashTimer);
+          target.classList.remove('focus-flash');
+          void target.offsetWidth;
+          target.classList.add('focus-flash');
+          target._flashTimer = setTimeout(() => target.classList.remove('focus-flash'), 2150);
+        });
+      };
       if (drawerHost) {
         mountDrawerModule(targetMod.id);
+        focusTargetSection();
         return;
       }
       // 清除可能尚未结束退场动画的旧抽屉节点，确保 DOM 中永远只有单一活动抽屉
@@ -894,6 +1125,7 @@ export default {
         requestAnimationFrame(() => {
           wrap.classList.add('open');
           drawerOpenAnim = false;
+          focusTargetSection();
         });
       }
     }
@@ -903,6 +1135,7 @@ export default {
        ================================================================= */
     async function loadSummaries() {
       await Promise.allSettled([
+        bridgeSettingsApi.get().then((r) => { bridgeCfg = normalizeBridgeSettings(r); state.bridgeSettings = bridgeCfg; }),
         get('/agent/config').then((r) => { agentCfg = (r && r.config) || r; state.agentConfig = agentCfg; }),
         get('/sources').then((r) => { sourcesList = asList(r, 'sources'); }),
         get('/preferences').then((p) => { prefs = (p && (p.preferences || p)) || {}; state.prefs = prefs; }),
@@ -947,6 +1180,7 @@ export default {
     const offBk = ctx.bus.on('brandkit', renderGrid);
     const offPt = ctx.bus.on('pushTargets', (list) => { pushTargetsList = list; renderGrid(); });
     const offAgent = ctx.bus.on('agent:config', (cfg) => { agentCfg = cfg; renderGrid(); });
+    const offBridge = ctx.bus.on('bridge:settings', (cfg) => { bridgeCfg = normalizeBridgeSettings(cfg); renderGrid(); });
 
     renderGrid();
     loadSummaries();
@@ -963,6 +1197,7 @@ export default {
         offBk();
         offPt();
         offAgent();
+        offBridge();
       },
     };
   },

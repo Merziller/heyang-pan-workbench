@@ -1,6 +1,6 @@
 /**
- * 禾杨云盘工坊 · 聚合搜索源管理（Pan-Relay / 个人资源站小白向导 / Telegram 公开频道 / PanSou / 自定义 REST / 本地清单）
- * 源地址与个人会员凭据全部由用户自行配置并仅存本机 AES-256-GCM 加密，工坊不内置任何第三方搜盘站地址。
+ * 禾杨云盘工坊 · 聚合搜索源管理（禾杨聚合 / PanSou JSON · 个人资源站小白向导 · Telegram 公开频道 · Pan-Relay · 自定义 REST · 本地清单）
+ * 默认内置禾杨智绘官方聚合搜盘源（so.heyangai.com）开箱即用；个人资源站与会员凭据仅存本机 AES-256-GCM 加密。
  */
 import { get, post, patch, del, asList } from './api.js';
 import { icon } from './icons.js';
@@ -9,13 +9,90 @@ import { fmtRel, pick } from './domain.js';
 import { state } from './store.js';
 
 export const SOURCE_TYPES = [
-  { id: 'pan_relay', name: 'Pan-Relay 聚合', short: 'Pan-Relay', tag: '推荐', desc: '兼容 Pan-Relay /api/v1/search 与流式接口，自动网页表单回退', placeholder: 'http://127.0.0.1:8888' },
-  { id: 'custom_html', name: '个人资源站 / 会员站（小白免写规则）', short: '个人资源站', tag: '零代码', desc: '自动识别网页编码与网盘链 · 零代码', placeholder: 'https://你的资源站/search?q=Python' },
-  { id: 'telegram_channels', name: 'Telegram 公开频道（免 Token）', short: 'TG 公开频道', tag: '免 Token', desc: '免 Bot Token 纯 HTTP 抓取 t.me/s 公开频道消息，自动提取 12+ 网盘链与合规过滤', placeholder: 'https://t.me' },
-  { id: 'pansou_json', name: 'PanSou JSON', short: 'PanSou', tag: '', desc: '兼容 PanSou 风格 JSON 搜索接口', placeholder: 'http://127.0.0.1:8080' },
-  { id: 'custom_json', name: '自定义 REST', short: '自定义 REST', tag: '', desc: '任意 JSON 接口，按点路径提取标题 / 链接 / 提取码', placeholder: 'https://你的搜索服务/api/search' },
-  { id: 'local_manifest', name: '本地清单', short: '本地清单', tag: '', desc: '检索本机 JSON 清单文件（离线资料目录）', placeholder: 'D:\\资料清单\\manifest.json' },
+  {
+    id: 'pansou_json',
+    name: '禾杨聚合 / PanSou JSON',
+    short: '禾杨聚合',
+    tag: '推荐',
+    tagCls: 'rec-primary plain',
+    desc: '兼容禾杨智绘官方聚合站 (so.heyangai.com) 及标准 PanSou JSON 搜盘接口，免配置开箱即用',
+    placeholder: 'https://so.heyangai.com',
+    namePlaceholder: '例如：禾杨智绘 · 聚合搜盘 / 自建 PanSou',
+    defaultPriority: 2,
+    priorityHint: '推荐填 1~5（高优先级将在聚合搜盘时优先并发检索）',
+  },
+  {
+    id: 'custom_html',
+    name: '个人资源站 / 会员站（小白免写规则）',
+    short: '个人资源站',
+    tag: '零代码',
+    tagCls: 'ok plain',
+    desc: '自动识别网页编码与网盘链 · 零代码',
+    placeholder: 'https://你的资源站/search?q=Python',
+    namePlaceholder: '例如：我的个人资源站 / 会员课件站',
+    defaultPriority: 10,
+    priorityHint: '数值越小越优先参与聚合检索',
+  },
+  {
+    id: 'telegram_channels',
+    name: 'Telegram 公开频道（免 Token）',
+    short: 'TG 公开频道',
+    tag: '免 Token',
+    tagCls: 'accent plain',
+    desc: '免 Bot Token 纯 HTTP 抓取 t.me/s 公开频道消息，自动提取 12+ 网盘链与合规过滤',
+    placeholder: 'https://t.me',
+    namePlaceholder: '例如：Telegram 公开频道聚合',
+    defaultPriority: 10,
+    priorityHint: '数值越小越优先参与聚合检索',
+  },
+  {
+    id: 'pan_relay',
+    name: 'Pan-Relay 聚合',
+    short: 'Pan-Relay',
+    tag: 'SSE 流式',
+    tagCls: 'muted plain',
+    desc: '兼容 Pan-Relay /api/v1/search 与流式接口，自动网页表单回退',
+    placeholder: 'http://127.0.0.1:8888',
+    namePlaceholder: '例如：自建 Pan-Relay 聚合站',
+    defaultPriority: 10,
+    priorityHint: '数值越小越优先参与聚合检索',
+  },
+  {
+    id: 'custom_json',
+    name: '自定义 REST',
+    short: '自定义 REST',
+    tag: '',
+    tagCls: 'muted plain',
+    desc: '任意 JSON 接口，按点路径提取标题 / 链接 / 提取码',
+    placeholder: 'https://你的搜索服务/api/search',
+    namePlaceholder: '例如：我的内部 REST 检索接口',
+    defaultPriority: 10,
+    priorityHint: '数值越小越优先参与聚合检索',
+  },
+  {
+    id: 'local_manifest',
+    name: '本地清单',
+    short: '本地清单',
+    tag: '',
+    tagCls: 'muted plain',
+    desc: '检索本机 JSON 清单文件（离线资料目录）',
+    placeholder: 'D:\\资料清单\\manifest.json',
+    namePlaceholder: '例如：本机离线课件目录清单',
+    defaultPriority: 10,
+    priorityHint: '数值越小越优先参与聚合检索',
+  },
 ];
+
+/** 识别「禾杨智绘 · 聚合搜盘」官方推荐默认源 */
+export function isOfficialHeyangSource(s) {
+  if (!s || typeof s !== 'object') return false;
+  if (s.isOfficialDefault === true) return true;
+  const id = String(s.id || '').trim().toLowerCase();
+  if (id === 'src_heyang_official_hub') return true;
+  const rawUrl = String(s.baseUrl || s.config?.siteUrl || '').trim().toLowerCase();
+  if (/^https?:\/\/so\.heyangai\.com(\/|:|\?|#|$)/i.test(rawUrl)) return true;
+  return false;
+}
 
 /** 清洗并去重 Telegram 频道清单（支持 @xxx、https://t.me/xxx、https://t.me/s/xxx 混排） */
 export function parseTelegramChannels(raw) {
@@ -60,11 +137,24 @@ function statusBadge(s) {
 
 export function sourceRows(list) {
   if (!list.length) {
-    return `<div class="empty">${icon('globe')}<div class="empty-title">还没有配置搜索源</div><div class="empty-desc">添加你自建或已授权使用的 Pan-Relay、个人资源站 / 会员站、Telegram 公开频道、PanSou、自定义 REST 接口或本地清单，工坊会并发聚合检索并自动执行商用合规过滤。</div></div>`;
+    return `<div class="empty">${icon('globe')}<div class="empty-title">还没有配置搜索源</div><div class="empty-desc">添加禾杨智绘聚合站（so.heyangai.com）、自建 PanSou / Pan-Relay、个人资源站 / 会员站、Telegram 公开频道、自定义 REST 接口或本地清单，工坊会并发聚合检索并自动执行商用合规过滤。</div></div>`;
   }
-  return `<div class="list">${list.map((s) => {
+  const sorted = list
+    .map((item, idx) => ({ item, idx }))
+    .sort((a, b) => {
+      const pa = Number.isFinite(Number(a.item?.priority)) ? Number(a.item.priority) : 10;
+      const pb = Number.isFinite(Number(b.item?.priority)) ? Number(b.item.priority) : 10;
+      if (pa !== pb) return pa - pb;
+      const oa = isOfficialHeyangSource(a.item) ? 0 : 1;
+      const ob = isOfficialHeyangSource(b.item) ? 0 : 1;
+      if (oa !== ob) return oa - ob;
+      return a.idx - b.idx;
+    })
+    .map((x) => x.item);
+  return `<div class="list">${sorted.map((s) => {
     const chList = Array.isArray(s.channels) ? s.channels : Array.isArray(s.config?.channels) ? s.config.channels : [];
     const isHtml = s.type === 'custom_html';
+    const isOfficial = isOfficialHeyangSource(s);
     const hasCookie = Boolean(s.hasCookie || s.config?.hasCookie);
     const cookieHint = String(s.cookieHint || s.config?.cookieHint || '');
     const subUrl = s.type === 'telegram_channels'
@@ -73,11 +163,12 @@ export function sourceRows(list) {
         ? (s.config?.searchUrlTemplate || s.config?.siteUrl || s.baseUrl || '')
         : (s.baseUrl || '');
     return `
-    <div class="list-row" data-id="${esc(s.id)}">
-      <div class="file-ico">${icon(s.type === 'local_manifest' ? 'doc' : s.type === 'telegram_channels' ? 'telegram' : 'globe')}</div>
+    <div class="list-row ${isOfficial ? 'is-official-src' : ''}" data-id="${esc(s.id)}">
+      <div class="file-ico ${isOfficial ? 'is-official' : ''}">${icon(s.type === 'local_manifest' ? 'doc' : s.type === 'telegram_channels' ? 'telegram' : isOfficial ? 'sparkle' : 'globe')}</div>
       <div style="min-width:0">
         <div class="row" style="gap:6px;flex-wrap:wrap">
           <span class="row-title">${esc(s.name)}</span>
+          ${isOfficial ? `<span class="badge official plain" title="禾杨智绘官方默认聚合搜盘源，开箱即用；你可随时停用、编辑或删除">${icon('sparkle', 'sm')}官方推荐</span>` : ''}
           ${isHtml ? badge('个人资源站', 'accent plain') : ''}
           ${hasCookie ? `<span class="badge ok plain" title="${esc(cookieHint ? `本机 AES-256-GCM 加密凭据 (${cookieHint})` : '已保存本机加密登录态')}">${icon('shield', 'sm')}已含本机登录态</span>` : ''}
         </div>
@@ -102,6 +193,7 @@ export function sourceRows(list) {
 }
 
 function sourceForm() {
+  const def = SOURCE_TYPES[0];
   return `
     <form class="stack" data-form="src" autocomplete="off">
       <input type="hidden" name="editId" value="" />
@@ -109,23 +201,23 @@ function sourceForm() {
         <span>选择搜索源类型</span>
         <div class="src-type-grid" data-src-type-cards role="radiogroup" aria-label="搜索源类型">
           ${SOURCE_TYPES.map((t, idx) => `
-            <button type="button" class="src-type-card ${idx === 0 ? 'active' : ''}" data-pick-src-type="${esc(t.id)}" aria-pressed="${idx === 0}">
+            <button type="button" class="src-type-card ${idx === 0 ? 'active is-recommended' : ''}" data-pick-src-type="${esc(t.id)}" aria-pressed="${idx === 0}">
               <div class="row between" style="gap:6px;width:100%">
                 <span class="src-type-name">${esc(t.name)}</span>
-                ${t.tag ? badge(t.tag, t.id === 'custom_html' ? 'ok plain' : 'accent plain') : ''}
+                ${t.tag ? badge(t.tag, t.tagCls || 'accent plain') : ''}
               </div>
               <span class="src-type-desc">${esc(t.desc)}</span>
             </button>`).join('')}
         </div>
-        <select class="select" name="type" hidden aria-hidden="true">${SOURCE_TYPES.map((t) => `<option value="${t.id}">${esc(t.name)}</option>`).join('')}</select>
+        <select class="select" name="type" hidden aria-hidden="true">${SOURCE_TYPES.map((t, idx) => `<option value="${t.id}" ${idx === 0 ? 'selected' : ''}>${esc(t.name)}</option>`).join('')}</select>
       </div>
 
       <div class="grid grid-2">
-        <label class="field"><span>源名称</span><input class="input" name="name" placeholder="例如：我的个人资源站 / 自建 Pan-Relay" required /></label>
-        <label class="field"><span>优先级（越小越先）</span><input class="input" name="priority" type="number" min="1" max="99" value="10" /></label>
+        <label class="field"><span>源名称</span><input class="input" name="name" placeholder="${esc(def.namePlaceholder)}" required /></label>
+        <label class="field"><span>优先级（越小越先）</span><input class="input" name="priority" type="number" min="1" max="99" value="${esc(def.defaultPriority ?? 10)}" /><span class="field-hint" data-priority-hint>${esc(def.priorityHint || '数值越小越优先参与聚合检索')}</span></label>
       </div>
 
-      <label class="field" data-baseurl-field><span>接口地址 / 清单路径</span><input class="input mono" name="baseUrl" placeholder="${esc(SOURCE_TYPES[0].placeholder)}" required /><span class="field-hint" data-type-desc>${esc(SOURCE_TYPES[0].desc)}</span></label>
+      <label class="field" data-baseurl-field><span>接口地址 / 清单路径</span><input class="input mono" name="baseUrl" placeholder="${esc(def.placeholder)}" required /><span class="field-hint" data-type-desc>${esc(def.desc)}</span></label>
 
       <!-- 小白 2 步「个人资源站 / 会员站」接入向导（custom_html） -->
       <div class="stack html-source-box" data-html-box hidden>
@@ -263,7 +355,7 @@ export function openSourcesModal({ onChange, editId = '' } = {}) {
     icon: 'globe',
     wide: true,
     body: `
-      <div class="notice">${icon('shield')}<div>工坊<b>不内置任何第三方搜盘站地址</b>。请仅接入你自建、自有或已获授权的检索服务与个人资源站；所有结果都会经过商用合规守门员过滤（涉黄 / 低俗 / 明确侵权内容自动拦截并计数）。</div></div>
+      <div class="notice">${icon('shield')}<div>默认预置<b>禾杨智绘 · 聚合搜盘（so.heyangai.com）</b>官方推荐源开箱即用，可随时停用、编辑或删除；工坊不内置任何第三方灰产源。所有检索结果均自动经过商用合规守门员过滤（涉黄 / 低俗 / 明确侵权内容自动拦截并计数）。</div></div>
       <div class="panel mt"><div class="panel-head"><h3>${icon('list')}已配置的搜索源</h3><div class="panel-actions"><button type="button" class="btn xs ghost" data-act="src-reload">${icon('refresh', 'sm')}刷新</button></div></div><div class="panel-body flush" data-src-list><div class="empty"><span class="spinner"></span></div></div></div>
       <div class="panel mt" data-src-form-panel><div class="panel-head"><h3 data-form-heading>${icon('plus')}添加搜索源</h3></div><div class="panel-body">${sourceForm()}</div></div>`,
     onClose: () => {
@@ -291,7 +383,14 @@ export function openSourcesModal({ onChange, editId = '' } = {}) {
       const siteLoginSlotEl = form.querySelector('[data-site-login-slot]');
       const baseUrlField = form.querySelector('[data-baseurl-field]');
       const baseUrlInput = form.querySelector('[name=baseUrl]');
+      const nameInput = form.querySelector('[name=name]');
+      const priorityInput = form.querySelector('[name=priority]');
+      const priorityHintEl = form.querySelector('[data-priority-hint]');
       const apiKeyField = form.querySelector('[data-apikey-field]');
+      let priorityTouched = false;
+      if (priorityInput) {
+        priorityInput.addEventListener('input', () => { priorityTouched = true; });
+      }
 
       let htmlState = {
         detected: null, // { title, charset, queryEncoding, searchUrlTemplate, siteUrl, sampleCount, needsLoginHint, message }
@@ -465,9 +564,15 @@ export function openSourcesModal({ onChange, editId = '' } = {}) {
         const t = SOURCE_TYPES.find((x) => x.id === typeSel.value) || SOURCE_TYPES[0];
         const isTg = t.id === 'telegram_channels';
         const isHtml = t.id === 'custom_html';
+        const isEditing = Boolean(form.querySelector('[name=editId]')?.value);
         syncTypeCards();
         baseUrlInput.placeholder = t.placeholder;
         baseUrlInput.required = !isTg && !isHtml;
+        if (nameInput && t.namePlaceholder) nameInput.placeholder = t.namePlaceholder;
+        if (priorityHintEl) priorityHintEl.textContent = t.priorityHint || '数值越小越优先参与聚合检索';
+        if (!isEditing && !priorityTouched && priorityInput && t.defaultPriority !== undefined) {
+          priorityInput.value = String(t.defaultPriority);
+        }
         if (baseUrlField) baseUrlField.hidden = isTg || isHtml;
         if (tgBox) tgBox.hidden = !isTg;
         if (htmlBox) htmlBox.hidden = !isHtml;
@@ -505,6 +610,8 @@ export function openSourcesModal({ onChange, editId = '' } = {}) {
       const resetEdit = () => {
         form.reset();
         form.querySelector('[name=editId]').value = '';
+        typeSel.value = SOURCE_TYPES[0].id;
+        priorityTouched = false;
         resetHtmlState();
         headingEl.innerHTML = `${icon('plus')}添加搜索源`;
         submitBtn.innerHTML = `${icon('plus', 'sm')}<span>添加搜索源</span>`;
@@ -517,9 +624,10 @@ export function openSourcesModal({ onChange, editId = '' } = {}) {
         const s = sourcesCache.find((x) => String(x.id) === String(id));
         if (!s) return;
         resetHtmlState();
+        priorityTouched = true;
         form.querySelector('[name=editId]').value = String(s.id);
         form.querySelector('[name=name]').value = s.name || '';
-        typeSel.value = s.type || 'pan_relay';
+        typeSel.value = s.type || 'pansou_json';
         baseUrlInput.value = s.baseUrl || '';
         form.querySelector('[name=apiKey]').value = '';
         form.querySelector('[name=priority]').value = String(s.priority ?? 10);

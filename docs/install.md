@@ -1,4 +1,4 @@
-# 多宿主接入与四形态部署完整指南 — 禾杨云盘工坊 (`v1.1.0`)
+# 多宿主接入与四形态部署完整指南 — 禾杨云盘工坊 (`v1.1.1`)
 
 > **出品方**：绍兴市柯桥区禾杨智绘软件开发工作室（禾杨智绘） & Merziller（子墨）  
 > **联系方式**：微信 `Merziller` | QQ `1411574209` | 邮箱 `k26789228@gmail.com`  
@@ -12,11 +12,11 @@
 
 ## 一、环境准备（零依赖秒启）
 
-- **必选**：Node.js `>= 22.13.0`（内置 `node:sqlite` 与原生 `fetch`，**无需 `npm install`**）。
-- **可选增强**：
-  - `ffmpeg` / `ffprobe`（加入系统 `PATH` 即可解锁多集视频无损 `+faststart` 合并与兼容转码）；
-  - `rclone`（加入系统 `PATH` 并配置 Google Drive remote 即可解锁大空间冷备）；
-  - 本机免费 Magpie (`http://127.0.0.1:3425/v1`) 或任意 OpenAI 兼容模型（用于 AI Agent 驾驶舱）。
+- **必选**：Node.js `>= 22.13.0`（内置 `node:sqlite` 与原生 `fetch`，**无需 `npm install`**；若使用 Windows 全内置免安装绿色版则已硬内置 `runtime/node/node.exe`、`bin/ffmpeg.exe`、`bin/ffprobe.exe`、`bin/rclone.exe`，零环境双击即开）。
+- **自动依赖自举（推荐小白一键补齐）**：
+  - 运行 `npm run setup-deps`（或 `node ./scripts/bootstrap-deps.mjs --install`），自动探测并从官方可靠镜像源下载便携版 `ffmpeg` / `ffprobe` / `rclone` 解压至本地 `bin/` 目录并记录路径配置；
+  - 也可仅运行 `node ./scripts/bootstrap-deps.mjs --check` 查看当前环境状态；
+  - 本机免费 Magpie (`http://127.0.0.1:3425/v1`) 或任意 OpenAI 兼容模型（用于内置 38 工具 AI Agent 驾驶舱）。
 
 克隆并运行环境体检：
 ```bash
@@ -33,11 +33,11 @@ node ./bin/heyang-pan-cli.mjs doctor
 
 通过 DSH 插件市场或命令行一键安装：
 ```bash
-dsh plugin --profile desktop add github:Merziller/heyang-pan-workbench
+dsh plugin --profile web add https://github.com/Merziller/heyang-pan-workbench/releases/download/v1.1.1/heyang-pan-workbench-1.1.1.tgz
 ```
 安装完成后：
 - 左侧插件栏自动出现「**禾杨云盘工坊**」图标（基于 `package.json` `exports["./client"]` 加载 `hosts/dsh/client.js`），点击即可全屏无缝展开完整三皮肤工作台（走 `ctx.webServer.register({ kind: 'prefix', path: '/api/pan-workbench' })` 并向下兼容 `connection.fetch`）；
-- 对话流内自动注册 **14 个 Cordis 工具**（全部满足 `output: { schema, render }` 契约），并以精美卡片渲染结果；
+- 对话流内自动注册 **28 个 Cordis 工具**（全部满足 `output: { schema, render }` 契约，含旗舰 `pan_auto_monetize_pipeline`），并以精美卡片渲染结果；
 - 当安装在 `node_modules` 内时，SQLite 数据库与 AES-256-GCM 加密保险箱自动持久化至 `~/.heyang-pan-workbench/data`，升级插件不丢数据。
 
 ### 2. Antigravity (AGY) — SEP-1865 MCP Apps 原生插件（壳 2）
@@ -71,7 +71,7 @@ dsh plugin --profile desktop add github:Merziller/heyang-pan-workbench
   ```bash
   claude mcp add heyang-pan-workbench -- node "/path/to/heyang-pan-workbench/bin/heyang-pan-mcp.mjs"
   ```
-- **Claude Desktop**：在 `claude_desktop_config.json` 中添加上述 `mcpServers` 配置即可启用 23 个云盘工具。
+- **Claude Desktop**：在 `claude_desktop_config.json` 中添加上述 `mcpServers` 配置即可启用 35 个严格 Schema 云盘工具（含 `auto_monetize_pipeline`）。
 
 ### 4. OpenAI Codex CLI & ChatGPT 客户端（壳 3）
 

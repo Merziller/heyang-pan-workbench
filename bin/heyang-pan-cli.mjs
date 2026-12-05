@@ -21,17 +21,23 @@ import { fileURLToPath } from 'node:url'
 import { startMcpHttpServer, startMcpStdioServer } from '../hosts/mcp/server.mjs'
 import { runReleaseGuard } from '../scripts/release-guard.mjs'
 import {
+  applyBundledBinaryEnv,
+  detectDependencies,
+  installDependencies,
+} from '../scripts/bootstrap-deps.mjs'
+import {
   REPO_ROOT,
   ensureLocalDaemonRunning,
   openUrlInBrowser,
   probeWorkbenchHealth,
   resolveDefaultDataDir,
+  resolveNodeExecPath,
 } from '../scripts/start-local.mjs'
 
 const __filename = fileURLToPath(import.meta.url)
 
 function printHelp() {
-  process.stdout.write(`禾杨云盘工坊 (Heyang CloudDrive Studio) CLI v1.1.0
+  process.stdout.write(`禾杨云盘工坊 (Heyang CloudDrive Studio) CLI v1.1.1
 Copyright (c) 2026 绍兴市柯桥区禾杨智绘软件开发工作室（禾杨智绘） & Merziller（子墨）
 
 用法：
@@ -40,6 +46,7 @@ Copyright (c) 2026 绍兴市柯桥区禾杨智绘软件开发工作室（禾杨�
 命令：
   studio [--open] [--port 43120] [--fg]   启动可视化工作台（默认 Windows 零黑窗后台守护）
   doctor [--json]                         全项环境体检（Node/SQLite/FFmpeg/rclone/服务/Magpie）
+  setup-deps [--check|--install] [--json] 自动探测或一键安装便携版 FFmpeg / rclone 至本地 bin/
   mcp    [--http] [--mcp-port 43121]      启动 MCP Server（默认 Stdio，可选 Streamable HTTP）
   setup  <dsh|agy|claude|codex|chatgpt|workbuddy> [--json]  输出指定智能体客户端的零错误安装配置
   search <关键词> [--provider ...]        调用本机工坊通道 1 聚合搜盘（云端直转存零占盘）
@@ -82,13 +89,10 @@ async function probeUrl(url, timeoutMs = 1500) {
 
 async function cmdDoctor(args) {
   const asJson = args.includes('--json')
+  applyBundledBinaryEnv({ rootDir: REPO_ROOT })
   const port = Number(process.env.PORT || 43120)
   const host = process.env.HOST || '127.0.0.1'
   const baseUrl = `http://${host === '0.0.0.0' ? '127.0.0.1' : host}:${port}`
-
-  const nodeMajor = Number(process.versions.node.split('.')[0])
-  const nodeMinor = Number(process.versions.node.split('.')[1])
-  const nodeOk = nodeMajor > 22 || (nodeMajor === 22 && nodeMinor >= 13)
 
   let sqliteOk = false
   try {
@@ -98,15 +102,19 @@ async function cmdDoctor(args) {
     sqliteOk = false
   }
 
-  const ffmpeg = probeBinary('ffmpeg', ['-version'])
-  const ffprobe = probeBinary('ffprobe', ['-version'])
-  const rclone = probeBinary('rclone', ['version'])
-  const workbench = await probeWorkbenchHealth(baseUrl, 1500)
-  const magpie = await probeUrl('http://127.0.0.1:3425/v1/models', 1500)
+  const [deps, workbench, magpie] = await Promise.all([
+    detectDependencies({ rootDir: REPO_ROOT }),
+    probeWorkbenchHealth(baseUrl, 1500),
+    probeUrl('http://127.0.0.1:3425/v1/models', 1500),
+  ])
+  const nodeOk = deps.node.ok
+  const ffmpeg = deps.ffmpeg
+  const ffprobe = deps.ffprobe
+  const rclone = deps.rclone
 
   const report = {
     ok: nodeOk && sqliteOk,
-    node: { version: process.versions.node, required: '>=22.13.0', ok: nodeOk },
+    node: deps.node,
     sqlite: { builtin: sqliteOk },
     tools: { ffmpeg, ffprobe, rclone },
     services: {
@@ -127,13 +135,31 @@ async function cmdDoctor(args) {
 
   const mark = (ok) => (ok ? '[OK]' : '[--]')
   process.stdout.write('=== 禾杨云盘工坊 · 环境体检 (Doctor) ===\n')
-  process.stdout.write(`${mark(nodeOk)} Node.js: v${process.versions.node} (要求 >= 22.13)\n`)
+  process.stdout.write(`${mark(nodeOk)} Node.js: v${process.versions.node} (${deps.node.bundled ? '随包内置' : '系统'}，要求 >= 22.13)\n`)
   process.stdout.write(`${mark(sqliteOk)} 原生 node:sqlite: ${sqliteOk ? '可用' : '不可用'}\n`)
-  process.stdout.write(`${mark(ffmpeg.installed)} FFmpeg: ${ffmpeg.installed ? ffmpeg.version : '未检测到（仅影响视频合并功能）'}\n`)
-  process.stdout.write(`${mark(ffprobe.installed)} FFprobe: ${ffprobe.installed ? ffprobe.version : '未检测到'}\n`)
-  process.stdout.write(`${mark(rclone.installed)} rclone: ${rclone.installed ? rclone.version : '未检测到（仅影响 Google Drive 大空间冷备）'}\n`)
+  process.stdout.write(`${mark(ffmpeg.installed)} FFmpeg: ${ffmpeg.installed ? `${ffmpeg.version} [${ffmpeg.source}]` : '未检测到（可运行 npm run setup-deps 自动补齐）'}\n`)
+  process.stdout.write(`${mark(ffprobe.installed)} FFprobe: ${ffprobe.installed ? `${ffprobe.version} [${ffprobe.source}]` : '未检测到'}\n`)
+  process.stdout.write(`${mark(rclone.installed)} rclone: ${rclone.installed ? `${rclone.version} [${rclone.source}]` : '未检测到（可运行 npm run setup-deps 自动补齐；Google Drive 亦支持免装 OAuth 2.0）'}\n`)
   process.stdout.write(`${mark(workbench.alive)} 工作台服务 (${baseUrl}): ${workbench.alive ? '运行中' : '未启动（可执行 heyang-pan studio --open）'}\n`)
   process.stdout.write(`${mark(magpie.reachable)} 本机免费 Magpie (:3425): ${magpie.reachable ? '在线' : '未运行（可在设置页切换其他模型）'}\n`)
+}
+
+async function cmdSetupDeps(args) {
+  const asJson = args.includes('--json')
+  const doInstall = args.includes('--install') || !args.includes('--check')
+  const force = args.includes('--force')
+  const silent = args.includes('--silent') || asJson
+  if (doInstall) {
+    const res = await installDependencies({ rootDir: REPO_ROOT, force, silent })
+    if (asJson) process.stdout.write(`${JSON.stringify(res, null, 2)}\n`)
+    process.exit(res.ok ? 0 : 1)
+  }
+  const status = await detectDependencies({ rootDir: REPO_ROOT })
+  if (asJson) {
+    process.stdout.write(`${JSON.stringify(status, null, 2)}\n`)
+  } else {
+    process.stdout.write(`FFmpeg: ${status.ffmpeg.installed ? status.ffmpeg.binary : '未安装'} | rclone: ${status.rclone.installed ? status.rclone.binary : '未安装'}\n`)
+  }
 }
 
 async function cmdStudio(args) {
@@ -157,7 +183,7 @@ async function cmdStudio(args) {
 
   if (foreground) {
     const child = spawn(
-      process.execPath,
+      resolveNodeExecPath(),
       [scriptFile, '--foreground', '--host', host, '--port', String(port), ...(open ? ['--open'] : [])],
       { cwd: REPO_ROOT, stdio: 'inherit' },
     )
@@ -356,8 +382,8 @@ function cmdSetup(args) {
   const configs = {
     dsh: {
       client: 'DeepSeek Harness (DSH >= 0.2.2-rc.5)',
-      command: 'dsh plugin --profile desktop add github:Merziller/heyang-pan-workbench',
-      note: '已在 package.json 声明 exports["./client"]、webServer.register 路由与 14 个工具 output.render。',
+      command: 'dsh plugin --profile web add https://github.com/Merziller/heyang-pan-workbench/releases/download/v1.1.1/heyang-pan-workbench-1.1.1.tgz',
+      note: '已在 package.json 声明 exports["./client"]、webServer.register 路由与 28 个对话流工具 output.render（含 auto_monetize_pipeline）。',
     },
     agy: {
       client: 'Antigravity (SEP-1865 MCP Apps)',
@@ -453,6 +479,9 @@ async function main() {
       break
     case 'doctor':
       await cmdDoctor(rest)
+      break
+    case 'setup-deps':
+      await cmdSetupDeps(rest)
       break
     case 'mcp':
       if (rest.includes('--http')) {

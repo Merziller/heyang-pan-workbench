@@ -10,10 +10,17 @@ import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
+import { applyBundledBinaryEnv, resolveBundledPaths } from './bootstrap-deps.mjs'
 
 const __filename = fileURLToPath(import.meta.url)
 const __dirname = path.dirname(__filename)
 export const REPO_ROOT = path.resolve(__dirname, '..')
+
+export function resolveNodeExecPath() {
+  const bundled = resolveBundledPaths(REPO_ROOT)
+  if (fs.existsSync(bundled.node)) return bundled.node
+  return process.execPath
+}
 
 export function resolveDefaultDataDir(overrideDir = '') {
   const candidate = String(overrideDir || process.env.PAN_DATA_DIR || '').trim()
@@ -141,6 +148,7 @@ export async function ensureLocalDaemonRunning(options = {}) {
   const logDir = resolveDefaultLogDir()
   fs.mkdirSync(dataDir, { recursive: true })
   fs.mkdirSync(logDir, { recursive: true })
+  applyBundledBinaryEnv({ rootDir: REPO_ROOT, dataDir })
 
   const outLog = fs.openSync(path.join(logDir, 'workbench-daemon.log'), 'a')
   const env = {
@@ -154,7 +162,7 @@ export async function ensureLocalDaemonRunning(options = {}) {
   if (options.hotFolder) env.PAN_HOT_FOLDER = options.hotFolder
   if (options.accessToken) env.PAN_ACCESS_TOKEN = options.accessToken
 
-  const child = spawn(process.execPath, [__filename, '--foreground', '--host', host, '--port', String(port), '--mode', deployMode], {
+  const child = spawn(resolveNodeExecPath(), [__filename, '--foreground', '--host', host, '--port', String(port), '--mode', deployMode], {
     cwd: REPO_ROOT,
     env,
     detached: true,
@@ -179,6 +187,7 @@ export async function ensureLocalDaemonRunning(options = {}) {
 }
 
 async function runForeground(opts) {
+  applyBundledBinaryEnv({ rootDir: REPO_ROOT, dataDir: opts.dataDir })
   process.env.HOST = opts.host
   process.env.PORT = String(opts.port)
   process.env.PAN_DATA_DIR = opts.dataDir

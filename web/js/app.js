@@ -3,11 +3,11 @@
  * 指挥带（品牌 / 动态画布 / 皮肤与明暗切换 / 驾驶舱 / 私密隔舱）+ 四大工作舱路由 + SSE 事件中枢
  * Copyright © 2026 绍兴市柯桥区禾杨智绘软件开发工作室（禾杨智绘） & Merziller（子墨）
  */
-import { get, put, connectEvents, onUnauthorized, setToken, getToken, API_BASE, asList } from './api.js';
+import { get, put, connectEvents, onUnauthorized, setToken, getToken, API_BASE, asList, bridgeSettingsApi } from './api.js';
 import { state, bus, SKINS, setSkin, setTheme, persist } from './store.js';
 import { icon, brandMark } from './icons.js';
 import { $, esc, delegate, toast, openModal, debounce } from './ui.js';
-import { PANS, panId, panInfo, pick, isTaskActive, isAccountReady, fmtSpeed, agentToolInfo, guessPanFromUrl } from './domain.js';
+import { PANS, panId, panInfo, pick, isTaskActive, isAccountOnline, isAccountLowSpace, normalizeBridgeSettings, fmtSpeed, agentToolInfo, guessPanFromUrl } from './domain.js';
 import { StageEngine } from './canvas-engine.js';
 import { mountCockpit } from './agent.js';
 import { openVault } from './vault.js';
@@ -28,6 +28,7 @@ const VIEWS = [discoverView, ingestView, libraryView, poolView, filesView, setti
 /** 旧 section 锚点自动兼容映射到独立 06 系统设置抽屉 */
 const LEGACY_SECTION_TO_DRAWER = {
   'ai-model-config-section': 'engine',
+  'bridge-cache-policy-section': 'engine',
   'deploy-profiles-section': 'deploy',
   'push-targets-section': 'push',
   'brand-kit-section': 'brandkit',
@@ -236,7 +237,7 @@ function navigateTo(id, opts = {}) {
   const resolvedTab = mappedDrawer ? 'settings' : id;
   const targetId = VIEWS.some((v) => v.id === resolvedTab) ? resolvedTab : VIEWS[0].id;
   if (mappedDrawer) {
-    pendingFocus = { tabId: targetId, drawerId: mappedDrawer, toastTitle, toastMsg };
+    pendingFocus = { tabId: targetId, drawerId: mappedDrawer, sectionId: section || '', toastTitle, toastMsg };
   } else if (section) {
     pendingFocus = { tabId: targetId, sectionId: section, toastTitle, toastMsg };
   }
@@ -250,7 +251,7 @@ function navigateTo(id, opts = {}) {
       const pf = pendingFocus;
       pendingFocus = null;
       if (pf.drawerId && current.inst && current.inst.openDrawer) {
-        current.inst.openDrawer(pf.drawerId);
+        current.inst.openDrawer(pf.drawerId, { sectionId: pf.sectionId || '' });
         if (pf.toastTitle) toast(pf.toastTitle, pf.toastMsg || '', 'ok', 2400);
       } else if (pf.sectionId) {
         focusSection(pf.sectionId, pf.toastTitle, pf.toastMsg);
@@ -271,7 +272,7 @@ function route() {
       const pf = pendingFocus;
       pendingFocus = null;
       if (pf.drawerId && current.inst && current.inst.openDrawer) {
-        current.inst.openDrawer(pf.drawerId);
+        current.inst.openDrawer(pf.drawerId, { sectionId: pf.sectionId || '' });
         if (pf.toastTitle) toast(pf.toastTitle, pf.toastMsg || '', 'ok', 2400);
       } else if (pf.sectionId) {
         focusSection(pf.sectionId, pf.toastTitle, pf.toastMsg);
@@ -303,7 +304,7 @@ function route() {
     const pf = pendingFocus;
     pendingFocus = null;
     if (pf.drawerId && current.inst && current.inst.openDrawer) {
-      current.inst.openDrawer(pf.drawerId);
+      current.inst.openDrawer(pf.drawerId, { sectionId: pf.sectionId || '' });
       if (pf.toastTitle) toast(pf.toastTitle, pf.toastMsg || '', 'ok', 2400);
     } else if (pf.sectionId) {
       focusSection(pf.sectionId, pf.toastTitle, pf.toastMsg);
@@ -409,18 +410,21 @@ function defaultPans() {
   return PANS.filter((p) => !['tianyi', 'pan115'].includes(p.id)).map((p) => ({ id: p.id, short: p.short, mark: p.mark, color: p.color, kind: p.kind, online: false, used: 0, total: 0 }));
 }
 
-/** 从号池总览中合成画布网盘数据（严格只把真正已接入且健康就绪的账号网盘标为 online） */
+/** 从号池总览中合成画布网盘数据（凡已启用且鉴权在线的账号网盘一律标为 online，含空间偏低账号） */
 function pansFromOverview(ov) {
   const base = defaultPans();
   if (!ov) return base;
   const providers = asList(ov, 'providers', 'drives', 'pans', 'matrix');
   const allAccounts = asList(ov, 'accounts');
   const hasAccountsList = Array.isArray(ov.accounts);
-  const healthyByPan = new Map();
+  const onlineByPan = new Map();
   for (const a of allAccounts) {
     const pid = panId(pick(a, 'provider', 'pan', 'type'));
     if (!pid) continue;
-    if (isAccountReady(a)) healthyByPan.set(pid, (healthyByPan.get(pid) || 0) + 1);
+    if (isAccountOnline(a)) {
+      if (!onlineByPan.has(pid)) onlineByPan.set(pid, []);
+      onlineByPan.get(pid).push(a);
+    }
   }
   const map = new Map(base.map((p) => [p.id, p]));
   for (const pv of providers) {
@@ -435,11 +439,15 @@ function pansFromOverview(ov) {
     if (probeOnly) {
       // 免登录测活网盘（123云盘 / 蓝奏云）不计入已登录在线网盘
       entry.online = false;
+      entry.lowSpace = false;
     } else if (hasAccountsList) {
-      entry.online = (healthyByPan.get(id) || 0) > 0;
+      const onlineList = onlineByPan.get(id) || [];
+      entry.online = onlineList.length > 0;
+      entry.lowSpace = entry.online && onlineList.every(isAccountLowSpace);
     } else {
-      const activeCount = Number(pick(pv, 'activeCount', 'activeAccounts', 'enabledAccounts') ?? 0);
+      const activeCount = Number(pick(pv, 'onlineCount', 'onlineAccounts', 'activeCount', 'activeAccounts', 'enabledAccounts') ?? 0);
       entry.online = activeCount > 0;
+      entry.lowSpace = Boolean(pv.lowSpace);
     }
     map.set(id, entry);
   }
@@ -501,6 +509,14 @@ async function loadPool() {
     bus.emit('pool', ov);
     renderHud();
   } catch { /* 离线 */ }
+}
+
+async function loadBridgeSettings() {
+  try {
+    const res = await bridgeSettingsApi.get();
+    state.bridgeSettings = normalizeBridgeSettings(res);
+    bus.emit('bridge:settings', state.bridgeSettings);
+  } catch { /* 离线或旧版后端 */ }
 }
 
 async function loadVaultStatus() {
@@ -768,6 +784,7 @@ const ctx = {
   reloadAll: () => boot(false),
   refreshTasks: loadTasks,
   refreshPool: loadPool,
+  refreshBridgeSettings: loadBridgeSettings,
   refreshVault: loadVaultStatus,
   pulse: (ev) => engine && engine.pulse(ev),
   setAgentVisual,
@@ -780,7 +797,7 @@ const ctx = {
    --------------------------------------------------------------------- */
 async function boot(reconnect = false) {
   await loadHealth();
-  await Promise.all([loadPrefs(), loadTasks(), loadPool(), loadVaultStatus(), fetchBrandKit()]);
+  await Promise.all([loadPrefs(), loadBridgeSettings(), loadTasks(), loadPool(), loadVaultStatus(), fetchBrandKit()]);
   if (cockpit) cockpit.reload();
   if (reconnect && events) events.reconnect();
   if (current && current.inst && current.inst.refresh) current.inst.refresh();

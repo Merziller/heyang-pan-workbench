@@ -17,34 +17,276 @@
  *      - 逐文件下载 → 还原原始子目录树直传 → 传完该文件立刻物理删除释放本机空间再传下一文件（`rolling_file_cache`）；
  *   5. finally 硬保证：无论成功、失败还是熔断取消，彻底清空 `data/tmp-bridge/<jobId>/` 与源盘临时区（含变空的父目录）零残留！
  */
+import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import { createId } from '../db/database.mjs';
 import {
+  DEFAULT_BROWSER_UA,
   createRemoteChunkReader,
   delay,
+  fetchWithManualRedirects,
   guessMimeType,
+  readFileSlice,
   sanitizeDiagnosticMessage,
   streamComputeSourceHashes,
   truncateNameByUtf8Bytes,
 } from '../cloud/base.mjs';
 import { detectNetdiskProvider } from '../cloud/link-checker.mjs';
 import { getProviderMeta } from '../cloud/registry.mjs';
-import { getDiskSpaceStats } from '../media/processor.mjs';
+import { assertSafeLocalDeleteTarget, getDiskSpaceStats } from '../media/processor.mjs';
 
 export const DEFAULT_CROSS_DISK_MAX_BYTES = 20 * 1024 * 1024 * 1024; // 20 GiB
 export const BRIDGE_CLOUD_TEMP_ROOT = 'HeyangPan_Bridge_Tmp';
+export const SINGLE_PULL_RAM_MAX_BYTES = 48 * 1024 * 1024; // <= 48MB 单次拉取进内存并发扇出（0 B 落盘）
+export const BRIDGE_PIPELINE_SMALL_FILE_MAX_BYTES = 32 * 1024 * 1024; // <= 32MB 文件支持 2 路流水线并发
+export const BRIDGE_FILE_CONCURRENCY = 2;
+
+export const BRIDGE_CACHE_MODES = Object.freeze(['smart', 'staged_disk', 'zero_disk']);
+export const DEFAULT_BRIDGE_CACHE_MODE = 'smart';
+export const DEFAULT_BRIDGE_DISK_THRESHOLD_GB = 50;
+export const MIN_BRIDGE_DISK_THRESHOLD_GB = 0.5;
+export const MAX_BRIDGE_DISK_THRESHOLD_GB = 2000;
+export const STAGED_DISK_SAFETY_MARGIN_BYTES = 2 * 1024 * 1024 * 1024; // 2 GiB 磁盘安全余量
+export const STAGED_DOWNLOAD_CONCURRENCY = 3; // 整包暂存模式源盘 3 路并发高速拉取
+export const STAGED_UPLOAD_SMALL_FILE_CONCURRENCY = 2; // 单目标盘内小文件 2 路并发直传
 
 function sanitizeFileName(rawName = '', fallback = 'file') {
   return truncateNameByUtf8Bytes(String(rawName || ''), 180, { preserveExt: true, fallback });
 }
 
-function formatBytesHuman(bytes = 0) {
+export function formatBytesHuman(bytes = 0) {
   const n = Math.max(0, Number(bytes || 0));
   if (n >= 1024 ** 3) return `${(n / 1024 ** 3).toFixed(2)} GB`;
   if (n >= 1024 ** 2) return `${(n / 1024 ** 2).toFixed(1)} MB`;
   if (n >= 1024) return `${(n / 1024).toFixed(1)} KB`;
   return `${n} B`;
+}
+
+function normalizePathCompare(p) {
+  const resolved = path.resolve(String(p || ''));
+  return process.platform === 'win32' ? resolved.replace(/[\\/]+$/, '').toLowerCase() : resolved.replace(/\/+$/, '') || '/';
+}
+
+/** 校验用户自定义跨盘临时缓存目录安全性（拒绝盘符根、系统目录、用户主目录根、相对路径或普通文件） */
+export function validateBridgeTempDir(rawDir = '', { protectedRoots = [], dataDir = '' } = {}) {
+  const trimmed = String(rawDir ?? '').trim();
+  if (!trimmed) return { ok: true, value: '' };
+  if (trimmed.includes('\0')) {
+    return { ok: false, code: 'INVALID_BRIDGE_TEMP_DIR', message: '缓存目录路径包含非法空字符' };
+  }
+  if (!path.isAbsolute(trimmed)) {
+    return { ok: false, code: 'INVALID_BRIDGE_TEMP_DIR', message: '自定义缓存目录必须填写绝对路径（如 D:\\PanBridgeCache 或 /data/pan-cache）' };
+  }
+  const resolved = path.resolve(trimmed);
+  const sysCheck = assertSafeLocalDeleteTarget(resolved, { protectedRoots: [] });
+  if (!sysCheck.safe) {
+    return {
+      ok: false,
+      code: sysCheck.code || 'PROTECTED_BRIDGE_TEMP_DIR',
+      message: `自定义缓存目录不安全：${sysCheck.message}`,
+    };
+  }
+  const normResolved = normalizePathCompare(resolved);
+  const normDataDir = dataDir ? normalizePathCompare(dataDir) : '';
+  const sep = process.platform === 'win32' ? '\\' : '/';
+  for (const root of Array.isArray(protectedRoots) ? protectedRoots : []) {
+    if (!root) continue;
+    const normRoot = normalizePathCompare(root);
+    if (!normRoot) continue;
+    // 严禁把受保护根目录本体（或其父目录）设成缓存目录
+    if (normResolved === normRoot || normRoot.startsWith(`${normResolved}${sep}`)) {
+      return {
+        ok: false,
+        code: 'PROTECTED_BRIDGE_TEMP_DIR',
+        message: `安全保护：禁止将工坊程序或数据根目录设为缓存目录 (${resolved})`,
+      };
+    }
+    // 允许位于 dataDir 下的专用缓存子目录，但不允许直接污染源码目录内部
+    if (normDataDir && normRoot !== normDataDir && normResolved.startsWith(`${normRoot}${sep}`) && !normResolved.startsWith(`${normDataDir}${sep}`)) {
+      return {
+        ok: false,
+        code: 'PROTECTED_BRIDGE_TEMP_DIR',
+        message: `安全保护：请不要将缓存目录放在工坊程序目录内部 (${resolved})`,
+      };
+    }
+  }
+  try {
+    if (fs.existsSync(resolved) && !fs.statSync(resolved).isDirectory()) {
+      return {
+        ok: false,
+        code: 'INVALID_BRIDGE_TEMP_DIR',
+        message: `指定路径不是目录：${resolved}`,
+      };
+    }
+  } catch (err) {
+    return {
+      ok: false,
+      code: 'INVALID_BRIDGE_TEMP_DIR',
+      message: `无法访问缓存目录：${sanitizeDiagnosticMessage(err?.message || err)}`,
+    };
+  }
+  return { ok: true, value: resolved };
+}
+
+/** 统一解析双模跨盘缓存策略与目标目录实时磁盘可用空间 */
+export function normalizeBridgeConfig({
+  db = null,
+  dataDir = '',
+  overrides = {},
+  protectedRoots = [],
+  getDiskSpaceFn = getDiskSpaceStats,
+} = {}) {
+  const baseDataDir = path.resolve(dataDir || db?.dataDir || path.join(process.cwd(), 'data'));
+  const defaultTempDir = path.join(baseDataDir, 'tmp-bridge');
+
+  const rawMode = String(
+    overrides?.bridgeCacheMode !== undefined && overrides?.bridgeCacheMode !== ''
+      ? overrides.bridgeCacheMode
+      : db?.getPreference?.('bridgeCacheMode') ?? DEFAULT_BRIDGE_CACHE_MODE
+  )
+    .trim()
+    .toLowerCase();
+  const bridgeCacheMode = BRIDGE_CACHE_MODES.includes(rawMode) ? rawMode : DEFAULT_BRIDGE_CACHE_MODE;
+
+  const rawGbSource =
+    overrides?.bridgeDiskThresholdGb !== undefined && overrides?.bridgeDiskThresholdGb !== null && overrides?.bridgeDiskThresholdGb !== ''
+      ? overrides.bridgeDiskThresholdGb
+      : db?.getPreference?.('bridgeDiskThresholdGb') ?? DEFAULT_BRIDGE_DISK_THRESHOLD_GB;
+  const parsedGb = Number(rawGbSource);
+  const bridgeDiskThresholdGb = Number.isFinite(parsedGb)
+    ? Math.max(MIN_BRIDGE_DISK_THRESHOLD_GB, Math.min(MAX_BRIDGE_DISK_THRESHOLD_GB, Math.round(parsedGb * 100) / 100))
+    : DEFAULT_BRIDGE_DISK_THRESHOLD_GB;
+
+  const rawTempDir = String(
+    overrides?.bridgeTempDir !== undefined
+      ? overrides.bridgeTempDir
+      : db?.getPreference?.('bridgeTempDir') ?? ''
+  ).trim();
+  const dirCheck = validateBridgeTempDir(rawTempDir, { protectedRoots, dataDir: baseDataDir });
+  const bridgeTempDir = dirCheck.ok ? dirCheck.value : '';
+  const resolvedTempDir = bridgeTempDir || defaultTempDir;
+
+  const diskProbeFn = typeof getDiskSpaceFn === 'function' ? getDiskSpaceFn : getDiskSpaceStats;
+  const diskStats = diskProbeFn(resolvedTempDir) || {};
+  const freeDiskBytes = Math.max(0, Number(diskStats.freeBytes || 0));
+  const totalDiskBytes = Math.max(0, Number(diskStats.totalBytes || 0));
+
+  return {
+    bridgeCacheMode,
+    bridgeDiskThresholdGb,
+    thresholdBytes: Math.round(bridgeDiskThresholdGb * 1024 * 1024 * 1024),
+    bridgeTempDir,
+    resolvedTempDir,
+    defaultTempDir,
+    freeDiskBytes,
+    freeDiskText: formatBytesHuman(freeDiskBytes),
+    totalDiskBytes,
+    totalDiskText: formatBytesHuman(totalDiskBytes),
+    minThresholdGb: MIN_BRIDGE_DISK_THRESHOLD_GB,
+    maxThresholdGb: MAX_BRIDGE_DISK_THRESHOLD_GB,
+    safetyMarginBytes: STAGED_DISK_SAFETY_MARGIN_BYTES,
+  };
+}
+
+/** 统一归类「文件已存盘但建链受网盘官方限制」的优雅状态（saved_no_share） */
+export function classifySavedNoShareError(shareRes = null, providerName = '') {
+  if (!shareRes || typeof shareRes !== 'object') return null;
+  const code = String(shareRes.code || shareRes.shareError?.code || '').trim();
+  const apiCode = String(shareRes.api_code || shareRes.shareError?.api_code || '').trim();
+  const rawMsg = String(shareRes.message || shareRes.shareError?.message || '').trim();
+  const blob = `${code} ${apiCode} ${rawMsg}`;
+
+  if (
+    code === 'ALIYUN_SHARE_DAILY_LIMIT' ||
+    /share_link\s*create\s*daily\s*limit\s*exceeded|DailyLimitExceeded|daily[\s_.-]*limit/i.test(blob)
+  ) {
+    return {
+      code: 'ALIYUN_SHARE_DAILY_LIMIT',
+      needRealName: false,
+      dailyLimitExceeded: true,
+      lastReason: 'saved_no_share_daily_limit',
+      shortLabel: '已存盘（今日建链达上限）',
+      message: '文件已安全存入阿里云盘（今日公开分享建链已达阿里官方每日上限，明日可在 05 云盘管理一键补建链）',
+    };
+  }
+  if (
+    code === 'ALIYUN_SHARE_EXT_FORBIDDEN' ||
+    /with extension .* share not allowed|FileExtensionNotSupported|ShareLinkForbidden/i.test(blob)
+  ) {
+    return {
+      code: 'ALIYUN_SHARE_EXT_FORBIDDEN',
+      needRealName: false,
+      dailyLimitExceeded: false,
+      lastReason: 'saved_no_share_ext_forbidden',
+      shortLabel: '已存盘（阿里禁分享此后缀）',
+      message: rawMsg || '阿里云盘官方禁止公开分享该类型文件后缀（如 .zip/.rar/.exe），文件已安全存入您的阿里云盘',
+    };
+  }
+  if (
+    code === 'UC_REAL_NAME_REQUIRED' ||
+    code === 'CAIYUN_REAL_NAME_REQUIRED' ||
+    /未实名|实名认证/.test(blob)
+  ) {
+    return {
+      code: code || 'UC_REAL_NAME_REQUIRED',
+      needRealName: true,
+      dailyLimitExceeded: false,
+      lastReason: 'saved_no_share_need_realname',
+      shortLabel: '已存盘（待实名建链）',
+      message: rawMsg || `${providerName || '目标网盘'} 文件已存盘，完成实名认证后可补建公开分享链`,
+    };
+  }
+  return null;
+}
+
+/** 单遍流式计算本地已下载文件的全量哈希（MD5 / SHA1 / SHA256 / 4MB blockMd5List），供秒传兜底使用 */
+async function computeLocalFileFullHashes(localPath, blockSize = 4 * 1024 * 1024) {
+  const blkSize = Math.max(64 * 1024, Number(blockSize || 4 * 1024 * 1024));
+  const fullMd5 = crypto.createHash('md5');
+  const fullSha1 = crypto.createHash('sha1');
+  const fullSha256 = crypto.createHash('sha256');
+  const blockMd5List = [];
+  let curBlockHash = crypto.createHash('md5');
+  let curBlockBytes = 0;
+  let totalBytes = 0;
+
+  await new Promise((resolve, reject) => {
+    const rs = fs.createReadStream(localPath);
+    rs.on('error', reject);
+    rs.on('data', (chunk) => {
+      const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+      if (buf.length === 0) return;
+      totalBytes += buf.length;
+      fullMd5.update(buf);
+      fullSha1.update(buf);
+      fullSha256.update(buf);
+      let pos = 0;
+      while (pos < buf.length) {
+        const take = Math.min(buf.length - pos, blkSize - curBlockBytes);
+        curBlockHash.update(pos === 0 && take === buf.length ? buf : buf.subarray(pos, pos + take));
+        curBlockBytes += take;
+        pos += take;
+        if (curBlockBytes >= blkSize) {
+          blockMd5List.push(curBlockHash.digest('hex'));
+          curBlockHash = crypto.createHash('md5');
+          curBlockBytes = 0;
+        }
+      }
+    });
+    rs.on('end', resolve);
+  });
+
+  if (curBlockBytes > 0 || blockMd5List.length === 0) {
+    blockMd5List.push(curBlockHash.digest('hex'));
+  }
+  return {
+    size: totalBytes,
+    md5: fullMd5.digest('hex'),
+    sha1: fullSha1.digest('hex'),
+    sha256: fullSha256.digest('hex'),
+    blockMd5List,
+  };
 }
 
 async function removeDirForceWithRetry(dirPath, attempts = 6) {
@@ -234,6 +476,294 @@ async function uploadStreamToTargetDir(
   });
 }
 
+/**
+ * 单次拉取源盘直链流并同步计算全量哈希（MD5 / SHA1 / SHA256 / 4MB blockMd5List）：
+ * - RAM 模式（localPath 为空且文件 <= maxRamBytes）：0 B 落盘，返回内存 Buffer 供所有异构目标盘并发扇出复用；
+ * - Disk 模式（传入 localPath）：用于 >48MB 大文件多目标盘并发扇出，只从源盘拉取一次落到单文件临时缓存，上传完立刻秒删。
+ */
+async function singlePullSourceWithHashes({
+  url,
+  headers = {},
+  httpClient,
+  blockSize = 4 * 1024 * 1024,
+  timeoutMs = 300000,
+  signal = null,
+  provider = 'unknown',
+  maxRamBytes = SINGLE_PULL_RAM_MAX_BYTES,
+  localPath = '',
+  onProgress = null,
+} = {}) {
+  const safeUrl = String(url || '').trim();
+  if (!safeUrl) {
+    return { ok: false, code: 'DOWNLOAD_URL_MISSING', provider, message: '源盘直链为空' };
+  }
+  const blkSize = Math.max(64 * 1024, Number(blockSize || 4 * 1024 * 1024));
+  const diskMode = Boolean(localPath);
+  const startedAt = Date.now();
+  let ws = null;
+
+  const cleanupDisk = () => {
+    if (ws) {
+      try {
+        ws.destroy();
+      } catch {
+        // ignore
+      }
+      ws = null;
+    }
+    if (diskMode && localPath) {
+      try {
+        if (fs.existsSync(localPath)) fs.unlinkSync(localPath);
+      } catch {
+        // ignore
+      }
+    }
+  };
+
+  try {
+    const reqHeaders = { ...(headers || {}) };
+    if (!Object.keys(reqHeaders).some((k) => k.toLowerCase() === 'user-agent')) {
+      reqHeaders['User-Agent'] = DEFAULT_BROWSER_UA;
+    }
+    const { raw, finalUrl, cookie } = await fetchWithManualRedirects(safeUrl, {
+      method: 'GET',
+      headers: reqHeaders,
+      httpClient,
+      timeoutMs: Math.max(15000, Number(timeoutMs || 300000)),
+      signal: signal || undefined,
+    });
+    const status = Number(raw?.status ?? (raw?.ok ? 200 : 500));
+    if (status < 200 || status >= 300) {
+      if (raw?.body && typeof raw.body.cancel === 'function') {
+        await raw.body.cancel().catch(() => {});
+      }
+      return {
+        ok: false,
+        code: status === 401 || status === 403 ? 'AUTH_EXPIRED' : 'STREAM_HASH_HTTP_ERROR',
+        provider,
+        http_status: status,
+        message: `源盘直链拉取失败 HTTP ${status}`,
+      };
+    }
+
+    const getHdr = (name) => {
+      const h = raw?.headers;
+      if (!h) return '';
+      if (typeof h.get === 'function') return String(h.get(name) || '');
+      const low = name.toLowerCase();
+      for (const [k, v] of Object.entries(h)) {
+        if (String(k).toLowerCase() === low) return String(v ?? '');
+      }
+      return '';
+    };
+    const totalHeader = Number(getHdr('content-length') || 0);
+    if (!diskMode && maxRamBytes > 0 && totalHeader > maxRamBytes) {
+      if (raw?.body && typeof raw.body.cancel === 'function') {
+        await raw.body.cancel().catch(() => {});
+      }
+      return { ok: false, code: 'RAM_LIMIT_EXCEEDED', provider, size: totalHeader };
+    }
+
+    if (diskMode) {
+      fs.mkdirSync(path.dirname(localPath), { recursive: true });
+      ws = fs.createWriteStream(localPath);
+    }
+
+    const fullMd5 = crypto.createHash('md5');
+    const fullSha1 = crypto.createHash('sha1');
+    const fullSha256 = crypto.createHash('sha256');
+    const blockMd5List = [];
+    let curBlockHash = crypto.createHash('md5');
+    let curBlockBytes = 0;
+    let totalBytes = 0;
+    let lastReportAt = 0;
+    const ramChunks = [];
+
+    const consumeChunk = async (chunk) => {
+      const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+      if (buf.length === 0) return;
+      totalBytes += buf.length;
+      if (!diskMode && maxRamBytes > 0 && totalBytes > maxRamBytes) {
+        const err = new Error('RAM_LIMIT_EXCEEDED');
+        err.code = 'RAM_LIMIT_EXCEEDED';
+        throw err;
+      }
+
+      fullMd5.update(buf);
+      fullSha1.update(buf);
+      fullSha256.update(buf);
+
+      let pos = 0;
+      while (pos < buf.length) {
+        const take = Math.min(buf.length - pos, blkSize - curBlockBytes);
+        curBlockHash.update(pos === 0 && take === buf.length ? buf : buf.subarray(pos, pos + take));
+        curBlockBytes += take;
+        pos += take;
+        if (curBlockBytes >= blkSize) {
+          blockMd5List.push(curBlockHash.digest('hex'));
+          curBlockHash = crypto.createHash('md5');
+          curBlockBytes = 0;
+        }
+      }
+
+      if (diskMode) {
+        if (!ws.write(buf)) {
+          await new Promise((resolve, reject) => {
+            const onErr = (e) => {
+              ws.off('drain', onDrain);
+              reject(e);
+            };
+            const onDrain = () => {
+              ws.off('error', onErr);
+              resolve();
+            };
+            ws.once('error', onErr);
+            ws.once('drain', onDrain);
+          });
+        }
+      } else {
+        ramChunks.push(buf);
+      }
+
+      const now = Date.now();
+      if (typeof onProgress === 'function' && (now - lastReportAt >= 180 || (totalHeader > 0 && totalBytes >= totalHeader))) {
+        lastReportAt = now;
+        const elapsed = Math.max(0.05, (now - startedAt) / 1000);
+        onProgress({
+          phase: 'pulling',
+          hashedBytes: totalBytes,
+          downloadedBytes: totalBytes,
+          totalBytes: totalHeader || totalBytes,
+          percent: totalHeader > 0 ? Math.min(100, Math.round((totalBytes / totalHeader) * 100)) : 50,
+          speedBps: Math.round(totalBytes / elapsed),
+        });
+      }
+    };
+
+    if (raw?.body && typeof raw.body.getReader === 'function') {
+      const reader = raw.body.getReader();
+      try {
+        while (true) {
+          if (signal?.aborted) throw new Error('任务已取消');
+          const { done, value } = await reader.read();
+          if (done) break;
+          if (value && value.byteLength > 0) await consumeChunk(value);
+        }
+      } catch (err) {
+        await reader.cancel().catch(() => {});
+        throw err;
+      } finally {
+        try {
+          reader.releaseLock();
+        } catch {
+          // ignore
+        }
+      }
+    } else if (raw?.body && typeof raw.body[Symbol.asyncIterator] === 'function') {
+      for await (const chunk of raw.body) {
+        if (signal?.aborted) throw new Error('任务已取消');
+        if (chunk) await consumeChunk(chunk);
+      }
+    } else {
+      let buf;
+      if (typeof raw?.arrayBuffer === 'function') buf = Buffer.from(await raw.arrayBuffer());
+      else if (Buffer.isBuffer(raw?.body)) buf = raw.body;
+      else if (typeof raw?.text === 'function') buf = Buffer.from(await raw.text(), 'utf8');
+      else if (Buffer.isBuffer(raw?.data)) buf = raw.data;
+      else buf = Buffer.from(String(raw?.data ?? ''), 'utf8');
+      await consumeChunk(buf);
+    }
+
+    if (diskMode && ws) {
+      await new Promise((resolve, reject) => {
+        ws.once('error', reject);
+        ws.end(() => resolve());
+      });
+      ws = null;
+    }
+
+    if (curBlockBytes > 0 || blockMd5List.length === 0) {
+      blockMd5List.push(curBlockHash.digest('hex'));
+    }
+
+    const elapsed = Math.max(0.05, (Date.now() - startedAt) / 1000);
+    const buffer = diskMode ? null : ramChunks.length === 1 ? ramChunks[0] : Buffer.concat(ramChunks, totalBytes);
+    return {
+      ok: true,
+      code: 'OK',
+      mode: diskMode ? 'disk' : 'ram',
+      provider,
+      buffer,
+      localPath: diskMode ? localPath : '',
+      size: totalBytes,
+      md5: fullMd5.digest('hex'),
+      sha1: fullSha1.digest('hex'),
+      sha256: fullSha256.digest('hex'),
+      blockMd5List,
+      finalUrl: finalUrl || safeUrl,
+      ...(cookie ? { resolvedCookie: cookie } : {}),
+      speedBps: Math.round(totalBytes / elapsed),
+      localDiskPeakBytes: diskMode ? totalBytes : 0,
+    };
+  } catch (err) {
+    cleanupDisk();
+    if (err?.code === 'RAM_LIMIT_EXCEEDED') {
+      return { ok: false, code: 'RAM_LIMIT_EXCEEDED', provider };
+    }
+    return {
+      ok: false,
+      code: signal?.aborted ? 'CANCELLED' : 'STREAM_HASH_ERROR',
+      provider,
+      message: sanitizeDiagnosticMessage(err?.message || err || '单次拉取源盘直链流失败'),
+    };
+  }
+}
+
+/** 列出目标目录已完整存在的文件映射（file_name -> entry），供补传时同名同大小完整文件秒跳过 */
+async function listTargetDirExistingMap(client, provider, { dirId = '', dirPath = '/' } = {}) {
+  const map = new Map();
+  if (!client || typeof client.listDir !== 'function') return map;
+  try {
+    let listed = null;
+    if (provider === 'xunlei') {
+      listed = await client.listDir({ parentId: dirId || '', limit: 200 });
+    } else if (provider === 'baidu') {
+      listed = await client.listDir({ dir: dirPath || '/', page: 1, num: 200 });
+    } else if (provider === 'aliyun') {
+      listed = await client.listDir({ parentFileId: dirId || 'root', limit: 200 });
+    } else if (provider === 'caiyun') {
+      listed = await client.listDir({ parentFileId: dirId || '/', pageSize: 200 });
+    } else if (provider === 'quark' || provider === 'uc') {
+      listed = await client.listDir({ pdirFid: dirId || '0', page: 1, size: 200 });
+    } else {
+      return map;
+    }
+    if (!listed?.ok || !Array.isArray(listed.files)) return map;
+    for (const f of listed.files) {
+      if (!f || f.dir) continue;
+      const name = String(f.file_name || f.name || '').trim();
+      const size = Number(f.size || 0);
+      if (!name || size <= 0) continue;
+      // 迅雷额外确认文件阶段已完成，避免误跳过残缺半成品
+      if (provider === 'xunlei' && f.phase && String(f.phase).toUpperCase() !== 'PHASE_TYPE_COMPLETE') continue;
+      const fid = String(f.fid || f.file_id || f.id || f.fs_id || '').trim();
+      if (!fid && !f.path) continue;
+      if (!map.has(name)) {
+        map.set(name, {
+          fid,
+          fsId: f.fs_id ?? fid,
+          size,
+          phase: String(f.phase || ''),
+          remotePath: String(f.path || `${String(dirPath || '').replace(/\/+$/, '')}/${name}`),
+        });
+      }
+    }
+  } catch {
+    // 列目录异常不影响正常上传，安全忽略
+  }
+  return map;
+}
+
 export class CrossDiskBridgeEngine {
   constructor({ db, pool, dataDir, eventBus = null, brandKit = null, getDiskSpaceFn = getDiskSpaceStats } = {}) {
     this.db = db;
@@ -243,6 +773,45 @@ export class CrossDiskBridgeEngine {
     this.eventBus = eventBus;
     this.brandKit = brandKit;
     this.getDiskSpaceFn = typeof getDiskSpaceFn === 'function' ? getDiskSpaceFn : getDiskSpaceStats;
+  }
+
+  /**
+   * 校验指定 accountId 在号池中是否仍然存活可用：
+   * 若用户在号池删除旧账号并重新扫码添加新号，旧任务/补传任务中残留的已删 accountId 会自动清空回退为 ''，
+   * 由号池自动切换至当前最新在线账号！
+   */
+  _resolveEffectiveAccountId(provider, requestedAccountId = '') {
+    const cleanId = String(requestedAccountId || '').trim();
+    if (!cleanId || cleanId === 'auto') return '';
+    if (!this.pool) return cleanId;
+    const pid = String(provider || '').trim().toLowerCase();
+    try {
+      if (typeof this.pool.getAccountRow === 'function') {
+        const row = this.pool.getAccountRow(cleanId);
+        if (!row) return '';
+        if (pid && String(row.provider || '').trim().toLowerCase() !== pid) return '';
+        if (!row.enabled || !row.credential_enc) return '';
+        if (['error', 'auth_expired', 'unconfigured', 'circuit_open'].includes(String(row.status || '').toLowerCase())) {
+          return '';
+        }
+        if (row.circuit_open_until && Date.parse(row.circuit_open_until) > Date.now()) {
+          return '';
+        }
+        return cleanId;
+      }
+      if (typeof this.pool.getAccount === 'function') {
+        const acc = this.pool.getAccount(cleanId);
+        if (!acc || !acc.enabled || !acc.hasCredential) return '';
+        if (pid && String(acc.provider || '').trim().toLowerCase() !== pid) return '';
+        if (acc.circuitOpen || ['error', 'auth_expired', 'unconfigured', 'circuit_open'].includes(String(acc.status || '').toLowerCase())) {
+          return '';
+        }
+        return cleanId;
+      }
+    } catch {
+      return '';
+    }
+    return cleanId;
   }
 
   setBrandKit(brandKit) {
@@ -384,6 +953,9 @@ export class CrossDiskBridgeEngine {
     brandKitAssetIds = null,
     brandKitPlacement = '',
     privateOnly = false,
+    bridgeCacheMode = '',
+    bridgeDiskThresholdGb = undefined,
+    bridgeTempDir = '',
     jobId = '',
     onProgress = null,
     isCancelled = () => false,
@@ -426,8 +998,82 @@ export class CrossDiskBridgeEngine {
     const crossDiskTargets = allTargets.filter((p) => p !== srcProvider);
     const safeJobId = String(jobId || createId('brg')).replace(/[^A-Za-z0-9_-]/g, '');
 
-    const report = (patch) => {
-      if (typeof onProgress === 'function') onProgress(patch);
+    // 解析智能双模配置（支持单次覆盖参数，未传则读取 settings/preferences 表配置）
+    const bridgeCfg = normalizeBridgeConfig({
+      db: this.db,
+      dataDir: this.dataDir,
+      overrides: {
+        ...(bridgeCacheMode ? { bridgeCacheMode } : {}),
+        ...(bridgeDiskThresholdGb !== undefined && bridgeDiskThresholdGb !== null && bridgeDiskThresholdGb !== ''
+          ? { bridgeDiskThresholdGb }
+          : {}),
+        ...(bridgeTempDir ? { bridgeTempDir } : {}),
+      },
+      getDiskSpaceFn: this.getDiskSpaceFn,
+    });
+    const effectiveTmpRoot = bridgeCfg.resolvedTempDir || this.tmpBridgeRoot;
+
+    // 维护所有目标盘的实时进度表（支持每盘独立进度推送到 SSE 任务中心）
+    const livePerProvider = {};
+    for (const tp of allTargets) {
+      const pMeta = getProviderMeta(tp);
+      livePerProvider[tp] = {
+        provider: tp,
+        providerName: pMeta?.name || tp,
+        track: tp === srcProvider ? 'A_same_disk' : 'B_cross_disk',
+        status: 'waiting',
+        ok: false,
+        progress: 0,
+        completedFiles: 0,
+        totalFiles: 0,
+        uploadedBytes: 0,
+        totalBytes: 0,
+        speedBps: 0,
+        currentFile: '',
+        transferMode: tp === srcProvider ? 'same_disk_instant' : '',
+        localDiskPeakBytes: 0,
+        message: '等待中',
+      };
+    }
+
+    const snapshotPerProvider = () => {
+      const snap = {};
+      for (const [k, v] of Object.entries(livePerProvider)) {
+        snap[k] = { ...v };
+      }
+      return snap;
+    };
+
+    let activeTransferMode = sameDiskTargets.length > 0 && crossDiskTargets.length === 0 ? 'same_disk_instant' : '';
+    let latestDownloadProgress = null;
+    let bridgeFallbackNotice = '';
+    let bridgeStrategy = {
+      requestedMode: bridgeCfg.bridgeCacheMode,
+      effectiveMode: bridgeCfg.bridgeCacheMode,
+      thresholdGb: bridgeCfg.bridgeDiskThresholdGb,
+      thresholdBytes: bridgeCfg.thresholdBytes,
+      diskFreeBytes: bridgeCfg.freeDiskBytes,
+      resolvedTempDir: effectiveTmpRoot,
+      fallbackReason: '',
+    };
+    let lastLiveEmitAt = 0;
+
+    const report = (patch, { force = false } = {}) => {
+      if (typeof onProgress !== 'function') return;
+      const now = Date.now();
+      if (!force && patch && patch._throttled && now - lastLiveEmitAt < 100) return;
+      lastLiveEmitAt = now;
+      const { _throttled, ...cleanPatch } = patch || {};
+      onProgress({
+        targetProviders: allTargets,
+        perProvider: snapshotPerProvider(),
+        ...(activeTransferMode ? { transferMode: activeTransferMode } : {}),
+        ...(latestDownloadProgress ? { downloadProgress: { ...latestDownloadProgress } } : {}),
+        ...(bridgeFallbackNotice ? { notice: bridgeFallbackNotice } : {}),
+        diskPeakBytes: localDiskPeakBytes,
+        localDiskPeakBytes,
+        ...cleanPatch,
+      });
     };
 
     const aggregatedLinks = [];
@@ -453,7 +1099,14 @@ export class CrossDiskBridgeEngine {
       if (isCancelled()) {
         return { ok: false, code: 'CANCELLED', message: '任务已取消', links: [], trackResults, errors, brandKitAttached, brandKitWarnings };
       }
-      report({ progress: 12, stage: `same_disk_relay_${srcProvider}`, speedBps: 0 });
+      livePerProvider[srcProvider] = {
+        ...livePerProvider[srcProvider],
+        status: 'running',
+        progress: 20,
+        transferMode: 'same_disk_instant',
+        message: '同盘云端秒转中...',
+      };
+      report({ progress: 12, stage: `same_disk_relay_${srcProvider}`, currentProvider: srcProvider, speedBps: 0 }, { force: true });
       this._emitPulse({
         source: 'relay',
         type: 'same_disk_relay',
@@ -473,7 +1126,7 @@ export class CrossDiskBridgeEngine {
         shareUrl: cleanUrl,
         passcode,
         provider: srcProvider,
-        accountId: String(accountIdMap[srcProvider] || '').trim(),
+        accountId: this._resolveEffectiveAccountId(srcProvider, accountIdMap[srcProvider]),
         selectedFids: normalizedSelectedFids,
         title: resolvedTitle,
         cleanAds,
@@ -492,10 +1145,15 @@ export class CrossDiskBridgeEngine {
           brandKitWarnings.push(...relayRes.brandKitWarnings);
         }
         if (relayRes.savedNoShare || !relayRes.shareUrl) {
-          const isExtForbidden =
-            relayRes.code === 'ALIYUN_SHARE_EXT_FORBIDDEN' ||
-            relayRes.shareError?.code === 'ALIYUN_SHARE_EXT_FORBIDDEN';
-          const needRealName = !isExtForbidden && relayRes.needRealName !== false;
+          const classified = classifySavedNoShareError(relayRes, srcMeta?.name || srcProvider);
+          const isDailyLimit = classified?.code === 'ALIYUN_SHARE_DAILY_LIMIT';
+          const isExtForbidden = classified?.code === 'ALIYUN_SHARE_EXT_FORBIDDEN';
+          const needRealName = classified ? Boolean(classified.needRealName) : relayRes.needRealName !== false;
+          const lastReason = classified?.lastReason || (isExtForbidden ? 'saved_no_share_ext_forbidden' : 'saved_no_share_need_realname');
+          const code = classified?.code || (relayRes.shareError?.code || 'UC_REAL_NAME_REQUIRED');
+          const msg = classified
+            ? (isDailyLimit ? classified.message : classified.shortLabel)
+            : (relayRes.message || '已存盘（待实名建链）');
           aggregatedLinks.push({
             provider: relayRes.provider,
             shareUrl: '',
@@ -505,7 +1163,7 @@ export class CrossDiskBridgeEngine {
             savedNoShare: true,
             alive: null,
             isVoid: false,
-            lastReason: isExtForbidden ? 'saved_no_share_ext_forbidden' : 'saved_no_share_need_realname',
+            lastReason,
             remotePath: relayRes.remotePath || '',
           });
           trackResults.push({
@@ -521,10 +1179,23 @@ export class CrossDiskBridgeEngine {
             passcode: '',
             accountId: relayRes.accountId,
             remotePath: relayRes.remotePath || '',
-            code: isExtForbidden ? 'ALIYUN_SHARE_EXT_FORBIDDEN' : (relayRes.shareError?.code || 'UC_REAL_NAME_REQUIRED'),
-            message: isExtForbidden ? '已存盘（阿里禁分享此后缀）' : (relayRes.message || '已存盘（待实名建链）'),
+            code,
+            message: msg,
             brandKitAttached: relayRes.brandKitAttached || [],
           });
+          livePerProvider[srcProvider] = {
+            ...livePerProvider[srcProvider],
+            ok: true,
+            status: 'saved_no_share',
+            savedNoShare: true,
+            needRealName,
+            progress: 100,
+            shareUrl: '',
+            accountId: relayRes.accountId || '',
+            remotePath: relayRes.remotePath || '',
+            code,
+            message: classified?.shortLabel || msg,
+          };
         } else {
           aggregatedLinks.push({
             provider: relayRes.provider,
@@ -545,15 +1216,35 @@ export class CrossDiskBridgeEngine {
             accountId: relayRes.accountId,
             brandKitAttached: relayRes.brandKitAttached || [],
           });
+          livePerProvider[srcProvider] = {
+            ...livePerProvider[srcProvider],
+            ok: true,
+            status: 'succeeded',
+            progress: 100,
+            shareUrl: relayRes.shareUrl,
+            passcode: relayRes.passcode || '',
+            accountId: relayRes.accountId || '',
+            code: 'OK',
+            message: '同盘秒转并建链成功',
+          };
         }
       } else {
         const msg = relayRes.message || `${srcMeta?.name || srcProvider} 同盘秒转存失败`;
         errors.push({ track: 'A_same_disk', provider: srcProvider, code: relayRes.code || 'RELAY_FAILED', message: msg });
         trackResults.push({ track: 'A_same_disk', provider: srcProvider, ok: false, code: relayRes.code, message: msg });
+        livePerProvider[srcProvider] = {
+          ...livePerProvider[srcProvider],
+          ok: false,
+          status: 'failed',
+          progress: 100,
+          code: relayRes.code || 'RELAY_FAILED',
+          message: msg,
+        };
       }
+      report({ progress: crossDiskTargets.length > 0 ? 16 : 95, stage: `same_disk_done_${srcProvider}`, currentProvider: srcProvider, speedBps: 0 }, { force: true });
     }
 
-    // ==================== 轨道 B：异构跨盘桥接（零落盘优先 + 保原目录结构逐文件接力） ====================
+    // ==================== 轨道 B：异构跨盘桥接（智能双模：整包高速暂存独立多盘队列 / 零落盘单拉并发扇出） ====================
     if (crossDiskTargets.length > 0) {
       if (isCancelled()) {
         return {
@@ -575,20 +1266,23 @@ export class CrossDiskBridgeEngine {
         for (const t of crossDiskTargets) {
           errors.push({ track: 'B_cross_disk', provider: t, code: 'SOURCE_DOWNLOAD_UNSUPPORTED', message: msg });
           trackResults.push({ track: 'B_cross_disk', provider: t, ok: false, code: 'SOURCE_DOWNLOAD_UNSUPPORTED', message: msg });
+          livePerProvider[t] = { ...livePerProvider[t], ok: false, status: 'failed', code: 'SOURCE_DOWNLOAD_UNSUPPORTED', message: msg };
         }
       } else {
-        const srcAccountRow = this.pool.selectNextAccount(srcProvider, {
-          preferredAccountId: String(accountIdMap[srcProvider] || '').trim(),
-        });
+        const srcPreferredId = this._resolveEffectiveAccountId(srcProvider, accountIdMap[srcProvider]);
+        const srcAccountRow =
+          this.pool.selectNextAccount(srcProvider, { preferredAccountId: srcPreferredId }) ||
+          (srcPreferredId ? this.pool.selectNextAccount(srcProvider, { preferredAccountId: '' }) : null);
         if (!srcAccountRow) {
           const msg = `跨盘桥接需要先在「号池节点」添加至少 1 个源网盘（${srcMeta.name}）账号以获取高速下载直链`;
           for (const t of crossDiskTargets) {
             errors.push({ track: 'B_cross_disk', provider: t, code: 'SOURCE_ACCOUNT_REQUIRED', message: msg });
             trackResults.push({ track: 'B_cross_disk', provider: t, ok: false, code: 'SOURCE_ACCOUNT_REQUIRED', message: msg });
+            livePerProvider[t] = { ...livePerProvider[t], ok: false, status: 'failed', code: 'SOURCE_ACCOUNT_REQUIRED', message: msg };
           }
         } else {
           const srcClient = this.pool._createClientForRow(srcAccountRow);
-          const localJobDir = path.join(this.tmpBridgeRoot, safeJobId);
+          const localJobDir = path.join(effectiveTmpRoot, safeJobId);
           const cloudTempRelDir = `${BRIDGE_CLOUD_TEMP_ROOT}/${safeJobId}`;
           cleanup.localDir = localJobDir;
           cleanup.sourceTempDir = `/${cloudTempRelDir}`;
@@ -707,7 +1401,7 @@ export class CrossDiskBridgeEngine {
             const targetStates = [];
             for (const tp of crossDiskTargets) {
               const tMeta = getProviderMeta(tp);
-              const preferredAccountId = String(accountIdMap[tp] || '').trim();
+              const preferredAccountId = this._resolveEffectiveAccountId(tp, accountIdMap[tp]);
               if (typeof this.pool.inspectTargetQuotaCapacity === 'function') {
                 const cap = this.pool.inspectTargetQuotaCapacity(tp, {
                   requiredBytes: totalSizeBytes,
@@ -717,6 +1411,7 @@ export class CrossDiskBridgeEngine {
                   const msg = `号池中暂无可用的 ${tMeta?.name || tp} 账号（请先在「号池节点」添加并探活就绪）`;
                   errors.push({ track: 'B_cross_disk', provider: tp, code: 'NO_AVAILABLE_ACCOUNT', message: msg });
                   trackResults.push({ track: 'B_cross_disk', provider: tp, ok: false, code: 'NO_AVAILABLE_ACCOUNT', message: msg });
+                  livePerProvider[tp] = { ...livePerProvider[tp], ok: false, status: 'failed', totalFiles: totalFileCount, totalBytes: totalSizeBytes, code: 'NO_AVAILABLE_ACCOUNT', message: msg };
                   continue;
                 }
                 if (cap.knownQuota && !cap.enough && totalSizeBytes > 0) {
@@ -738,15 +1433,19 @@ export class CrossDiskBridgeEngine {
                     requiredBytes: totalSizeBytes,
                     freeBytes: cap.maxFreeBytes,
                   });
+                  livePerProvider[tp] = { ...livePerProvider[tp], ok: false, status: 'failed', totalFiles: totalFileCount, totalBytes: totalSizeBytes, code: 'TARGET_DISK_QUOTA_EXCEEDED', message: msg };
                   continue;
                 }
               }
 
-              const targetRow = this.pool.selectNextAccount(tp, { preferredAccountId });
+              const targetRow =
+                this.pool.selectNextAccount(tp, { preferredAccountId }) ||
+                (preferredAccountId ? this.pool.selectNextAccount(tp, { preferredAccountId: '' }) : null);
               if (!targetRow) {
                 const msg = `号池中暂无可用的 ${tMeta?.name || tp} 账号（请先在「号池节点」添加并探活就绪）`;
                 errors.push({ track: 'B_cross_disk', provider: tp, code: 'NO_AVAILABLE_ACCOUNT', message: msg });
                 trackResults.push({ track: 'B_cross_disk', provider: tp, ok: false, code: 'NO_AVAILABLE_ACCOUNT', message: msg });
+                livePerProvider[tp] = { ...livePerProvider[tp], ok: false, status: 'failed', totalFiles: totalFileCount, totalBytes: totalSizeBytes, code: 'NO_AVAILABLE_ACCOUNT', message: msg };
                 continue;
               }
               const targetClient = this.pool._createClientForRow(targetRow);
@@ -754,6 +1453,7 @@ export class CrossDiskBridgeEngine {
                 const msg = `${tMeta?.name || tp} 驱动暂不支持直传写入`;
                 errors.push({ track: 'B_cross_disk', provider: tp, code: 'CAPABILITY_UNSUPPORTED', message: msg });
                 trackResults.push({ track: 'B_cross_disk', provider: tp, ok: false, code: 'CAPABILITY_UNSUPPORTED', message: msg });
+                livePerProvider[tp] = { ...livePerProvider[tp], ok: false, status: 'failed', totalFiles: totalFileCount, totalBytes: totalSizeBytes, code: 'CAPABILITY_UNSUPPORTED', message: msg };
                 continue;
               }
 
@@ -787,7 +1487,15 @@ export class CrossDiskBridgeEngine {
                 shareRootDirFsId: '',
                 shareRootDirPath: '',
                 dirCache: new Map(),
+                dirPromises: new Map(),
+                existingDirPromises: new Map(),
                 uploadedItems: [],
+                skippedExistingCount: 0,
+                completedFiles: 0,
+                uploadedBytes: 0,
+                inFlightBytes: new Map(),
+                startedAt: 0,
+                hadStagedDiskParallel: false,
                 hadRapidUpload: false,
                 hadZeroDiskStream: false,
                 hadRollingCache: false,
@@ -799,22 +1507,160 @@ export class CrossDiskBridgeEngine {
             }
 
             if (targetStates.length === 0) {
-              report({ progress: 92, stage: 'bridge_targets_preflight_blocked', speedBps: 0 });
+              report({ progress: 92, stage: 'bridge_targets_preflight_blocked', speedBps: 0 }, { force: true });
             } else {
-              // 计算本地滚动中转安全配额（零落盘目标 0 B 占盘，绝不受本机硬盘容量限制；仅需落盘降级的单文件执行单文件熔断校验）
-              const diskStats = this.getDiskSpaceFn(this.tmpBridgeRoot);
+              // ==================== 智能双模决策引擎 ====================
+              const diskStats = this.getDiskSpaceFn(effectiveTmpRoot);
+              const diskFreeBytes = Math.max(0, Number(diskStats?.freeBytes || 0));
               const prefCrossMax = Number(this.db?.getPreference?.('crossDiskMaxBytes') || DEFAULT_CROSS_DISK_MAX_BYTES);
               const quota = computeBridgeCacheLimit({
-                freeBytes: diskStats?.freeBytes || 0,
+                freeBytes: diskFreeBytes,
                 crossDiskMaxBytes: prefCrossMax,
               });
 
+              const thresholdBytes = bridgeCfg.thresholdBytes;
+              const requestedCacheMode = bridgeCfg.bridgeCacheMode;
+              const wantStagedDisk =
+                requestedCacheMode === 'staged_disk' ||
+                (requestedCacheMode === 'smart' && totalSizeBytes <= thresholdBytes);
+              const requiredStagedBytes = totalSizeBytes + STAGED_DISK_SAFETY_MARGIN_BYTES;
+              const hasEnoughDiskForStaged = diskFreeBytes >= requiredStagedBytes;
+              const useStagedDiskParallel = wantStagedDisk && hasEnoughDiskForStaged;
+
+              bridgeStrategy = {
+                requestedMode: requestedCacheMode,
+                effectiveMode: useStagedDiskParallel ? 'staged_disk_parallel' : 'zero_disk',
+                thresholdGb: bridgeCfg.bridgeDiskThresholdGb,
+                thresholdBytes,
+                diskFreeBytes,
+                requiredStagedBytes,
+                resolvedTempDir: effectiveTmpRoot,
+                fallbackReason: '',
+              };
+
+              if (wantStagedDisk && !hasEnoughDiskForStaged) {
+                bridgeFallbackNotice = '当前磁盘可用空间不足整包暂存，已自动切回零落盘流式引擎';
+                bridgeStrategy.fallbackReason = 'INSUFFICIENT_DISK_FOR_STAGED';
+                activeTransferMode = 'zero_disk_stream';
+                report(
+                  {
+                    progress: 27,
+                    stage: 'bridge_fallback_zero_disk',
+                    transferMode: 'zero_disk_stream',
+                    notice: bridgeFallbackNotice,
+                    speedBps: 0,
+                  },
+                  { force: true }
+                );
+              } else if (useStagedDiskParallel) {
+                activeTransferMode = 'staged_disk_parallel';
+              } else {
+                activeTransferMode = 'zero_disk_stream';
+              }
+
+              // 传统滚动单文件熔断保护：在零落盘降级通道或用户显式收紧 crossDiskMaxBytes 时拦截无流式能力目标的超大单文件
               const needsRollingInitially = targetStates.some((st) => !st.canZeroDisk);
               const maxSingleFileBytes = filesToBridge.reduce((m, f) => Math.max(m, Number(f.size || 0)), 0);
-              if (needsRollingInitially && maxSingleFileBytes > quota.limitBytes) {
+              const strictRollingLimitActive = !useStagedDiskParallel || (requestedCacheMode !== 'staged_disk' && prefCrossMax < DEFAULT_CROSS_DISK_MAX_BYTES);
+              if (needsRollingInitially && strictRollingLimitActive && maxSingleFileBytes > quota.limitBytes) {
                 const msg = `跨盘临时缓存熔断保护触发：待滚动中转单文件体积 ${formatBytesHuman(maxSingleFileBytes)} 超过安全上限 ${formatBytesHuman(quota.limitBytes)}（min(本机剩余空间的 50%=${formatBytesHuman(quota.halfFreeBytes)}, 配置上限=${formatBytesHuman(quota.configuredMaxBytes)})），已中断防止爆盘`;
                 throw Object.assign(new Error(msg), { code: 'BRIDGE_DISK_QUOTA_EXCEEDED', quota, totalSizeBytes, maxSingleFileBytes });
               }
+
+              // 初始化所有活跃跨盘目标盘的实时进度元数据
+              for (const st of targetStates) {
+                livePerProvider[st.provider] = {
+                  ...livePerProvider[st.provider],
+                  status: 'waiting',
+                  progress: 0,
+                  completedFiles: 0,
+                  totalFiles: filesToBridge.length,
+                  uploadedBytes: 0,
+                  totalBytes: totalSizeBytes,
+                  speedBps: 0,
+                  currentFile: '',
+                  transferMode: useStagedDiskParallel ? 'staged_disk_parallel' : 'zero_disk_stream',
+                  message: useStagedDiskParallel ? '待上传（源盘整包拉取中）' : '准备中',
+                };
+              }
+
+              // 实时计算并推送单个目标盘的独立进度（同时驱动总进度平滑前进）
+              const computeOverallCrossProgress = () => {
+                if (targetStates.length === 0) return 90;
+                const sumPct = targetStates.reduce((acc, s) => {
+                  const lp = livePerProvider[s.provider];
+                  if (!lp) return acc;
+                  if (['succeeded', 'saved_no_share', 'failed'].includes(lp.status)) return acc + 100;
+                  return acc + Math.max(0, Math.min(99, Number(lp.progress || 0)));
+                }, 0);
+                const avgPct = sumPct / targetStates.length;
+                return useStagedDiskParallel
+                  ? Math.min(96, 58 + Math.round(avgPct * 0.38))
+                  : Math.min(95, 28 + Math.round(avgPct * 0.67));
+              };
+
+              const computeAggregateUploadSpeed = () =>
+                targetStates.reduce((acc, s) => {
+                  const lp = livePerProvider[s.provider];
+                  return acc + (lp && lp.status === 'running' ? Number(lp.speedBps || 0) : 0);
+                }, 0);
+
+              const updateTargetLiveProgress = (st, patch = {}, { force = false, stageOverride = '' } = {}) => {
+                if (!st) return;
+                const prev = livePerProvider[st.provider] || {};
+                const inFlightSum = [...st.inFlightBytes.values()].reduce((a, b) => a + Number(b || 0), 0);
+                const curUploaded = Math.min(totalSizeBytes || Number.MAX_SAFE_INTEGER, st.uploadedBytes + inFlightSum);
+                const elapsed = st.startedAt > 0 ? Math.max(0.05, (Date.now() - st.startedAt) / 1000) : 0.05;
+                const computedSpeed = st.startedAt > 0 ? Math.round(curUploaded / elapsed) : 0;
+                const computedPct =
+                  totalSizeBytes > 0
+                    ? Math.min(99, Math.round((curUploaded / totalSizeBytes) * 100))
+                    : Math.min(99, Math.round((st.completedFiles / Math.max(1, filesToBridge.length)) * 100));
+
+                const nextStatus = patch.status || (st.failed ? 'failed' : prev.status || 'running');
+                const nextPct = patch.progress !== undefined ? patch.progress : nextStatus === 'running' ? computedPct : prev.progress || 0;
+                const nextCompleted = patch.completedFiles !== undefined ? patch.completedFiles : st.completedFiles;
+                const nextTransferMode = patch.transferMode || prev.transferMode || (useStagedDiskParallel ? 'staged_disk_parallel' : 'zero_disk_stream');
+                const nextMsg =
+                  patch.message !== undefined
+                    ? patch.message
+                    : nextStatus === 'running'
+                      ? `上传中 ${nextCompleted}/${filesToBridge.length} (${nextPct}%)`
+                      : prev.message || '';
+
+                livePerProvider[st.provider] = {
+                  ...prev,
+                  provider: st.provider,
+                  providerName: st.meta?.name || st.provider,
+                  track: 'B_cross_disk',
+                  status: nextStatus,
+                  progress: nextPct,
+                  completedFiles: nextCompleted,
+                  totalFiles: filesToBridge.length,
+                  uploadedBytes: patch.uploadedBytes !== undefined ? patch.uploadedBytes : curUploaded,
+                  totalBytes: totalSizeBytes,
+                  speedBps: patch.speedBps !== undefined ? patch.speedBps : nextStatus === 'running' ? computedSpeed : 0,
+                  currentFile: patch.currentFile !== undefined ? patch.currentFile : prev.currentFile || '',
+                  transferMode: nextTransferMode,
+                  localDiskPeakBytes: Math.max(Number(prev.localDiskPeakBytes || 0), Number(st.localDiskPeakBytes || 0)),
+                  message: nextMsg,
+                  ...patch,
+                };
+
+                report(
+                  {
+                    progress: computeOverallCrossProgress(),
+                    stage: stageOverride || (useStagedDiskParallel ? 'staged_uploading' : `bridge_uploading_${st.provider}`),
+                    speedBps: computeAggregateUploadSpeed(),
+                    currentProvider: st.provider,
+                    currentFile: livePerProvider[st.provider].currentFile,
+                    fileIndex: nextCompleted,
+                    fileTotal: filesToBridge.length,
+                    _throttled: !force,
+                  },
+                  { force }
+                );
+              };
 
               // B3. 为每个目标盘准备基准目录（多文件时建立独立顶层目录以保原目录结构，单文件直接放 /HeyangPan_Bridge）
               const useDedicatedRootDir = filesToBridge.length > 1;
@@ -874,386 +1720,160 @@ export class CrossDiskBridgeEngine {
                     curKey = nextKey;
                     continue;
                   }
-                  const created = await ensureProviderChildDir(st.client, st.provider, {
-                    parentId: curDirId,
-                    parentPath: curDirPath,
-                    dirName: seg,
-                  });
-                  if (!created.ok) return created;
-                  curDirId = created.dirId ?? curDirId;
-                  curDirPath = created.dirPath || `${curDirPath}/${seg}`;
-                  st.dirCache.set(nextKey, { dirId: curDirId, dirPath: curDirPath });
+                  let pending = st.dirPromises.get(nextKey);
+                  if (!pending) {
+                    const pId = curDirId;
+                    const pPath = curDirPath;
+                    pending = ensureProviderChildDir(st.client, st.provider, {
+                      parentId: pId,
+                      parentPath: pPath,
+                      dirName: seg,
+                    }).then((created) => {
+                      if (created?.ok) {
+                        const resolved = {
+                          dirId: created.dirId ?? pId,
+                          dirPath: created.dirPath || `${pPath}/${seg}`,
+                        };
+                        st.dirCache.set(nextKey, resolved);
+                        return { ok: true, ...resolved };
+                      }
+                      st.dirPromises.delete(nextKey);
+                      return created;
+                    });
+                    st.dirPromises.set(nextKey, pending);
+                  }
+                  const created = await pending;
+                  if (!created?.ok) return created;
+                  curDirId = created.dirId;
+                  curDirPath = created.dirPath;
                   curKey = nextKey;
                 }
                 return { ok: true, dirId: curDirId, dirPath: curDirPath };
               };
 
-              for (const st of targetStates) {
-                await initTargetRoot(st);
-              }
+              const getTargetExistingFiles = (st, relDirKey, targetDir) => {
+                if (st.existingDirPromises.has(relDirKey)) {
+                  return st.existingDirPromises.get(relDirKey);
+                }
+                const p = listTargetDirExistingMap(st.client, st.provider, {
+                  dirId: targetDir.dirId,
+                  dirPath: targetDir.dirPath,
+                }).catch(() => new Map());
+                st.existingDirPromises.set(relDirKey, p);
+                return p;
+              };
 
-              // B4. 逐文件接力管道（零落盘纯内存分片优先 + 逐文件滚动落盘秒删降级，100% 保留原始子目录树）
+              // 并发初始化所有异构目标盘根目录（从 N 倍串行降为 1 轮并发）
+              await Promise.all(targetStates.map((st) => initTargetRoot(st)));
+
+              // B4. 工业级高速跨盘引擎：单次拉取 + 全哈希同流计算 + 已存在完整文件秒跳过 + 多目标盘并发扇出 + 小文件流水线并发
+              let completedFileCount = 0;
               let completedFileBytes = 0;
 
-              for (let fi = 0; fi < filesToBridge.length; fi++) {
-                if (isCancelled()) {
-                  throw Object.assign(new Error('跨盘桥接任务已取消'), { code: 'CANCELLED' });
-                }
-                const activeStates = targetStates.filter((s) => !s.failed);
-                if (activeStates.length === 0) break;
+              const pullSourceWithCandidates = async ({ dlInfo, fidParam, mode = 'ram', localPath = '', onProgressCb = null }) => {
+                let activeDl = dlInfo;
+                let pullRes = null;
+                let activeUrl = '';
+                let activeHeaders = {};
 
-                const f = filesToBridge[fi];
-                const relParts = String(f.relPath || f.file_name || `file_${fi + 1}`)
-                  .split(/[\\/]+/)
-                  .map((seg, idx, arr) => sanitizeFileName(seg, idx === arr.length - 1 ? `file_${fi + 1}` : `dir_${idx}`))
-                  .filter(Boolean);
-                const safeFileName = relParts[relParts.length - 1] || sanitizeFileName(f.file_name, `file_${fi + 1}`);
-                const relDirParts = relParts.slice(0, -1);
-                const mimeType = guessMimeType(safeFileName);
-                const fidParam =
-                  srcProvider === 'baidu'
-                    ? { fs_id: f.fs_id, fid: f.fid, path: f.path, file_name: f.file_name, size: f.size }
-                    : f.fid;
-
-                const fileBasePct = 28 + Math.round((fi / Math.max(1, filesToBridge.length)) * 62);
-                const fileSpanPct = Math.max(2, Math.round(62 / Math.max(1, filesToBridge.length)));
-
-                const zeroDiskTargets = activeStates.filter((s) => s.canZeroDisk);
-                const rollingTargets = activeStates.filter((s) => !s.canZeroDisk);
-                const fallbackToRollingTargets = [];
-
-                // ---------- B4-A. 零落盘纯内存分片管道（0 B 写盘，多零落盘目标共享 1 次 Pass 1 哈希） ----------
-                if (zeroDiskTargets.length > 0) {
-                  let dlInfo = null;
-                  let hashRes = null;
-                  let activeDownloadUrl = '';
-                  let activeDownloadHeaders = {};
-                  try {
-                    dlInfo = await srcClient.getDownloadUrl(fidParam);
-                    if (dlInfo?.ok && dlInfo.download_url) {
-                      report({
-                        progress: Math.min(92, fileBasePct + Math.round(fileSpanPct * 0.15)),
-                        stage: `bridge_zero_disk_hash_${srcProvider}`,
-                        speedBps: 0,
-                      });
-                      this._emitPulse({
-                        type: 'bridge_zero_disk_hash',
-                        fromProvider: srcProvider,
-                        toProvider: zeroDiskTargets[0].provider,
-                        provider: srcProvider,
-                        providers: [srcProvider, ...zeroDiskTargets.map((s) => s.provider)],
-                        stage: 3,
-                        transferMode: 'zero_disk_stream',
-                        localDiskPeakBytes: 0,
-                        speedBps: 0,
-                        bytesPerSec: 0,
-                        label: `零落盘内存特征计算 · ${safeFileName}`,
-                      });
-
-                      const hashProgressCb = (p) => {
-                        const speedBps = Number(p.speedBps || 0);
-                        const pct = Math.min(92, fileBasePct + Math.round(((p.percent || 0) / 100) * fileSpanPct * 0.35));
-                        report({ progress: pct, stage: `bridge_zero_disk_hash_${srcProvider}`, speedBps });
-                        this._emitPulse({
-                          type: 'bridge_zero_disk_hash',
-                          fromProvider: srcProvider,
-                          toProvider: zeroDiskTargets[0].provider,
-                          provider: srcProvider,
-                          providers: [srcProvider, ...zeroDiskTargets.map((s) => s.provider)],
-                          stage: 3,
-                          transferMode: 'zero_disk_stream',
-                          localDiskPeakBytes: 0,
-                          speedBps,
-                          bytesPerSec: speedBps,
-                          progress: pct,
-                          label: `零落盘流式校验 ${srcMeta.name}（0 B 落盘）`,
-                        });
-                      };
-
-                      const streamCandidates = [
-                        { url: dlInfo.download_url, headers: dlInfo.headers || {} },
-                        ...(Array.isArray(dlInfo.fallback_urls)
-                          ? dlInfo.fallback_urls.map((fb) => ({ url: fb.url, headers: fb.headers || dlInfo.headers || {} }))
-                          : []),
-                      ];
-
-                      for (let ci = 0; ci < streamCandidates.length; ci++) {
-                        const cand = streamCandidates[ci];
-                        hashRes = await streamComputeSourceHashes({
-                          url: cand.url,
-                          headers: cand.headers,
-                          httpClient: srcClient.httpClient,
-                          blockSize: 4 * 1024 * 1024,
-                          provider: srcProvider,
-                          onProgress: hashProgressCb,
-                        });
-                        if (hashRes?.ok) {
-                          activeDownloadUrl = cand.url;
-                          activeDownloadHeaders = {
-                            ...cand.headers,
-                            ...(hashRes.resolvedCookie ? { Cookie: hashRes.resolvedCookie } : {}),
-                          };
-                          break;
-                        }
-                        if (![401, 403, 410, 412].includes(Number(hashRes?.http_status || 0))) {
-                          break;
-                        }
-                      }
-
-                      // 若仍命中 412 / 403（如夸克临时签名 Cookie 失效或百度会话需刷新），主动刷新直链与 Cookie 重试一次 Pass 1
-                      if (!hashRes?.ok && [401, 403, 412].includes(Number(hashRes?.http_status || 0))) {
-                        const freshDl = await srcClient.getDownloadUrl(fidParam, { retryAttempt: 1, refreshSession: true }).catch(() => null);
-                        if (freshDl?.ok && freshDl.download_url) {
-                          const retryHash = await streamComputeSourceHashes({
-                            url: freshDl.download_url,
-                            headers: freshDl.headers || {},
-                            httpClient: srcClient.httpClient,
-                            blockSize: 4 * 1024 * 1024,
-                            provider: srcProvider,
-                            onProgress: hashProgressCb,
-                          });
-                          hashRes = retryHash;
-                          if (retryHash?.ok) {
-                            dlInfo = freshDl;
-                            activeDownloadUrl = freshDl.download_url;
-                            activeDownloadHeaders = {
-                              ...(freshDl.headers || {}),
-                              ...(retryHash.resolvedCookie ? { Cookie: retryHash.resolvedCookie } : {}),
-                            };
-                          }
-                        }
-                      }
-                    }
-                  } catch (err) {
-                    hashRes = { ok: false, code: 'STREAM_HASH_ERROR', message: sanitizeDiagnosticMessage(err?.message || err) };
-                  }
-
-                  if (!dlInfo?.ok || !hashRes?.ok) {
-                    // 源直链提取或 Pass 1 失败时，若源盘有 downloadFileToLocal 且目标有 uploadLocalFile，则优雅降级到逐文件滚动缓存
-                    for (const st of zeroDiskTargets) {
-                      if (typeof srcClient.downloadFileToLocal === 'function' && typeof st.client.uploadLocalFile === 'function') {
-                        fallbackToRollingTargets.push(st);
-                      } else {
-                        st.failed = true;
-                        st.failCode = hashRes?.code || dlInfo?.code || 'SOURCE_STREAM_FAILED';
-                        st.failMessage = hashRes?.message || dlInfo?.message || `零落盘读取源文件 ${safeFileName} 失败`;
-                      }
-                    }
-                  } else {
-                    const effSize = Number(hashRes.size || f.size || 0);
-                    for (let ti = 0; ti < zeroDiskTargets.length; ti++) {
-                      const st = zeroDiskTargets[ti];
-                      if (isCancelled()) throw Object.assign(new Error('跨盘桥接任务已取消'), { code: 'CANCELLED' });
-
-                      const targetDir = await ensureTargetRelDir(st, relDirParts);
-                      if (!targetDir.ok) {
-                        st.failed = true;
-                        st.failCode = targetDir.code || 'TARGET_SUBDIR_FAILED';
-                        st.failMessage = targetDir.message || `创建目标子目录失败`;
-                        continue;
-                      }
-
-                      const reader = createRemoteChunkReader({
-                        initialUrl: activeDownloadUrl || dlInfo.download_url,
-                        headers: Object.keys(activeDownloadHeaders).length > 0 ? activeDownloadHeaders : dlInfo.headers || {},
-                        getFreshUrl: () => srcClient.getDownloadUrl(fidParam, { retryAttempt: 1, refreshSession: true }),
-                        totalSize: effSize,
-                        httpClient: srcClient.httpClient,
-                      });
-                      const upStartedAt = Date.now();
-                      let upRes;
-                      try {
-                        upRes = await uploadStreamToTargetDir(st.client, st.provider, {
-                          fileName: safeFileName,
-                          size: effSize,
-                          md5: hashRes.md5,
-                          sha1: hashRes.sha1,
-                          sha256: hashRes.sha256,
-                          blockMd5List: hashRes.blockMd5List,
-                          mimeType,
-                          dirId: targetDir.dirId,
-                          dirPath: targetDir.dirPath,
-                          readChunk: reader.readChunk,
-                          onProgress: (p) => {
-                            const elapsed = Math.max(0.05, (Date.now() - upStartedAt) / 1000);
-                            const speedBps = p.uploadedBytes ? Math.round(Number(p.uploadedBytes) / elapsed) : 0;
-                            const pct = Math.min(94, fileBasePct + Math.round(fileSpanPct * (0.35 + ((p.percent || 0) / 100) * 0.65)));
-                            report({ progress: pct, stage: `bridge_zero_disk_upload_${st.provider}`, speedBps });
-                            this._emitPulse({
-                              type: 'bridge_uploading',
-                              fromProvider: srcProvider,
-                              toProvider: st.provider,
-                              provider: st.provider,
-                              providers: [srcProvider, st.provider],
-                              stage: 4,
-                              transferMode: 'zero_disk_stream',
-                              localDiskPeakBytes: 0,
-                              speedBps,
-                              bytesPerSec: speedBps,
-                              progress: pct,
-                              label: `零落盘分片接力 · ${srcMeta.name} → ${st.meta?.name || st.provider}`,
-                            });
-                          },
-                        });
-                      } finally {
-                        await reader.close();
-                      }
-
-                      if (upRes?.ok) {
-                        const isInstant = Boolean(upRes.rapid_upload || upRes.transferMode === 'zero_disk_instant');
-                        if (isInstant) st.hadRapidUpload = true;
-                        else st.hadZeroDiskStream = true;
-                        const remoteId = String(upRes.fid || upRes.file_id || upRes.fs_id || upRes.id || upRes.remote_path || '').trim();
-                        st.uploadedItems.push({
-                          fid: remoteId,
-                          fsId: upRes.fs_id ?? remoteId,
-                          remotePath: String(upRes.remote_path || `${targetDir.dirPath}/${safeFileName}`),
-                          fileName: safeFileName,
-                          size: effSize,
-                          rapidUpload: isInstant,
-                          transferMode: isInstant ? 'zero_disk_instant' : 'zero_disk_stream',
-                        });
-                      } else if (
-                        (upRes?.code === 'FALLBACK_ROLLING_CACHE' || upRes?.code === 'STREAM_CHUNK_READ_FAILED') &&
-                        typeof srcClient.downloadFileToLocal === 'function' &&
-                        typeof st.client.uploadLocalFile === 'function'
-                      ) {
-                        fallbackToRollingTargets.push(st);
-                      } else {
-                        st.failed = true;
-                        st.failCode = upRes?.code || 'TARGET_UPLOAD_FAILED';
-                        st.failMessage = upRes?.message || `零落盘直传 ${st.meta?.name || st.provider} 失败`;
-                      }
-                    }
-                  }
-                }
-
-                // ---------- B4-B. 逐文件滚动中转降级通道（下载单文件 → 推送 → 立即秒删释放本机硬盘） ----------
-                const needRollingTargets = [...rollingTargets, ...fallbackToRollingTargets].filter((s) => !s.failed);
-                if (needRollingTargets.length > 0) {
-                  if (Number(f.size || 0) > quota.limitBytes) {
-                    const msg = `跨盘临时缓存熔断保护触发：单文件 ${safeFileName} 体积 ${formatBytesHuman(f.size)} 超过安全上限 ${formatBytesHuman(quota.limitBytes)}，已中断防止爆盘`;
-                    throw Object.assign(new Error(msg), { code: 'BRIDGE_DISK_QUOTA_EXCEEDED', quota, totalSizeBytes });
-                  }
-
-                  fs.mkdirSync(localJobDir, { recursive: true });
-                  const singleLocalPath = path.join(localJobDir, ...relParts);
-                  fs.mkdirSync(path.dirname(singleLocalPath), { recursive: true });
-
-                  try {
-                    const dlRes = await srcClient.downloadFileToLocal(fidParam, singleLocalPath, (p) => {
-                      const speedBps = Number(p.speedBps || 0);
-                      const pct = Math.min(92, fileBasePct + Math.round(((p.percent || 0) / 100) * fileSpanPct * 0.45));
-                      report({ progress: pct, stage: `bridge_downloading_${srcProvider}`, speedBps });
-                      this._emitPulse({
-                        type: 'bridge_downloading',
-                        fromProvider: srcProvider,
-                        toProvider: needRollingTargets[0].provider,
-                        provider: srcProvider,
-                        providers: [srcProvider, ...needRollingTargets.map((s) => s.provider)],
-                        stage: 3,
-                        transferMode: 'rolling_file_cache',
-                        speedBps,
-                        bytesPerSec: speedBps,
-                        progress: pct,
-                        label: `逐文件滚动拉取 ${srcMeta.name} → 缓存`,
-                      });
+                const runOnce = async (url, headers) => {
+                  if (mode === 'hash_only') {
+                    return streamComputeSourceHashes({
+                      url,
+                      headers,
+                      httpClient: srcClient.httpClient,
+                      blockSize: 4 * 1024 * 1024,
+                      provider: srcProvider,
+                      onProgress: onProgressCb,
                     });
+                  }
+                  return singlePullSourceWithHashes({
+                    url,
+                    headers,
+                    httpClient: srcClient.httpClient,
+                    blockSize: 4 * 1024 * 1024,
+                    provider: srcProvider,
+                    maxRamBytes: SINGLE_PULL_RAM_MAX_BYTES,
+                    localPath: mode === 'disk' ? localPath : '',
+                    onProgress: onProgressCb,
+                  });
+                };
 
-                    if (!dlRes?.ok) {
-                      throw Object.assign(new Error(dlRes?.message || `从 ${srcMeta.name} 下载 ${safeFileName} 失败`), {
-                        code: dlRes?.code || 'SOURCE_DOWNLOAD_FAILED',
-                      });
-                    }
-                    const fileBytes = Number(dlRes.size || (fs.existsSync(singleLocalPath) ? fs.statSync(singleLocalPath).size : 0) || f.size || 0);
-                    localDiskPeakBytes = Math.max(localDiskPeakBytes, fileBytes);
+                const streamCandidates = [
+                  { url: activeDl.download_url, headers: activeDl.headers || {} },
+                  ...(Array.isArray(activeDl.fallback_urls)
+                    ? activeDl.fallback_urls.map((fb) => ({ url: fb.url, headers: fb.headers || activeDl.headers || {} }))
+                    : []),
+                ];
 
-                    for (const st of needRollingTargets) {
-                      if (isCancelled()) throw Object.assign(new Error('跨盘桥接任务已取消'), { code: 'CANCELLED' });
-                      const targetDir = await ensureTargetRelDir(st, relDirParts);
-                      if (!targetDir.ok) {
-                        st.failed = true;
-                        st.failCode = targetDir.code || 'TARGET_SUBDIR_FAILED';
-                        st.failMessage = targetDir.message || '创建目标子目录失败';
-                        continue;
-                      }
-                      const upStartedAt = Date.now();
-                      const upRes = await uploadLocalFileToTargetDir(st.client, st.provider, {
-                        localPath: singleLocalPath,
-                        dirId: targetDir.dirId,
-                        dirPath: targetDir.dirPath,
-                        fileName: safeFileName,
-                        onProgress: (p) => {
-                          const elapsed = Math.max(0.05, (Date.now() - upStartedAt) / 1000);
-                          const speedBps = p.uploadedBytes ? Math.round(Number(p.uploadedBytes) / elapsed) : 0;
-                          const pct = Math.min(94, fileBasePct + Math.round(fileSpanPct * (0.45 + ((p.percent || 0) / 100) * 0.55)));
-                          report({ progress: pct, stage: `bridge_uploading_${st.provider}`, speedBps });
-                          this._emitPulse({
-                            type: 'bridge_uploading',
-                            fromProvider: srcProvider,
-                            toProvider: st.provider,
-                            provider: st.provider,
-                            providers: [srcProvider, st.provider],
-                            stage: 4,
-                            transferMode: 'rolling_file_cache',
-                            localDiskPeakBytes,
-                            speedBps,
-                            bytesPerSec: speedBps,
-                            progress: pct,
-                            label: `跨盘滚动上传 · ${srcMeta.name} → ${st.meta?.name || st.provider}`,
-                          });
-                        },
-                      });
+                for (let ci = 0; ci < streamCandidates.length; ci++) {
+                  const cand = streamCandidates[ci];
+                  pullRes = await runOnce(cand.url, cand.headers);
+                  if (pullRes?.ok) {
+                    activeUrl = cand.url;
+                    activeHeaders = {
+                      ...cand.headers,
+                      ...(pullRes.resolvedCookie ? { Cookie: pullRes.resolvedCookie } : {}),
+                    };
+                    break;
+                  }
+                  if (pullRes?.code === 'RAM_LIMIT_EXCEEDED') break;
+                  if (![401, 403, 410, 412].includes(Number(pullRes?.http_status || 0))) break;
+                }
 
-                      if (!upRes?.ok || upRes.verified === false) {
-                        st.failed = true;
-                        st.failCode = upRes?.code || 'TARGET_UPLOAD_FAILED';
-                        st.failMessage = upRes?.message || `上传到 ${st.meta?.name || st.provider} 失败`;
-                        continue;
-                      }
-                      st.hadRollingCache = true;
-                      st.localDiskPeakBytes = Math.max(st.localDiskPeakBytes, fileBytes);
-                      const remoteId = String(upRes.fid || upRes.file_id || upRes.fs_id || upRes.id || upRes.remote_path || '').trim();
-                      st.uploadedItems.push({
-                        fid: remoteId,
-                        fsId: upRes.fs_id ?? remoteId,
-                        remotePath: String(upRes.remote_path || `${targetDir.dirPath}/${safeFileName}`),
-                        fileName: safeFileName,
-                        size: fileBytes,
-                        rapidUpload: Boolean(upRes.rapid_upload),
-                        transferMode: 'rolling_file_cache',
-                      });
-                    }
-                  } finally {
-                    // 逐文件传完立即物理删除本地临时文件释放硬盘空间，确保多文件不叠加占盘！
-                    try {
-                      if (fs.existsSync(singleLocalPath)) fs.rmSync(singleLocalPath, { force: true });
-                    } catch {
-                      // 仍由外层 finally 兜底清理整个 localJobDir
+                // 命中 401/403/412（如夸克临时签名 Cookie 过期或百度直链会话需刷新）时主动刷新直链重试一次
+                if (!pullRes?.ok && pullRes?.code !== 'RAM_LIMIT_EXCEEDED' && [401, 403, 412].includes(Number(pullRes?.http_status || 0))) {
+                  const freshDl = await srcClient.getDownloadUrl(fidParam, { retryAttempt: 1, refreshSession: true }).catch(() => null);
+                  if (freshDl?.ok && freshDl.download_url) {
+                    const retryRes = await runOnce(freshDl.download_url, freshDl.headers || {});
+                    pullRes = retryRes;
+                    if (retryRes?.ok) {
+                      activeDl = freshDl;
+                      activeUrl = freshDl.download_url;
+                      activeHeaders = {
+                        ...(freshDl.headers || {}),
+                        ...(retryRes.resolvedCookie ? { Cookie: retryRes.resolvedCookie } : {}),
+                      };
                     }
                   }
                 }
 
-                completedFileBytes += Number(f.size || 0);
-              }
+                return { dlInfo: activeDl, pullRes, activeUrl, activeHeaders };
+              };
 
-              // B5. 目标盘收尾：投放品牌配套件 + 统一创建分享链 + 汇总逐盘回执
-              for (const st of targetStates) {
+              // 统一单目标盘收尾器（品牌配套件投放 + 建链 + 阿里云盘每日限额/禁分享后缀/UC待实名优雅归类 + 实时推送每盘完成状态）
+              const finalizeSingleTarget = async (st) => {
                 const tp = st.provider;
+                const out = {
+                  link: null,
+                  trackResult: null,
+                  error: null,
+                  attached: [],
+                  warnings: [],
+                  googleBackup: null,
+                };
                 if (st.failed || st.uploadedItems.length === 0) {
                   const msg = st.failMessage || `同步到 ${st.meta?.name || tp} 失败`;
                   const code = st.failCode || 'TARGET_UPLOAD_FAILED';
-                  errors.push({ track: 'B_cross_disk', provider: tp, code, message: msg });
-                  trackResults.push({ track: 'B_cross_disk', provider: tp, ok: false, code, message: msg });
-                  continue;
+                  out.error = { track: 'B_cross_disk', provider: tp, code, message: msg };
+                  out.trackResult = { track: 'B_cross_disk', provider: tp, ok: false, code, message: msg };
+                  updateTargetLiveProgress(
+                    st,
+                    { ok: false, status: 'failed', progress: 100, speedBps: 0, code, message: msg },
+                    { force: true, stageOverride: `bridge_target_failed_${tp}` }
+                  );
+                  return out;
                 }
 
-                const targetTransferMode = st.hadRollingCache
-                  ? 'rolling_file_cache'
-                  : st.hadZeroDiskStream
-                    ? 'zero_disk_stream'
-                    : 'zero_disk_instant';
-                const targetPeakBytes = st.hadRollingCache ? st.localDiskPeakBytes : 0;
+                const targetTransferMode = st.hadStagedDiskParallel
+                  ? 'staged_disk_parallel'
+                  : st.hadRollingCache
+                    ? 'rolling_file_cache'
+                    : st.hadZeroDiskStream
+                      ? 'zero_disk_stream'
+                      : 'zero_disk_instant';
+                const targetPeakBytes =
+                  st.hadStagedDiskParallel || st.hadRollingCache ? Number(st.localDiskPeakBytes || 0) : 0;
 
                 // 品牌配套件投放（严格尊重 skipGoogleColdBackup 与 privateOnly）
                 let targetAttached = [];
@@ -1272,19 +1892,19 @@ export class CrossDiskBridgeEngine {
                     track: 'B_cross_disk',
                     mode: 'remote_dir',
                   }));
-                  if (targetAttached.length > 0) brandKitAttached.push(...targetAttached);
+                  if (targetAttached.length > 0) out.attached.push(...targetAttached);
                   if (Array.isArray(bkRes.warnings) && bkRes.warnings.length > 0) {
-                    brandKitWarnings.push(...bkRes.warnings);
+                    out.warnings.push(...bkRes.warnings);
                   }
                 }
 
                 if (tp === 'google_drive') {
-                  googleBackupStatus = 'backed_up';
-                  googleBackupPath =
+                  const gdPath =
                     st.uploadedItems.length === 1
                       ? String(st.uploadedItems[0].remotePath || '')
                       : String(st.shareRootDirPath || st.rootDirPath || '');
-                  trackResults.push({
+                  out.googleBackup = { status: 'backed_up', path: gdPath };
+                  out.trackResult = {
                     track: 'B_cross_disk',
                     provider: 'google_drive',
                     ok: true,
@@ -1293,10 +1913,29 @@ export class CrossDiskBridgeEngine {
                     localDiskPeakBytes: targetPeakBytes,
                     preserveStructure: true,
                     fileCount: st.uploadedItems.length,
-                    remotePath: googleBackupPath,
+                    skippedExistingCount: st.skippedExistingCount || 0,
+                    remotePath: gdPath,
                     accountId: st.row.id,
                     brandKitAttached: targetAttached,
-                  });
+                  };
+                  updateTargetLiveProgress(
+                    st,
+                    {
+                      ok: true,
+                      status: 'succeeded',
+                      progress: 100,
+                      completedFiles: filesToBridge.length,
+                      uploadedBytes: totalSizeBytes,
+                      speedBps: 0,
+                      transferMode: targetTransferMode,
+                      localDiskPeakBytes: targetPeakBytes,
+                      remotePath: gdPath,
+                      accountId: st.row.id,
+                      code: 'OK',
+                      message: 'Google Drive 冷备完成',
+                    },
+                    { force: true, stageOverride: 'bridge_target_done_google_drive' }
+                  );
                   this._emitPulse({
                     type: 'bridge_target_done',
                     fromProvider: srcProvider,
@@ -1310,7 +1949,7 @@ export class CrossDiskBridgeEngine {
                     bytesPerSec: 0,
                     label: `跨盘冷备完成 · ${st.meta?.name || tp}`,
                   });
-                  continue;
+                  return out;
                 }
 
                 // 组装待分享目标 ID：多文件且拥有顶层专属目录 ID 时，直接整目录一键分享（100% 保原目录树+品牌件）
@@ -1346,40 +1985,29 @@ export class CrossDiskBridgeEngine {
                   });
                   if (shareRes?.ok && shareRes.share_url) {
                     share = { shareUrl: shareRes.share_url, passcode: shareRes.passcode || '' };
-                  } else if (
-                    shareRes?.code === 'ALIYUN_SHARE_EXT_FORBIDDEN' ||
-                    /with extension .* share not allowed|FileExtensionNotSupported|ShareLinkForbidden/i.test(String(shareRes?.message || ''))
-                  ) {
-                    savedNoShareReason = {
-                      code: 'ALIYUN_SHARE_EXT_FORBIDDEN',
-                      needRealName: false,
-                      lastReason: 'saved_no_share_ext_forbidden',
-                      shortLabel: '已存盘（阿里禁分享此后缀）',
-                      message: shareRes?.message || '阿里云盘官方禁止公开分享该类型文件后缀（如 .zip/.rar/.exe），文件已安全存入您的阿里云盘',
-                    };
-                  } else if (
-                    shareRes?.code === 'UC_REAL_NAME_REQUIRED' ||
-                    shareRes?.code === 'CAIYUN_REAL_NAME_REQUIRED' ||
-                    /未实名|实名认证/.test(String(shareRes?.message || ''))
-                  ) {
-                    savedNoShareReason = {
-                      code: shareRes?.code || 'UC_REAL_NAME_REQUIRED',
-                      needRealName: true,
-                      lastReason: 'saved_no_share_need_realname',
-                      shortLabel: '已存盘（待实名建链）',
-                      message: shareRes?.message || `${st.meta?.name || tp} 文件已存盘，完成实名认证后可补建公开分享链`,
-                    };
                   } else {
-                    const msg = shareRes?.message || `${st.meta?.name || tp} 上传成功但未能创建公开分享链`;
-                    errors.push({ track: 'B_cross_disk', provider: tp, code: shareRes?.code || 'TARGET_SHARE_MISSING', message: msg });
-                    trackResults.push({ track: 'B_cross_disk', provider: tp, ok: false, code: shareRes?.code || 'TARGET_SHARE_MISSING', message: msg });
-                    continue;
+                    const classified = classifySavedNoShareError(shareRes, st.meta?.name || tp);
+                    if (classified) {
+                      savedNoShareReason = classified;
+                    } else {
+                      const msg = shareRes?.message || `${st.meta?.name || tp} 上传成功但未能创建公开分享链`;
+                      const code = shareRes?.code || 'TARGET_SHARE_MISSING';
+                      out.error = { track: 'B_cross_disk', provider: tp, code, message: msg };
+                      out.trackResult = { track: 'B_cross_disk', provider: tp, ok: false, code, message: msg };
+                      updateTargetLiveProgress(
+                        st,
+                        { ok: false, status: 'failed', progress: 100, speedBps: 0, code, message: msg },
+                        { force: true, stageOverride: `bridge_target_failed_${tp}` }
+                      );
+                      return out;
+                    }
                   }
                 }
 
                 if (savedNoShareReason) {
                   const savedRemoteDir = st.shareRootDirPath || st.rootDirPath || st.uploadedItems[0]?.remotePath || '';
-                  aggregatedLinks.push({
+                  const isDailyLimit = savedNoShareReason.code === 'ALIYUN_SHARE_DAILY_LIMIT';
+                  out.link = {
                     provider: tp,
                     shareUrl: '',
                     passcode: '',
@@ -1390,8 +2018,8 @@ export class CrossDiskBridgeEngine {
                     isVoid: false,
                     lastReason: savedNoShareReason.lastReason || 'saved_no_share_need_realname',
                     remotePath: savedRemoteDir,
-                  });
-                  trackResults.push({
+                  };
+                  out.trackResult = {
                     track: 'B_cross_disk',
                     provider: tp,
                     ok: true,
@@ -1402,6 +2030,7 @@ export class CrossDiskBridgeEngine {
                     localDiskPeakBytes: targetPeakBytes,
                     preserveStructure: true,
                     fileCount: st.uploadedItems.length,
+                    skippedExistingCount: st.skippedExistingCount || 0,
                     shareUrl: '',
                     passcode: '',
                     accountId: st.row.id,
@@ -1409,9 +2038,29 @@ export class CrossDiskBridgeEngine {
                     remotePath: savedRemoteDir,
                     remotePaths: st.uploadedItems.map((it) => it.remotePath),
                     code: savedNoShareReason.code,
-                    message: savedNoShareReason.shortLabel || '已存盘（待实名建链）',
+                    message: isDailyLimit ? savedNoShareReason.message : (savedNoShareReason.shortLabel || '已存盘（待实名建链）'),
                     brandKitAttached: targetAttached,
-                  });
+                  };
+                  updateTargetLiveProgress(
+                    st,
+                    {
+                      ok: true,
+                      status: 'saved_no_share',
+                      savedNoShare: true,
+                      needRealName: Boolean(savedNoShareReason.needRealName),
+                      progress: 100,
+                      completedFiles: filesToBridge.length,
+                      uploadedBytes: totalSizeBytes,
+                      speedBps: 0,
+                      transferMode: targetTransferMode,
+                      localDiskPeakBytes: targetPeakBytes,
+                      remotePath: savedRemoteDir,
+                      accountId: st.row.id,
+                      code: savedNoShareReason.code,
+                      message: savedNoShareReason.shortLabel || savedNoShareReason.message,
+                    },
+                    { force: true, stageOverride: `bridge_target_done_${tp}` }
+                  );
                   this._emitPulse({
                     type: 'bridge_target_done',
                     fromProvider: srcProvider,
@@ -1423,27 +2072,32 @@ export class CrossDiskBridgeEngine {
                     localDiskPeakBytes: targetPeakBytes,
                     speedBps: 0,
                     bytesPerSec: 0,
-                    label: `跨盘已存盘 · ${st.meta?.name || tp}（${savedNoShareReason.needRealName ? '待实名建链' : '禁分享后缀'}）`,
+                    label: `跨盘已存盘 · ${st.meta?.name || tp}（${isDailyLimit ? '今日建链达上限' : savedNoShareReason.needRealName ? '待实名建链' : '禁分享后缀'}）`,
                   });
-                  continue;
+                  return out;
                 }
 
                 if (!share?.shareUrl) {
                   const msg = `${st.meta?.name || tp} 上传成功但未能创建公开分享链`;
-                  errors.push({ track: 'B_cross_disk', provider: tp, code: 'TARGET_SHARE_MISSING', message: msg });
-                  trackResults.push({ track: 'B_cross_disk', provider: tp, ok: false, code: 'TARGET_SHARE_MISSING', message: msg });
-                  continue;
+                  out.error = { track: 'B_cross_disk', provider: tp, code: 'TARGET_SHARE_MISSING', message: msg };
+                  out.trackResult = { track: 'B_cross_disk', provider: tp, ok: false, code: 'TARGET_SHARE_MISSING', message: msg };
+                  updateTargetLiveProgress(
+                    st,
+                    { ok: false, status: 'failed', progress: 100, speedBps: 0, code: 'TARGET_SHARE_MISSING', message: msg },
+                    { force: true, stageOverride: `bridge_target_failed_${tp}` }
+                  );
+                  return out;
                 }
 
-                aggregatedLinks.push({
+                out.link = {
                   provider: tp,
                   shareUrl: share.shareUrl,
                   passcode: share.passcode || '',
                   accountId: st.row.id || '',
                   status: 'alive',
                   alive: true,
-                });
-                trackResults.push({
+                };
+                out.trackResult = {
                   track: 'B_cross_disk',
                   provider: tp,
                   ok: true,
@@ -1451,14 +2105,34 @@ export class CrossDiskBridgeEngine {
                   localDiskPeakBytes: targetPeakBytes,
                   preserveStructure: true,
                   fileCount: st.uploadedItems.length,
+                  skippedExistingCount: st.skippedExistingCount || 0,
                   shareUrl: share.shareUrl,
                   passcode: share.passcode || '',
                   accountId: st.row.id,
                   remoteDir: st.shareRootDirPath || st.rootDirPath,
                   remotePaths: st.uploadedItems.map((it) => it.remotePath),
                   brandKitAttached: targetAttached,
-                });
-
+                };
+                updateTargetLiveProgress(
+                  st,
+                  {
+                    ok: true,
+                    status: 'succeeded',
+                    progress: 100,
+                    completedFiles: filesToBridge.length,
+                    uploadedBytes: totalSizeBytes,
+                    speedBps: 0,
+                    transferMode: targetTransferMode,
+                    localDiskPeakBytes: targetPeakBytes,
+                    shareUrl: share.shareUrl,
+                    passcode: share.passcode || '',
+                    accountId: st.row.id,
+                    remotePath: st.shareRootDirPath || st.rootDirPath,
+                    code: 'OK',
+                    message: `成功 · ${filesToBridge.length}/${filesToBridge.length}`,
+                  },
+                  { force: true, stageOverride: `bridge_target_done_${tp}` }
+                );
                 this._emitPulse({
                   type: 'bridge_target_done',
                   fromProvider: srcProvider,
@@ -1472,6 +2146,1097 @@ export class CrossDiskBridgeEngine {
                   bytesPerSec: 0,
                   label: `跨盘建链完成 · ${st.meta?.name || tp}${targetPeakBytes === 0 ? '（零落盘）' : ''}`,
                 });
+                return out;
+              };
+
+              let finalizedList = [];
+
+              if (useStagedDiskParallel) {
+                // ==================== 模式 1：staged_disk_parallel（整包 3 路高速暂存 + 独立多盘全速并发队列） ====================
+                const preparedFiles = filesToBridge.map((f, fi) => {
+                  const relParts = String(f.relPath || f.file_name || `file_${fi + 1}`)
+                    .split(/[\\/]+/)
+                    .map((seg, idx, arr) => sanitizeFileName(seg, idx === arr.length - 1 ? `file_${fi + 1}` : `dir_${idx}`))
+                    .filter(Boolean);
+                  const safeFileName = relParts[relParts.length - 1] || sanitizeFileName(f.file_name, `file_${fi + 1}`);
+                  const relDirParts = relParts.slice(0, -1);
+                  const relDirKey = relDirParts.join('/');
+                  const expectedSize = Math.max(0, Number(f.size || 0));
+                  const fidParam =
+                    srcProvider === 'baidu'
+                      ? { fs_id: f.fs_id, fid: f.fid, path: f.path, file_name: f.file_name, size: f.size }
+                      : f.fid;
+                  return {
+                    fi,
+                    f,
+                    relParts,
+                    safeFileName,
+                    relDirParts,
+                    relDirKey,
+                    mimeType: guessMimeType(safeFileName),
+                    expectedSize,
+                    fidParam,
+                    localPath: path.join(localJobDir, ...relParts),
+                  };
+                });
+
+                // 阶段 1.0：按目录去重并发检查各目标盘是否已存在同名同大小完整文件（若所有盘都已有某文件，连下载都省了！）
+                const uniqueRelDirs = new Map();
+                for (const item of preparedFiles) {
+                  if (!uniqueRelDirs.has(item.relDirKey)) uniqueRelDirs.set(item.relDirKey, item.relDirParts);
+                }
+
+                const targetDirMaps = new Map(); // st -> Map<relDirKey, targetDir>
+                const preSkippedByState = new Map(); // st -> Map<fi, existing>
+                await Promise.all(
+                  targetStates.map(async (st) => {
+                    targetDirMaps.set(st, new Map());
+                    preSkippedByState.set(st, new Map());
+                    if (st.failed) return;
+                    for (const [relDirKey, relDirParts] of uniqueRelDirs.entries()) {
+                      if (st.failed) break;
+                      const targetDir = await ensureTargetRelDir(st, relDirParts);
+                      if (!targetDir?.ok) {
+                        st.failed = true;
+                        st.failCode = targetDir?.code || 'TARGET_SUBDIR_FAILED';
+                        st.failMessage = targetDir?.message || '创建目标子目录失败';
+                        updateTargetLiveProgress(
+                          st,
+                          { ok: false, status: 'failed', progress: 100, code: st.failCode, message: st.failMessage },
+                          { force: true }
+                        );
+                        break;
+                      }
+                      targetDirMaps.get(st).set(relDirKey, targetDir);
+                      const existingMap = await getTargetExistingFiles(st, relDirKey, targetDir);
+                      for (const item of preparedFiles) {
+                        if (item.relDirKey !== relDirKey || item.expectedSize <= 0) continue;
+                        const existing = existingMap.get(item.safeFileName);
+                        if (existing && Number(existing.size || 0) === item.expectedSize) {
+                          preSkippedByState.get(st).set(item.fi, existing);
+                        }
+                      }
+                    }
+                  })
+                );
+
+                const aliveStatesAfterPreflight = targetStates.filter((s) => !s.failed);
+                const filesNeedingDownload = preparedFiles.filter((item) =>
+                  aliveStatesAfterPreflight.some((st) => !preSkippedByState.get(st)?.has(item.fi))
+                );
+
+                // 阶段 1.1：源盘 3 路并发整包高速拉取 + 单遍同步计算全量哈希（MD5/SHA1/SHA256/4MB blockMd5List）
+                const stagedFileMeta = new Map(); // fi -> { localPath, size, md5, sha1, sha256, blockMd5List }
+                let stagedDiskBytes = 0;
+                const downloadTotalBytes = filesNeedingDownload.reduce((s, it) => s + it.expectedSize, 0);
+                let doneDlFiles = 0;
+                let doneDlBytes = 0;
+                const inFlightDlBytes = new Map();
+                const dlStartedAt = Date.now();
+                let lastDlReportAt = 0;
+
+                const reportStagedDownload = (currentFileName = '', { force = false } = {}) => {
+                  const now = Date.now();
+                  if (!force && now - lastDlReportAt < 100) return;
+                  lastDlReportAt = now;
+                  const activeBytes = [...inFlightDlBytes.values()].reduce((a, b) => a + Number(b || 0), 0);
+                  const downloadedBytes = Math.min(downloadTotalBytes || Number.MAX_SAFE_INTEGER, doneDlBytes + activeBytes);
+                  const elapsed = Math.max(0.05, (now - dlStartedAt) / 1000);
+                  const speedBps = Math.round(downloadedBytes / elapsed);
+                  const percent =
+                    filesNeedingDownload.length === 0
+                      ? 100
+                      : downloadTotalBytes > 0
+                        ? Math.min(100, Math.round((downloadedBytes / downloadTotalBytes) * 100))
+                        : Math.min(100, Math.round((doneDlFiles / filesNeedingDownload.length) * 100));
+                  latestDownloadProgress = {
+                    completedFiles: doneDlFiles,
+                    totalFiles: filesNeedingDownload.length,
+                    downloadedBytes,
+                    totalBytes: downloadTotalBytes,
+                    percent,
+                    speedBps,
+                    currentFile: currentFileName,
+                  };
+                  const overallPct = Math.min(58, 28 + Math.round(percent * 0.3));
+                  report(
+                    {
+                      progress: overallPct,
+                      stage: 'staged_downloading',
+                      speedBps,
+                      transferMode: 'staged_disk_parallel',
+                      downloadProgress: { ...latestDownloadProgress },
+                      currentFile: currentFileName,
+                      fileIndex: doneDlFiles,
+                      fileTotal: filesNeedingDownload.length,
+                    },
+                    { force }
+                  );
+                };
+
+                if (filesNeedingDownload.length > 0 && aliveStatesAfterPreflight.length > 0) {
+                  fs.mkdirSync(localJobDir, { recursive: true });
+                  reportStagedDownload(filesNeedingDownload[0].safeFileName, { force: true });
+
+                  const downloadOneStagedFile = async (item) => {
+                    if (isCancelled()) throw Object.assign(new Error('跨盘桥接任务已取消'), { code: 'CANCELLED' });
+                    fs.mkdirSync(path.dirname(item.localPath), { recursive: true });
+
+                    const onDlProg = (p) => {
+                      const dlBytes = Math.max(0, Number(p?.downloadedBytes ?? p?.hashedBytes ?? 0));
+                      inFlightDlBytes.set(item.fi, dlBytes);
+                      reportStagedDownload(item.safeFileName, { force: false });
+                      const speedBps = Number(p?.speedBps || latestDownloadProgress?.speedBps || 0);
+                      this._emitPulse({
+                        type: 'bridge_downloading',
+                        fromProvider: srcProvider,
+                        toProvider: aliveStatesAfterPreflight[0].provider,
+                        provider: srcProvider,
+                        providers: [srcProvider, ...aliveStatesAfterPreflight.map((s) => s.provider)],
+                        stage: 3,
+                        transferMode: 'staged_disk_parallel',
+                        localDiskPeakBytes: Math.max(localDiskPeakBytes, stagedDiskBytes + dlBytes),
+                        speedBps,
+                        bytesPerSec: speedBps,
+                        progress: Math.min(58, 28 + Math.round((latestDownloadProgress?.percent || 0) * 0.3)),
+                        label: `整包高速暂存拉取 · ${srcMeta.name} (${doneDlFiles}/${filesNeedingDownload.length})`,
+                      });
+                    };
+
+                    let meta = null;
+                    if (typeof srcClient.getDownloadUrl === 'function') {
+                      let dlInfo = null;
+                      try {
+                        dlInfo = await srcClient.getDownloadUrl(item.fidParam);
+                      } catch (err) {
+                        dlInfo = { ok: false, code: 'SOURCE_STREAM_FAILED', message: sanitizeDiagnosticMessage(err?.message || err) };
+                      }
+                      if (dlInfo?.ok && dlInfo.download_url) {
+                        const pulled = await pullSourceWithCandidates({
+                          dlInfo,
+                          fidParam: item.fidParam,
+                          mode: 'disk',
+                          localPath: item.localPath,
+                          onProgressCb: onDlProg,
+                        });
+                        if (pulled.pullRes?.ok) {
+                          meta = {
+                            localPath: item.localPath,
+                            size: Number(pulled.pullRes.size || item.expectedSize || 0),
+                            md5: pulled.pullRes.md5,
+                            sha1: pulled.pullRes.sha1,
+                            sha256: pulled.pullRes.sha256,
+                            blockMd5List: pulled.pullRes.blockMd5List,
+                          };
+                        } else if (typeof srcClient.downloadFileToLocal !== 'function') {
+                          throw Object.assign(
+                            new Error(pulled.pullRes?.message || `从 ${srcMeta.name} 拉取 ${item.safeFileName} 失败`),
+                            { code: pulled.pullRes?.code || 'SOURCE_DOWNLOAD_FAILED' }
+                          );
+                        }
+                      } else if (typeof srcClient.downloadFileToLocal !== 'function') {
+                        throw Object.assign(
+                          new Error(dlInfo?.message || `获取 ${srcMeta.name} 下载直链失败`),
+                          { code: dlInfo?.code || 'SOURCE_STREAM_FAILED' }
+                        );
+                      }
+                    }
+
+                    // 兜底：若驱动无 getDownloadUrl 或直链流拉取失败，调用 downloadFileToLocal 并单遍补算哈希
+                    if (!meta) {
+                      if (typeof srcClient.downloadFileToLocal !== 'function') {
+                        throw Object.assign(new Error(`源盘 ${srcMeta.name} 缺少文件下载能力`), { code: 'SOURCE_DOWNLOAD_UNSUPPORTED' });
+                      }
+                      const dlRes = await srcClient.downloadFileToLocal(item.fidParam, item.localPath, onDlProg);
+                      if (!dlRes?.ok) {
+                        throw Object.assign(new Error(dlRes?.message || `从 ${srcMeta.name} 下载 ${item.safeFileName} 失败`), {
+                          code: dlRes?.code || 'SOURCE_DOWNLOAD_FAILED',
+                        });
+                      }
+                      const hashes = await computeLocalFileFullHashes(item.localPath);
+                      meta = {
+                        localPath: item.localPath,
+                        size: Number(hashes.size || dlRes.size || item.expectedSize || 0),
+                        md5: hashes.md5,
+                        sha1: hashes.sha1,
+                        sha256: hashes.sha256,
+                        blockMd5List: hashes.blockMd5List,
+                      };
+                    }
+
+                    inFlightDlBytes.delete(item.fi);
+                    doneDlFiles += 1;
+                    doneDlBytes += meta.size;
+                    stagedDiskBytes += meta.size;
+                    localDiskPeakBytes = Math.max(localDiskPeakBytes, stagedDiskBytes);
+                    stagedFileMeta.set(item.fi, meta);
+                    reportStagedDownload(item.safeFileName, { force: true });
+                  };
+
+                  // 3 路并发下载池
+                  let nextDlIdx = 0;
+                  let dlErr = null;
+                  const dlWorker = async () => {
+                    while (!dlErr) {
+                      if (isCancelled()) {
+                        dlErr = Object.assign(new Error('跨盘桥接任务已取消'), { code: 'CANCELLED' });
+                        return;
+                      }
+                      const idx = nextDlIdx++;
+                      if (idx >= filesNeedingDownload.length) return;
+                      try {
+                        await downloadOneStagedFile(filesNeedingDownload[idx]);
+                      } catch (err) {
+                        if (!dlErr) dlErr = err;
+                        return;
+                      }
+                    }
+                  };
+                  const workerCount = Math.min(STAGED_DOWNLOAD_CONCURRENCY, filesNeedingDownload.length);
+                  await Promise.all(Array.from({ length: workerCount }, () => dlWorker()));
+                  if (dlErr) throw dlErr;
+                } else {
+                  reportStagedDownload('', { force: true });
+                }
+
+                // 阶段 2：多盘完全独立全速并发上传管道（快盘绝不等慢盘！各自传完立刻建链并推送 SSE 变绿！）
+                const runStagedTargetPipeline = async (st) => {
+                  if (st.failed) {
+                    return finalizeSingleTarget(st);
+                  }
+                  st.startedAt = Date.now();
+                  st.hadStagedDiskParallel = true;
+                  st.localDiskPeakBytes = stagedDiskBytes;
+
+                  const skippedMap = preSkippedByState.get(st) || new Map();
+                  const dirMap = targetDirMaps.get(st) || new Map();
+                  const pendingForTarget = [];
+
+                  for (const item of preparedFiles) {
+                    const targetDir = dirMap.get(item.relDirKey) || { dirId: st.rootDirId, dirPath: st.rootDirPath };
+                    const existing = skippedMap.get(item.fi);
+                    if (existing) {
+                      st.hadRapidUpload = true;
+                      st.skippedExistingCount += 1;
+                      st.completedFiles += 1;
+                      st.uploadedBytes += item.expectedSize;
+                      st.uploadedItems.push({
+                        fid: existing.fid,
+                        fsId: existing.fsId ?? existing.fid,
+                        remotePath: existing.remotePath || `${targetDir.dirPath}/${item.safeFileName}`,
+                        fileName: item.safeFileName,
+                        size: item.expectedSize,
+                        rapidUpload: true,
+                        skippedExisting: true,
+                        transferMode: 'staged_disk_parallel',
+                      });
+                    } else {
+                      pendingForTarget.push({ item, targetDir });
+                    }
+                  }
+
+                  updateTargetLiveProgress(
+                    st,
+                    {
+                      status: 'running',
+                      transferMode: 'staged_disk_parallel',
+                      currentFile: pendingForTarget[0]?.item?.safeFileName || preparedFiles[0]?.safeFileName || '',
+                      message:
+                        pendingForTarget.length === 0
+                          ? `已存在秒跳过 ${st.completedFiles}/${filesToBridge.length}，正在建链...`
+                          : `上传中 ${st.completedFiles}/${filesToBridge.length} (${totalSizeBytes > 0 ? Math.min(99, Math.round((st.uploadedBytes / totalSizeBytes) * 100)) : 0}%)`,
+                    },
+                    { force: true, stageOverride: 'staged_uploading' }
+                  );
+
+                  const uploadOneToStagedTarget = async ({ item, targetDir }) => {
+                    if (st.failed) return;
+                    if (isCancelled()) throw Object.assign(new Error('跨盘桥接任务已取消'), { code: 'CANCELLED' });
+                    const meta = stagedFileMeta.get(item.fi);
+                    if (!meta || !fs.existsSync(meta.localPath)) {
+                      st.failed = true;
+                      st.failCode = 'STAGED_FILE_MISSING';
+                      st.failMessage = `本地暂存文件缺失：${item.safeFileName}`;
+                      updateTargetLiveProgress(st, { ok: false, status: 'failed', code: st.failCode, message: st.failMessage }, { force: true });
+                      return;
+                    }
+
+                    const onTargetFileProgress = (p) => {
+                      const upBytes = Math.max(0, Number(p?.uploadedBytes ?? (p?.percent ? Math.round((p.percent / 100) * meta.size) : 0)));
+                      st.inFlightBytes.set(item.fi, Math.min(meta.size, upBytes));
+                      updateTargetLiveProgress(
+                        st,
+                        {
+                          status: 'running',
+                          currentFile: item.safeFileName,
+                          transferMode: 'staged_disk_parallel',
+                        },
+                        { force: false, stageOverride: 'staged_uploading' }
+                      );
+                      const lp = livePerProvider[st.provider];
+                      this._emitPulse({
+                        type: 'bridge_uploading',
+                        fromProvider: srcProvider,
+                        toProvider: st.provider,
+                        provider: st.provider,
+                        providers: [srcProvider, st.provider],
+                        stage: 4,
+                        transferMode: 'staged_disk_parallel',
+                        localDiskPeakBytes: stagedDiskBytes,
+                        speedBps: lp?.speedBps || 0,
+                        bytesPerSec: lp?.speedBps || 0,
+                        progress: lp?.progress || 0,
+                        label: `独立多盘全速直传 · ${st.meta?.name || st.provider} (${st.completedFiles}/${filesToBridge.length})`,
+                      });
+                    };
+
+                    let upRes = null;
+                    const preferStreamWithPrecomputedHash =
+                      typeof st.client.uploadFromStreamSource === 'function' &&
+                      (typeof st.client.supportsZeroDiskStream !== 'function' || st.client.supportsZeroDiskStream());
+
+                    if (preferStreamWithPrecomputedHash) {
+                      const localReadChunk = async (offset, len) => {
+                        const s = Math.max(0, Number(offset || 0));
+                        const l = Math.max(0, Number(len || 0));
+                        return l > 0 ? readFileSlice(meta.localPath, s, l) : Buffer.alloc(0);
+                      };
+                      upRes = await uploadStreamToTargetDir(st.client, st.provider, {
+                        fileName: item.safeFileName,
+                        size: meta.size,
+                        md5: meta.md5,
+                        sha1: meta.sha1,
+                        sha256: meta.sha256,
+                        blockMd5List: meta.blockMd5List,
+                        mimeType: item.mimeType,
+                        dirId: targetDir.dirId,
+                        dirPath: targetDir.dirPath,
+                        readChunk: localReadChunk,
+                        onProgress: onTargetFileProgress,
+                      });
+                      if (
+                        !upRes?.ok &&
+                        (upRes?.code === 'FALLBACK_ROLLING_CACHE' || upRes?.code === 'STREAM_CHUNK_READ_FAILED') &&
+                        typeof st.client.uploadLocalFile === 'function'
+                      ) {
+                        upRes = await uploadLocalFileToTargetDir(st.client, st.provider, {
+                          localPath: meta.localPath,
+                          dirId: targetDir.dirId,
+                          dirPath: targetDir.dirPath,
+                          fileName: item.safeFileName,
+                          onProgress: onTargetFileProgress,
+                        });
+                      }
+                    } else if (typeof st.client.uploadLocalFile === 'function') {
+                      upRes = await uploadLocalFileToTargetDir(st.client, st.provider, {
+                        localPath: meta.localPath,
+                        dirId: targetDir.dirId,
+                        dirPath: targetDir.dirPath,
+                        fileName: item.safeFileName,
+                        onProgress: onTargetFileProgress,
+                      });
+                    } else {
+                      upRes = { ok: false, code: 'CAPABILITY_UNSUPPORTED', message: `${st.meta?.name || st.provider} 不支持上传接口` };
+                    }
+
+                    st.inFlightBytes.delete(item.fi);
+
+                    if (!upRes?.ok || upRes.verified === false) {
+                      if (!st.failed) {
+                        st.failed = true;
+                        st.failCode = upRes?.code || 'TARGET_UPLOAD_FAILED';
+                        st.failMessage = upRes?.message || `上传到 ${st.meta?.name || st.provider} 失败`;
+                        updateTargetLiveProgress(
+                          st,
+                          { ok: false, status: 'failed', progress: 100, speedBps: 0, code: st.failCode, message: st.failMessage },
+                          { force: true, stageOverride: `bridge_target_failed_${st.provider}` }
+                        );
+                      }
+                      return;
+                    }
+
+                    const isInstant = Boolean(upRes.rapid_upload || upRes.transferMode === 'zero_disk_instant');
+                    if (isInstant) st.hadRapidUpload = true;
+                    const remoteId = String(upRes.fid || upRes.file_id || upRes.fs_id || upRes.id || upRes.remote_path || '').trim();
+                    st.uploadedItems.push({
+                      fid: remoteId,
+                      fsId: upRes.fs_id ?? remoteId,
+                      remotePath: String(upRes.remote_path || `${targetDir.dirPath}/${item.safeFileName}`),
+                      fileName: item.safeFileName,
+                      size: meta.size,
+                      rapidUpload: isInstant,
+                      transferMode: 'staged_disk_parallel',
+                    });
+                    st.completedFiles += 1;
+                    st.uploadedBytes += meta.size;
+                    updateTargetLiveProgress(
+                      st,
+                      {
+                        status: 'running',
+                        currentFile: item.safeFileName,
+                        transferMode: 'staged_disk_parallel',
+                      },
+                      { force: true, stageOverride: 'staged_uploading' }
+                    );
+                  };
+
+                  // 单盘内支持 2 路小文件并发（<=32MB）+ 大文件（>32MB）顺次独占直传，本盘异常绝不影响其他盘！
+                  try {
+                    const targetInFlight = new Set();
+                    for (const entry of pendingForTarget) {
+                      if (st.failed) break;
+                      if (isCancelled()) throw Object.assign(new Error('跨盘桥接任务已取消'), { code: 'CANCELLED' });
+                      const isLarge = entry.item.expectedSize > BRIDGE_PIPELINE_SMALL_FILE_MAX_BYTES;
+                      if (isLarge && targetInFlight.size > 0) {
+                        await Promise.all([...targetInFlight]);
+                        if (st.failed) break;
+                      }
+                      while (targetInFlight.size >= STAGED_UPLOAD_SMALL_FILE_CONCURRENCY) {
+                        await Promise.race([...targetInFlight]);
+                        if (st.failed) break;
+                      }
+                      if (st.failed) break;
+                      const p = uploadOneToStagedTarget(entry)
+                        .catch((err) => {
+                          if (err?.code === 'CANCELLED') throw err;
+                          if (!st.failed) {
+                            st.failed = true;
+                            st.failCode = err?.code || 'TARGET_UPLOAD_FAILED';
+                            st.failMessage = sanitizeDiagnosticMessage(err?.message || err || `上传到 ${st.meta?.name || st.provider} 异常`);
+                            updateTargetLiveProgress(
+                              st,
+                              { ok: false, status: 'failed', progress: 100, speedBps: 0, code: st.failCode, message: st.failMessage },
+                              { force: true }
+                            );
+                          }
+                        })
+                        .finally(() => {
+                          targetInFlight.delete(p);
+                        });
+                      targetInFlight.add(p);
+                      if (isLarge) {
+                        await p;
+                      }
+                    }
+                    if (targetInFlight.size > 0) {
+                      await Promise.all([...targetInFlight]);
+                    }
+                  } catch (err) {
+                    if (err?.code === 'CANCELLED') throw err;
+                    if (!st.failed) {
+                      st.failed = true;
+                      st.failCode = err?.code || 'TARGET_UPLOAD_FAILED';
+                      st.failMessage = sanitizeDiagnosticMessage(err?.message || err || `上传到 ${st.meta?.name || st.provider} 异常`);
+                    }
+                  }
+
+                  // 本盘全部文件传完后立即在本盘独立 Worker 中建链并实时变绿上报！
+                  return finalizeSingleTarget(st);
+                };
+
+                finalizedList = await Promise.all(targetStates.map((st) => runStagedTargetPipeline(st)));
+              } else {
+                // ==================== 模式 2：零落盘单拉并发扇出引擎（同样每盘独立实时进度上报） ====================
+                const processSingleFile = async (fi) => {
+                  if (isCancelled()) {
+                    throw Object.assign(new Error('跨盘桥接任务已取消'), { code: 'CANCELLED' });
+                  }
+                  const activeStates = targetStates.filter((s) => !s.failed);
+                  if (activeStates.length === 0) return;
+
+                  const f = filesToBridge[fi];
+                  const relParts = String(f.relPath || f.file_name || `file_${fi + 1}`)
+                    .split(/[\\/]+/)
+                    .map((seg, idx, arr) => sanitizeFileName(seg, idx === arr.length - 1 ? `file_${fi + 1}` : `dir_${idx}`))
+                    .filter(Boolean);
+                  const safeFileName = relParts[relParts.length - 1] || sanitizeFileName(f.file_name, `file_${fi + 1}`);
+                  const relDirParts = relParts.slice(0, -1);
+                  const relDirKey = relDirParts.join('/');
+                  const mimeType = guessMimeType(safeFileName);
+                  const expectedSize = Math.max(0, Number(f.size || 0));
+                  const fidParam =
+                    srcProvider === 'baidu'
+                      ? { fs_id: f.fs_id, fid: f.fid, path: f.path, file_name: f.file_name, size: f.size }
+                      : f.fid;
+
+                  const fileBasePct = 28 + Math.round((completedFileCount / Math.max(1, filesToBridge.length)) * 62);
+                  const fileSpanPct = Math.max(2, Math.round(62 / Math.max(1, filesToBridge.length)));
+
+                  // 1. 并发定位/创建所有活跃目标盘子目录 + 检索目标目录已完整上传的同名同大小文件（补传自动秒跳过）
+                  const targetDirByState = new Map();
+                  const pendingTargets = [];
+                  await Promise.all(
+                    activeStates.map(async (st) => {
+                      if (st.failed) return;
+                      if (!st.startedAt) st.startedAt = Date.now();
+                      const targetDir = await ensureTargetRelDir(st, relDirParts);
+                      if (!targetDir?.ok) {
+                        if (!st.failed) {
+                          st.failed = true;
+                          st.failCode = targetDir?.code || 'TARGET_SUBDIR_FAILED';
+                          st.failMessage = targetDir?.message || '创建目标子目录失败';
+                          updateTargetLiveProgress(st, { ok: false, status: 'failed', progress: 100, code: st.failCode, message: st.failMessage }, { force: true });
+                        }
+                        return;
+                      }
+                      targetDirByState.set(st, targetDir);
+
+                      if (expectedSize > 0) {
+                        const existingMap = await getTargetExistingFiles(st, relDirKey, targetDir);
+                        const existing = existingMap.get(safeFileName);
+                        if (existing && Number(existing.size || 0) === expectedSize) {
+                          st.hadRapidUpload = true;
+                          st.skippedExistingCount += 1;
+                          st.completedFiles += 1;
+                          st.uploadedBytes += expectedSize;
+                          st.uploadedItems.push({
+                            fid: existing.fid,
+                            fsId: existing.fsId ?? existing.fid,
+                            remotePath: existing.remotePath || `${targetDir.dirPath}/${safeFileName}`,
+                            fileName: safeFileName,
+                            size: expectedSize,
+                            rapidUpload: true,
+                            skippedExisting: true,
+                            transferMode: 'zero_disk_instant',
+                          });
+                          updateTargetLiveProgress(
+                            st,
+                            { status: 'running', currentFile: safeFileName, transferMode: 'zero_disk_instant' },
+                            { force: true, stageOverride: 'bridge_skipped_existing' }
+                          );
+                          return;
+                        }
+                      }
+                      pendingTargets.push(st);
+                    })
+                  );
+
+                  // 若全部目标盘均已存在同名同大小完整文件，0 拉取 0 上传直接跳过！
+                  if (pendingTargets.length === 0) {
+                    completedFileCount += 1;
+                    completedFileBytes += expectedSize;
+                    const pct = Math.min(94, 28 + Math.round((completedFileCount / Math.max(1, filesToBridge.length)) * 62));
+                    report({
+                      progress: pct,
+                      stage: 'bridge_skipped_existing',
+                      speedBps: 0,
+                      currentFile: safeFileName,
+                      fileIndex: completedFileCount,
+                      fileTotal: filesToBridge.length,
+                    }, { force: true });
+                    return;
+                  }
+
+                  const zeroDiskTargets = pendingTargets.filter((s) => s.canZeroDisk && !s.failed);
+                  const rollingTargets = pendingTargets.filter((s) => !s.canZeroDisk && !s.failed);
+                  const fallbackToRollingTargets = [];
+                  const singleLocalPath = path.join(localJobDir, ...relParts);
+                  let localFilePrepared = false;
+                  let localFileBytes = 0;
+
+                  const uploadToZeroDiskTarget = async (st, { effSize, md5, sha1, sha256, blockMd5List, readChunk, transferSourceMode = 'zero_disk_stream', diskPeak = 0 }) => {
+                    if (st.failed) return;
+                    if (isCancelled()) throw Object.assign(new Error('跨盘桥接任务已取消'), { code: 'CANCELLED' });
+                    if (!st.startedAt) st.startedAt = Date.now();
+                    const targetDir = targetDirByState.get(st);
+                    const upStartedAt = Date.now();
+                    updateTargetLiveProgress(
+                      st,
+                      { status: 'running', currentFile: safeFileName, transferMode: transferSourceMode },
+                      { force: false, stageOverride: `bridge_zero_disk_upload_${st.provider}` }
+                    );
+                    const upRes = await uploadStreamToTargetDir(st.client, st.provider, {
+                      fileName: safeFileName,
+                      size: effSize,
+                      md5,
+                      sha1,
+                      sha256,
+                      blockMd5List,
+                      mimeType,
+                      dirId: targetDir.dirId,
+                      dirPath: targetDir.dirPath,
+                      readChunk,
+                      onProgress: (p) => {
+                        const elapsed = Math.max(0.05, (Date.now() - upStartedAt) / 1000);
+                        const speedBps = p.uploadedBytes ? Math.round(Number(p.uploadedBytes) / elapsed) : 0;
+                        const pct = Math.min(94, fileBasePct + Math.round(fileSpanPct * (0.35 + ((p.percent || 0) / 100) * 0.65)));
+                        const upBytes = Math.max(0, Number(p?.uploadedBytes ?? (p?.percent ? Math.round((p.percent / 100) * effSize) : 0)));
+                        st.inFlightBytes.set(fi, Math.min(effSize, upBytes));
+                        updateTargetLiveProgress(
+                          st,
+                          { status: 'running', speedBps, currentFile: safeFileName, transferMode: transferSourceMode },
+                          { force: false, stageOverride: `bridge_zero_disk_upload_${st.provider}` }
+                        );
+                        this._emitPulse({
+                          type: 'bridge_uploading',
+                          fromProvider: srcProvider,
+                          toProvider: st.provider,
+                          provider: st.provider,
+                          providers: [srcProvider, st.provider],
+                          stage: 4,
+                          transferMode: transferSourceMode,
+                          localDiskPeakBytes: diskPeak,
+                          speedBps,
+                          bytesPerSec: speedBps,
+                          progress: pct,
+                          label: `并发扇出直传 · ${srcMeta.name} → ${st.meta?.name || st.provider}`,
+                        });
+                      },
+                    });
+                    st.inFlightBytes.delete(fi);
+
+                    if (upRes?.ok) {
+                      const isInstant = Boolean(upRes.rapid_upload || upRes.transferMode === 'zero_disk_instant');
+                      if (isInstant) {
+                        st.hadRapidUpload = true;
+                      } else if (transferSourceMode === 'rolling_file_cache') {
+                        st.hadRollingCache = true;
+                        st.localDiskPeakBytes = Math.max(st.localDiskPeakBytes, diskPeak);
+                      } else {
+                        st.hadZeroDiskStream = true;
+                      }
+                      const remoteId = String(upRes.fid || upRes.file_id || upRes.fs_id || upRes.id || upRes.remote_path || '').trim();
+                      st.uploadedItems.push({
+                        fid: remoteId,
+                        fsId: upRes.fs_id ?? remoteId,
+                        remotePath: String(upRes.remote_path || `${targetDir.dirPath}/${safeFileName}`),
+                        fileName: safeFileName,
+                        size: effSize,
+                        rapidUpload: isInstant,
+                        transferMode: isInstant ? 'zero_disk_instant' : transferSourceMode,
+                      });
+                      st.completedFiles += 1;
+                      st.uploadedBytes += effSize;
+                      updateTargetLiveProgress(
+                        st,
+                        { status: 'running', currentFile: safeFileName, transferMode: isInstant ? 'zero_disk_instant' : transferSourceMode },
+                        { force: true, stageOverride: `bridge_zero_disk_upload_${st.provider}` }
+                      );
+                    } else if (
+                      (upRes?.code === 'FALLBACK_ROLLING_CACHE' || upRes?.code === 'STREAM_CHUNK_READ_FAILED') &&
+                      typeof srcClient.downloadFileToLocal === 'function' &&
+                      typeof st.client.uploadLocalFile === 'function'
+                    ) {
+                      fallbackToRollingTargets.push(st);
+                    } else if (!st.failed) {
+                      st.failed = true;
+                      st.failCode = upRes?.code || 'TARGET_UPLOAD_FAILED';
+                      st.failMessage = upRes?.message || `零落盘直传 ${st.meta?.name || st.provider} 失败`;
+                      updateTargetLiveProgress(
+                        st,
+                        { ok: false, status: 'failed', progress: 100, speedBps: 0, code: st.failCode, message: st.failMessage },
+                        { force: true, stageOverride: `bridge_target_failed_${st.provider}` }
+                      );
+                    }
+                  };
+
+                  const uploadToRollingTarget = async (st, localPathToSend, fileBytes) => {
+                    if (st.failed) return;
+                    if (isCancelled()) throw Object.assign(new Error('跨盘桥接任务已取消'), { code: 'CANCELLED' });
+                    if (!st.startedAt) st.startedAt = Date.now();
+                    const targetDir = targetDirByState.get(st);
+                    const upStartedAt = Date.now();
+                    updateTargetLiveProgress(
+                      st,
+                      { status: 'running', currentFile: safeFileName, transferMode: 'rolling_file_cache' },
+                      { force: false, stageOverride: `bridge_uploading_${st.provider}` }
+                    );
+                    const upRes = await uploadLocalFileToTargetDir(st.client, st.provider, {
+                      localPath: localPathToSend,
+                      dirId: targetDir.dirId,
+                      dirPath: targetDir.dirPath,
+                      fileName: safeFileName,
+                      onProgress: (p) => {
+                        const elapsed = Math.max(0.05, (Date.now() - upStartedAt) / 1000);
+                        const speedBps = p.uploadedBytes ? Math.round(Number(p.uploadedBytes) / elapsed) : 0;
+                        const pct = Math.min(94, fileBasePct + Math.round(fileSpanPct * (0.45 + ((p.percent || 0) / 100) * 0.55)));
+                        const upBytes = Math.max(0, Number(p?.uploadedBytes ?? (p?.percent ? Math.round((p.percent / 100) * fileBytes) : 0)));
+                        st.inFlightBytes.set(fi, Math.min(fileBytes, upBytes));
+                        updateTargetLiveProgress(
+                          st,
+                          { status: 'running', speedBps, currentFile: safeFileName, transferMode: 'rolling_file_cache' },
+                          { force: false, stageOverride: `bridge_uploading_${st.provider}` }
+                        );
+                        this._emitPulse({
+                          type: 'bridge_uploading',
+                          fromProvider: srcProvider,
+                          toProvider: st.provider,
+                          provider: st.provider,
+                          providers: [srcProvider, st.provider],
+                          stage: 4,
+                          transferMode: 'rolling_file_cache',
+                          localDiskPeakBytes,
+                          speedBps,
+                          bytesPerSec: speedBps,
+                          progress: pct,
+                          label: `跨盘并发扇出 · ${srcMeta.name} → ${st.meta?.name || st.provider}`,
+                        });
+                      },
+                    });
+                    st.inFlightBytes.delete(fi);
+
+                    if (!upRes?.ok || upRes.verified === false) {
+                      if (!st.failed) {
+                        st.failed = true;
+                        st.failCode = upRes?.code || 'TARGET_UPLOAD_FAILED';
+                        st.failMessage = upRes?.message || `上传到 ${st.meta?.name || st.provider} 失败`;
+                        updateTargetLiveProgress(
+                          st,
+                          { ok: false, status: 'failed', progress: 100, speedBps: 0, code: st.failCode, message: st.failMessage },
+                          { force: true, stageOverride: `bridge_target_failed_${st.provider}` }
+                        );
+                      }
+                      return;
+                    }
+                    st.hadRollingCache = true;
+                    st.localDiskPeakBytes = Math.max(st.localDiskPeakBytes, fileBytes);
+                    const remoteId = String(upRes.fid || upRes.file_id || upRes.fs_id || upRes.id || upRes.remote_path || '').trim();
+                    st.uploadedItems.push({
+                      fid: remoteId,
+                      fsId: upRes.fs_id ?? remoteId,
+                      remotePath: String(upRes.remote_path || `${targetDir.dirPath}/${safeFileName}`),
+                      fileName: safeFileName,
+                      size: fileBytes,
+                      rapidUpload: Boolean(upRes.rapid_upload),
+                      transferMode: 'rolling_file_cache',
+                    });
+                    st.completedFiles += 1;
+                    st.uploadedBytes += fileBytes;
+                    updateTargetLiveProgress(
+                      st,
+                      { status: 'running', currentFile: safeFileName, transferMode: 'rolling_file_cache' },
+                      { force: true, stageOverride: `bridge_uploading_${st.provider}` }
+                    );
+                  };
+
+                try {
+                  // ---------- B4-A. 单次拉取 + 多目标盘并发扇出主通道 ----------
+                  if (zeroDiskTargets.length > 0) {
+                    let dlInfo = null;
+                    try {
+                      dlInfo = await srcClient.getDownloadUrl(fidParam);
+                    } catch (err) {
+                      dlInfo = { ok: false, code: 'SOURCE_STREAM_FAILED', message: sanitizeDiagnosticMessage(err?.message || err) };
+                    }
+
+                    if (!dlInfo?.ok || !dlInfo.download_url) {
+                      for (const st of zeroDiskTargets) {
+                        if (typeof srcClient.downloadFileToLocal === 'function' && typeof st.client.uploadLocalFile === 'function') {
+                          fallbackToRollingTargets.push(st);
+                        } else if (!st.failed) {
+                          st.failed = true;
+                          st.failCode = dlInfo?.code || 'SOURCE_STREAM_FAILED';
+                          st.failMessage = dlInfo?.message || `零落盘读取源文件 ${safeFileName} 失败`;
+                        }
+                      }
+                    } else {
+                      const pullProgressCb = (p) => {
+                        const speedBps = Number(p.speedBps || 0);
+                        const pct = Math.min(92, fileBasePct + Math.round(((p.percent || 0) / 100) * fileSpanPct * 0.35));
+                        report({
+                          progress: pct,
+                          stage: `bridge_zero_disk_hash_${srcProvider}`,
+                          speedBps,
+                          currentFile: safeFileName,
+                          fileIndex: Math.min(filesToBridge.length, completedFileCount + 1),
+                          fileTotal: filesToBridge.length,
+                        });
+                        this._emitPulse({
+                          type: 'bridge_zero_disk_hash',
+                          fromProvider: srcProvider,
+                          toProvider: zeroDiskTargets[0].provider,
+                          provider: srcProvider,
+                          providers: [srcProvider, ...zeroDiskTargets.map((s) => s.provider)],
+                          stage: 3,
+                          transferMode: 'zero_disk_stream',
+                          localDiskPeakBytes: 0,
+                          speedBps,
+                          bytesPerSec: speedBps,
+                          progress: pct,
+                          label: `单次流式拉取与哈希 ${srcMeta.name}（0 B 落盘）`,
+                        });
+                      };
+
+                      let handledZeroDisk = false;
+
+                      // 通道 1（最优）：<= 48MB 单次拉取进内存 Buffer（0 B 写盘）+ 全哈希 + 所有异构目标盘并发扇出！
+                      if (expectedSize <= SINGLE_PULL_RAM_MAX_BYTES) {
+                        const ramRes = await pullSourceWithCandidates({
+                          dlInfo,
+                          fidParam,
+                          mode: 'ram',
+                          onProgressCb: pullProgressCb,
+                        });
+                        if (ramRes.pullRes?.ok && ramRes.pullRes.buffer) {
+                          handledZeroDisk = true;
+                          let fileBuf = ramRes.pullRes.buffer;
+                          const effSize = Number(ramRes.pullRes.size || expectedSize || 0);
+                          const memReadChunk = async (offset, len) => {
+                            const s = Math.max(0, Number(offset || 0));
+                            const l = Math.max(0, Number(len || 0));
+                            if (l === 0 || !fileBuf) return Buffer.alloc(0);
+                            return fileBuf.subarray(s, Math.min(fileBuf.length, s + l));
+                          };
+
+                          await Promise.all(
+                            zeroDiskTargets.map((st) =>
+                              uploadToZeroDiskTarget(st, {
+                                effSize,
+                                md5: ramRes.pullRes.md5,
+                                sha1: ramRes.pullRes.sha1,
+                                sha256: ramRes.pullRes.sha256,
+                                blockMd5List: ramRes.pullRes.blockMd5List,
+                                readChunk: memReadChunk,
+                                transferSourceMode: 'zero_disk_stream',
+                                diskPeak: 0,
+                              })
+                            )
+                          );
+
+                          // 若仍有 rollingTargets 或 fallbackToRollingTargets，直接复用内存 Buffer 落单文件（绝不二次下载源盘！）
+                          const needFromBuf = [...rollingTargets, ...fallbackToRollingTargets].filter((s) => !s.failed);
+                          if (needFromBuf.length > 0) {
+                            if (effSize > quota.limitBytes) {
+                              const msg = `跨盘临时缓存熔断保护触发：单文件 ${safeFileName} 体积 ${formatBytesHuman(effSize)} 超过安全上限 ${formatBytesHuman(quota.limitBytes)}，已中断防止爆盘`;
+                              throw Object.assign(new Error(msg), { code: 'BRIDGE_DISK_QUOTA_EXCEEDED', quota, totalSizeBytes });
+                            }
+                            fs.mkdirSync(path.dirname(singleLocalPath), { recursive: true });
+                            fs.writeFileSync(singleLocalPath, fileBuf);
+                            localFilePrepared = true;
+                            localFileBytes = effSize;
+                            localDiskPeakBytes = Math.max(localDiskPeakBytes, effSize);
+                          }
+                          fileBuf = null;
+                        } else if (ramRes.pullRes?.code !== 'RAM_LIMIT_EXCEEDED') {
+                          handledZeroDisk = true;
+                          for (const st of zeroDiskTargets) {
+                            if (typeof srcClient.downloadFileToLocal === 'function' && typeof st.client.uploadLocalFile === 'function') {
+                              fallbackToRollingTargets.push(st);
+                            } else if (!st.failed) {
+                              st.failed = true;
+                              st.failCode = ramRes.pullRes?.code || 'SOURCE_STREAM_FAILED';
+                              st.failMessage = ramRes.pullRes?.message || `零落盘读取源文件 ${safeFileName} 失败`;
+                            }
+                          }
+                        }
+                      }
+
+                      // 通道 2：> 48MB 大文件且多目标盘（>=2）且磁盘配额允许 -> 单次拉取到单文件流动缓存同时算全哈希 + 多盘并发扇出（避免从源盘重复拉 5 遍！）
+                      if (!handledZeroDisk && pendingTargets.length >= 2 && expectedSize <= quota.limitBytes) {
+                        const diskRes = await pullSourceWithCandidates({
+                          dlInfo,
+                          fidParam,
+                          mode: 'disk',
+                          localPath: singleLocalPath,
+                          onProgressCb: pullProgressCb,
+                        });
+                        if (diskRes.pullRes?.ok) {
+                          handledZeroDisk = true;
+                          localFilePrepared = true;
+                          const effSize = Number(diskRes.pullRes.size || expectedSize || 0);
+                          localFileBytes = effSize;
+                          localDiskPeakBytes = Math.max(localDiskPeakBytes, effSize);
+                          const diskReadChunk = async (offset, len) => {
+                            const s = Math.max(0, Number(offset || 0));
+                            const l = Math.max(0, Number(len || 0));
+                            return l > 0 ? readFileSlice(singleLocalPath, s, l) : Buffer.alloc(0);
+                          };
+                          await Promise.all(
+                            zeroDiskTargets.map((st) =>
+                              uploadToZeroDiskTarget(st, {
+                                effSize,
+                                md5: diskRes.pullRes.md5,
+                                sha1: diskRes.pullRes.sha1,
+                                sha256: diskRes.pullRes.sha256,
+                                blockMd5List: diskRes.pullRes.blockMd5List,
+                                readChunk: diskReadChunk,
+                                transferSourceMode: 'rolling_file_cache',
+                                diskPeak: effSize,
+                              })
+                            )
+                          );
+                        } else {
+                          handledZeroDisk = true;
+                          for (const st of zeroDiskTargets) {
+                            if (typeof srcClient.downloadFileToLocal === 'function' && typeof st.client.uploadLocalFile === 'function') {
+                              fallbackToRollingTargets.push(st);
+                            } else if (!st.failed) {
+                              st.failed = true;
+                              st.failCode = diskRes.pullRes?.code || 'SOURCE_STREAM_FAILED';
+                              st.failMessage = diskRes.pullRes?.message || `大文件单次拉取 ${safeFileName} 失败`;
+                            }
+                          }
+                        }
+                      }
+
+                      // 通道 3：纯零落盘远端流式分片（单大文件或本地剩余空间不足以落盘缓存时，严格保持 0 B 写盘）
+                      if (!handledZeroDisk) {
+                        const hashOut = await pullSourceWithCandidates({
+                          dlInfo,
+                          fidParam,
+                          mode: 'hash_only',
+                          onProgressCb: pullProgressCb,
+                        });
+                        if (!hashOut.pullRes?.ok) {
+                          for (const st of zeroDiskTargets) {
+                            if (typeof srcClient.downloadFileToLocal === 'function' && typeof st.client.uploadLocalFile === 'function') {
+                              fallbackToRollingTargets.push(st);
+                            } else if (!st.failed) {
+                              st.failed = true;
+                              st.failCode = hashOut.pullRes?.code || 'SOURCE_STREAM_FAILED';
+                              st.failMessage = hashOut.pullRes?.message || `零落盘读取源文件 ${safeFileName} 失败`;
+                            }
+                          }
+                        } else {
+                          const effSize = Number(hashOut.pullRes.size || expectedSize || 0);
+                          await Promise.all(
+                            zeroDiskTargets.map(async (st) => {
+                              const reader = createRemoteChunkReader({
+                                initialUrl: hashOut.activeUrl || hashOut.dlInfo.download_url,
+                                headers: Object.keys(hashOut.activeHeaders).length > 0 ? hashOut.activeHeaders : hashOut.dlInfo.headers || {},
+                                getFreshUrl: () => srcClient.getDownloadUrl(fidParam, { retryAttempt: 1, refreshSession: true }),
+                                totalSize: effSize,
+                                httpClient: srcClient.httpClient,
+                              });
+                              try {
+                                await uploadToZeroDiskTarget(st, {
+                                  effSize,
+                                  md5: hashOut.pullRes.md5,
+                                  sha1: hashOut.pullRes.sha1,
+                                  sha256: hashOut.pullRes.sha256,
+                                  blockMd5List: hashOut.pullRes.blockMd5List,
+                                  readChunk: reader.readChunk,
+                                  transferSourceMode: 'zero_disk_stream',
+                                  diskPeak: 0,
+                                });
+                              } finally {
+                                await reader.close();
+                              }
+                            })
+                          );
+                        }
+                      }
+                    }
+                  }
+
+                  // ---------- B4-B. 逐文件滚动中转降级通道（复用已拉取单文件或单次下载 → 并发推送 → 立即秒删） ----------
+                  const needRollingTargets = [...new Set([...rollingTargets, ...fallbackToRollingTargets])].filter((s) => !s.failed);
+                  if (needRollingTargets.length > 0) {
+                    if (!localFilePrepared) {
+                      if (expectedSize > quota.limitBytes) {
+                        const msg = `跨盘临时缓存熔断保护触发：单文件 ${safeFileName} 体积 ${formatBytesHuman(expectedSize)} 超过安全上限 ${formatBytesHuman(quota.limitBytes)}，已中断防止爆盘`;
+                        throw Object.assign(new Error(msg), { code: 'BRIDGE_DISK_QUOTA_EXCEEDED', quota, totalSizeBytes });
+                      }
+                      fs.mkdirSync(localJobDir, { recursive: true });
+                      fs.mkdirSync(path.dirname(singleLocalPath), { recursive: true });
+
+                      const dlRes = await srcClient.downloadFileToLocal(fidParam, singleLocalPath, (p) => {
+                        const speedBps = Number(p.speedBps || 0);
+                        const pct = Math.min(92, fileBasePct + Math.round(((p.percent || 0) / 100) * fileSpanPct * 0.45));
+                        report({ progress: pct, stage: `bridge_downloading_${srcProvider}`, speedBps, currentFile: safeFileName });
+                        this._emitPulse({
+                          type: 'bridge_downloading',
+                          fromProvider: srcProvider,
+                          toProvider: needRollingTargets[0].provider,
+                          provider: srcProvider,
+                          providers: [srcProvider, ...needRollingTargets.map((s) => s.provider)],
+                          stage: 3,
+                          transferMode: 'rolling_file_cache',
+                          speedBps,
+                          bytesPerSec: speedBps,
+                          progress: pct,
+                          label: `逐文件滚动拉取 ${srcMeta.name} → 缓存`,
+                        });
+                      });
+
+                      if (!dlRes?.ok) {
+                        throw Object.assign(new Error(dlRes?.message || `从 ${srcMeta.name} 下载 ${safeFileName} 失败`), {
+                          code: dlRes?.code || 'SOURCE_DOWNLOAD_FAILED',
+                        });
+                      }
+                      localFilePrepared = true;
+                      localFileBytes = Number(dlRes.size || (fs.existsSync(singleLocalPath) ? fs.statSync(singleLocalPath).size : 0) || expectedSize || 0);
+                      localDiskPeakBytes = Math.max(localDiskPeakBytes, localFileBytes);
+                    }
+
+                    // 并发向所有需要本地路径的目标盘推送同一份流动缓存
+                    await Promise.all(needRollingTargets.map((st) => uploadToRollingTarget(st, singleLocalPath, localFileBytes)));
+                  }
+                } finally {
+                  // 逐文件传完立即物理删除本地临时文件释放硬盘空间，确保多文件不叠加占盘、结束 0 残留！
+                  if (localFilePrepared) {
+                    try {
+                      if (fs.existsSync(singleLocalPath)) fs.rmSync(singleLocalPath, { force: true });
+                    } catch {
+                      // 仍由外层 finally 兜底清理整个 localJobDir
+                    }
+                  }
+                }
+
+                completedFileCount += 1;
+                completedFileBytes += expectedSize;
+              };
+
+              // 受控文件级流水线调度：小文件（<=32MB）最多 2 路并发，大文件（>32MB）独占并发多盘扇出防爆内存
+              if (filesToBridge.length <= 1) {
+                for (let fi = 0; fi < filesToBridge.length; fi++) {
+                  await processSingleFile(fi);
+                }
+              } else {
+                const inFlight = new Set();
+                let pipelineErr = null;
+                for (let fi = 0; fi < filesToBridge.length; fi++) {
+                  if (pipelineErr) throw pipelineErr;
+                  if (isCancelled()) {
+                    throw Object.assign(new Error('跨盘桥接任务已取消'), { code: 'CANCELLED' });
+                  }
+                  if (targetStates.every((s) => s.failed)) break;
+
+                  const fSize = Math.max(0, Number(filesToBridge[fi]?.size || 0));
+                  const isLargeFile = fSize > BRIDGE_PIPELINE_SMALL_FILE_MAX_BYTES;
+                  if (isLargeFile && inFlight.size > 0) {
+                    await Promise.all([...inFlight]);
+                    if (pipelineErr) throw pipelineErr;
+                  }
+                  while (inFlight.size >= BRIDGE_FILE_CONCURRENCY) {
+                    await Promise.race([...inFlight]);
+                    if (pipelineErr) throw pipelineErr;
+                  }
+
+                  const p = processSingleFile(fi)
+                    .catch((err) => {
+                      if (!pipelineErr) pipelineErr = err;
+                    })
+                    .finally(() => {
+                      inFlight.delete(p);
+                    });
+                  inFlight.add(p);
+
+                  if (isLargeFile) {
+                    await p;
+                    if (pipelineErr) throw pipelineErr;
+                  }
+                }
+                if (inFlight.size > 0) {
+                  await Promise.all([...inFlight]);
+                }
+                if (pipelineErr) throw pipelineErr;
+              }
+
+                // B5. 零落盘模式目标盘并发收尾：并发投放品牌配套件 + 统一创建分享链 + 实时推送完成态
+                finalizedList = await Promise.all(targetStates.map((st) => finalizeSingleTarget(st)));
+              }
+
+              for (const fin of finalizedList) {
+                if (fin.attached.length > 0) brandKitAttached.push(...fin.attached);
+                if (fin.warnings.length > 0) brandKitWarnings.push(...fin.warnings);
+                if (fin.googleBackup) {
+                  googleBackupStatus = fin.googleBackup.status;
+                  googleBackupPath = fin.googleBackup.path;
+                }
+                if (fin.link) aggregatedLinks.push(fin.link);
+                if (fin.error) errors.push(fin.error);
+                if (fin.trackResult) trackResults.push(fin.trackResult);
               }
             }
           } catch (err) {
@@ -1481,11 +3246,20 @@ export class CrossDiskBridgeEngine {
               if (!trackResults.some((r) => r.track === 'B_cross_disk' && r.provider === targetProvider)) {
                 errors.push({ track: 'B_cross_disk', provider: targetProvider, code, message });
                 trackResults.push({ track: 'B_cross_disk', provider: targetProvider, ok: false, code, message });
+                livePerProvider[targetProvider] = {
+                  ...livePerProvider[targetProvider],
+                  ok: false,
+                  status: 'failed',
+                  progress: 100,
+                  speedBps: 0,
+                  code,
+                  message,
+                };
               }
             }
           } finally {
-            // B6. 强制物理删除本地临时中转目录（零落盘时原本就未创建）+ 自动清理源盘临时区（含变空的父目录 /HeyangPan_Bridge_Tmp）
-            report({ progress: 97, stage: 'bridge_cleaning_tmp', speedBps: 0 });
+            // B6. 强制物理删除本次任务本地临时目录（绝不删除用户父目录）+ 自动清理源盘临时区（含变空的父目录 /HeyangPan_Bridge_Tmp）
+            report({ progress: 97, stage: 'bridge_cleaning_tmp', speedBps: 0 }, { force: true });
             cleanup.localCleaned = await removeDirForceWithRetry(localJobDir);
             cleanup.sourceTempCleaned = await this._cleanupSourceCloudTemp(srcClient, srcProvider, {
               parentTempDirRes,
@@ -1506,6 +3280,9 @@ export class CrossDiskBridgeEngine {
     const perProvider = {};
     for (const tr of trackResults) {
       const pMeta = getProviderMeta(tr.provider);
+      const liveSnap = livePerProvider[tr.provider] || {};
+      const finalTotalFiles = Number(tr.fileCount || liveSnap.totalFiles || totalFileCount || 0);
+      const finalCompletedFiles = tr.ok ? finalTotalFiles : Number(liveSnap.completedFiles || 0);
       perProvider[tr.provider] = {
         provider: tr.provider,
         providerName: pMeta?.name || tr.provider,
@@ -1514,6 +3291,13 @@ export class CrossDiskBridgeEngine {
         status: tr.ok ? (tr.savedNoShare ? 'saved_no_share' : 'succeeded') : 'failed',
         savedNoShare: Boolean(tr.savedNoShare),
         needRealName: Boolean(tr.needRealName),
+        progress: tr.ok ? 100 : Number(liveSnap.progress || 0),
+        completedFiles: finalCompletedFiles,
+        totalFiles: finalTotalFiles,
+        uploadedBytes: tr.ok ? Number(liveSnap.totalBytes || totalSizeBytes || 0) : Number(liveSnap.uploadedBytes || 0),
+        totalBytes: Number(liveSnap.totalBytes || totalSizeBytes || 0),
+        speedBps: 0,
+        currentFile: '',
         transferMode: tr.transferMode || (tr.track === 'A_same_disk' ? 'same_disk_instant' : ''),
         localDiskPeakBytes: Number(tr.localDiskPeakBytes || 0),
         preserveStructure: true,
@@ -1529,6 +3313,7 @@ export class CrossDiskBridgeEngine {
             : (tr.coldBackup ? 'Google Drive 冷备完成' : '同步并建链成功')
           : tr.message || '同步失败',
       };
+      livePerProvider[tr.provider] = { ...perProvider[tr.provider] };
     }
 
     const mode =
@@ -1542,7 +3327,9 @@ export class CrossDiskBridgeEngine {
     const crossSucceeded = succeededTracks.filter((r) => r.track === 'B_cross_disk');
     let transferMode = 'same_disk_instant';
     if (crossSucceeded.length > 0) {
-      if (crossSucceeded.some((r) => r.transferMode === 'rolling_file_cache')) {
+      if (crossSucceeded.some((r) => r.transferMode === 'staged_disk_parallel')) {
+        transferMode = 'staged_disk_parallel';
+      } else if (crossSucceeded.some((r) => r.transferMode === 'rolling_file_cache')) {
         transferMode = 'rolling_file_cache';
       } else if (crossSucceeded.some((r) => r.transferMode === 'zero_disk_stream')) {
         transferMode = 'zero_disk_stream';
@@ -1550,17 +3337,33 @@ export class CrossDiskBridgeEngine {
         transferMode = 'zero_disk_instant';
       }
     } else if (crossDiskTargets.length > 0 && sameDiskTargets.length === 0) {
-      transferMode = localDiskPeakBytes > 0 ? 'rolling_file_cache' : 'zero_disk_stream';
+      transferMode =
+        activeTransferMode === 'staged_disk_parallel'
+          ? 'staged_disk_parallel'
+          : localDiskPeakBytes > 0
+            ? 'rolling_file_cache'
+            : 'zero_disk_stream';
     }
 
     const firstSuccessLink = aggregatedLinks[0] || null;
     const summaryMsg = ok
       ? partial
         ? `部分目标同步成功：成功 ${succeededTracks.length}/${trackResults.length}（${errors.map((e) => `${getProviderMeta(e.provider)?.name || e.provider}：${e.message}`).join('；')}）`
-        : `同步完成：成功产出 ${aggregatedLinks.length} 条网盘链${googleBackupStatus === 'backed_up' ? ' + Google Drive 冷备' : ''}${localDiskPeakBytes === 0 && crossSucceeded.length > 0 ? '（零落盘 0 B）' : ''}`
+        : `同步完成：成功产出 ${aggregatedLinks.length} 条网盘链${googleBackupStatus === 'backed_up' ? ' + Google Drive 冷备' : ''}${transferMode === 'staged_disk_parallel' ? '（整包暂存 · 独立多盘并发）' : localDiskPeakBytes === 0 && crossSucceeded.length > 0 ? '（零落盘 0 B）' : ''}`
       : errors[0]?.message || '转存/跨盘桥接失败';
 
-    report({ progress: 100, stage: ok ? (partial ? 'partial' : 'completed') : 'failed', speedBps: 0 });
+    report(
+      {
+        progress: 100,
+        stage: ok ? (partial ? 'partial' : 'completed') : 'failed',
+        speedBps: 0,
+        transferMode,
+        perProvider,
+        diskPeakBytes: localDiskPeakBytes,
+        localDiskPeakBytes,
+      },
+      { force: true }
+    );
 
     return {
       ok,
@@ -1569,7 +3372,10 @@ export class CrossDiskBridgeEngine {
       code: ok ? (partial ? 'PARTIAL_SUCCESS' : 'OK') : errors[0]?.code || 'BRIDGE_FAILED',
       mode,
       transferMode,
+      diskPeakBytes: localDiskPeakBytes,
       localDiskPeakBytes,
+      bridgeStrategy,
+      ...(bridgeFallbackNotice ? { bridgeFallbackNotice } : {}),
       preserveStructure: true,
       jobId: safeJobId,
       sourceProvider: srcProvider,

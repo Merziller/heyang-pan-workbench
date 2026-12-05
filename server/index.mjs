@@ -6,15 +6,31 @@
  * 监听 PAN_PORT / PORT（默认 43120），托管 web/ 与 /api/* + /api/pan-workbench/* 双前缀接口。
  */
 import { createPanWorkbenchServer } from './http-server.mjs';
+import { applyBundledBinaryEnv, resolveBundledPaths } from '../scripts/bootstrap-deps.mjs';
 
 export async function startPanWorkbenchServer(options = {}) {
+  const envApplied = applyBundledBinaryEnv({
+    rootDir: options.repoRoot,
+    dataDir: options.dataDir,
+  });
+  const bundled = resolveBundledPaths(options.repoRoot, options.dataDir);
   const instance = createPanWorkbenchServer({
     seedOfficialSource: options.seedOfficialSource ?? true,
     ...options,
   });
   const info = await instance.listen();
   const deployMode = instance.runtime.db.getPreference('deployMode') || 'local';
-  console.log(`[heyang-pan-workbench] 服务已启动: ${info.url} (mode=${deployMode})`);
+  const runtimeTag =
+    process.execPath.toLowerCase() === bundled.node.toLowerCase() ? 'bundled-node' : 'system-node';
+  const depsSummary = [
+    envApplied.ffmpeg ? 'ffmpeg=bundled' : '',
+    envApplied.rclone ? 'rclone=bundled' : '',
+  ]
+    .filter(Boolean)
+    .join(', ');
+  console.log(
+    `[heyang-pan-workbench] 服务已启动: ${info.url} (mode=${deployMode}, runtime=${runtimeTag}${depsSummary ? `, ${depsSummary}` : ''})`
+  );
 
   const shutdown = async () => {
     await instance.close();

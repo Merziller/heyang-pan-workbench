@@ -8,7 +8,7 @@
 import { icon } from './icons.js';
 import { esc, delegate, toast, copyText, busy } from './ui.js';
 import { isTaskActive } from './domain.js';
-import { taskRows, taskOp, normTask } from './views/ingest.js';
+import { renderTaskListInto, taskOp, normTask } from './views/ingest.js';
 
 export function createTasksDrawer(ctx) {
   let drawerHost = null;
@@ -63,7 +63,7 @@ export function createTasksDrawer(ctx) {
 
     const bodyEl = drawerHost.querySelector('[data-td-body]');
     if (!bodyEl) return;
-    bodyEl.innerHTML = taskRows(list.slice(0, 100));
+    renderTaskListInto(bodyEl, list.slice(0, 100));
 
     if (highlightTaskId) {
       const target = bodyEl.querySelector(`[data-tid="${CSS.escape(String(highlightTaskId))}"]`);

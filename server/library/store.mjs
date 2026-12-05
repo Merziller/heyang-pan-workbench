@@ -11,7 +11,7 @@
  */
 import fs from 'node:fs';
 import { createId, nowIso, safeJsonParse } from '../db/database.mjs';
-import { batchProbeShareLinks, detectNetdiskProvider, extractLinksFromText } from '../cloud/link-checker.mjs';
+import { batchProbeShareLinks, detectNetdiskProvider, extractLinksFromText, formatShareBytesHuman } from '../cloud/link-checker.mjs';
 import { getProviderMeta } from '../cloud/registry.mjs';
 import { defaultHttpClient, readHttpResponse } from '../cloud/base.mjs';
 import { inferResourceCategory } from '../relay/search-gateway.mjs';
@@ -22,6 +22,53 @@ function normalizeStringArray(raw) {
     return [...new Set(raw.split(/[,，;\n]+/).map((s) => s.trim()).filter(Boolean))];
   }
   return [];
+}
+
+export function normalizeSubItems(raw, { maxItems = 3000 } = {}) {
+  const limit = Math.max(1, Math.min(5000, Number(maxItems || 3000)));
+  let list = [];
+  if (Array.isArray(raw)) {
+    list = raw;
+  } else if (typeof raw === 'string' && raw.trim()) {
+    list = raw.split(/[\r\n]+/).flatMap((line) => (line.includes('、') && line.length > 80 ? line.split('、') : [line]));
+  }
+  const out = [];
+  const seen = new Set();
+  for (const item of list) {
+    const clean = String(item || '').replace(/\s+/g, ' ').trim();
+    if (!clean) continue;
+    const key = clean.toLowerCase();
+    if (seen.has(key)) continue;
+    seen.add(key);
+    out.push(clean);
+    if (out.length >= limit) break;
+  }
+  return out;
+}
+
+function normalizeMetaObject(raw) {
+  if (!raw) return {};
+  if (typeof raw === 'string') {
+    const parsed = safeJsonParse(raw, {});
+    return parsed && typeof parsed === 'object' && !Array.isArray(parsed) ? parsed : {};
+  }
+  return typeof raw === 'object' && !Array.isArray(raw) ? { ...raw } : {};
+}
+
+function findMatchedSubItem(subItems = [], queryLower = '', tokens = []) {
+  if (!Array.isArray(subItems) || subItems.length === 0 || !queryLower) return '';
+  for (const sub of subItems) {
+    const s = String(sub || '');
+    if (s.toLowerCase().includes(queryLower)) return s;
+  }
+  if (tokens.length > 1) {
+    for (const sub of subItems) {
+      const s = String(sub || '');
+      const low = s.toLowerCase();
+      if (tokens.every((t) => low.includes(t))) return s;
+    }
+  }
+  return '';
 }
 
 function parseSimpleCsv(csvText) {
@@ -78,6 +125,24 @@ export class LibraryStore {
     this.crossDiskBridge = crossDiskBridge;
     this.httpClient = typeof httpClient === 'function' ? httpClient : defaultHttpClient;
     this.eventBus = eventBus;
+    this._ensureCollectionSchema();
+  }
+
+  /** 幂等迁移 library_items 大合集索引扩展列（兼容老库 0 破坏） */
+  _ensureCollectionSchema() {
+    if (!this.db || !this.db.db) return;
+    try {
+      const cols = this.db.db.prepare('PRAGMA table_info(library_items)').all();
+      const names = new Set(cols.map((c) => c.name));
+      if (!names.has('sub_items_json')) {
+        this.db.db.exec("ALTER TABLE library_items ADD COLUMN sub_items_json TEXT NOT NULL DEFAULT '[]';");
+      }
+      if (!names.has('meta_json')) {
+        this.db.db.exec("ALTER TABLE library_items ADD COLUMN meta_json TEXT NOT NULL DEFAULT '{}';");
+      }
+    } catch {
+      // ignore if already migrated
+    }
   }
 
   _serializeLink(row) {
@@ -136,6 +201,15 @@ export class LibraryStore {
                 ? 'dead'
                 : 'unchecked';
 
+      const meta = normalizeMetaObject(row.meta_json);
+      const rawSubItems = safeJsonParse(row.sub_items_json, null);
+      const subItems = normalizeSubItems(
+        Array.isArray(rawSubItems) && rawSubItems.length > 0 ? rawSubItems : meta.subItems || []
+      );
+      const sizeBytes = Math.max(0, Number(row.size_bytes || 0));
+      const sizeText = sizeBytes > 0 ? formatShareBytesHuman(sizeBytes) : String(meta.sizeText || '').trim();
+      const collectionCount = subItems.length;
+
       return {
         id: row.id,
         title: row.title,
@@ -145,8 +219,13 @@ export class LibraryStore {
         summary: row.summary || '',
         sourceType: row.source_type || 'manual',
         localPath: row.local_path || '',
-        sizeBytes: Number(row.size_bytes || 0),
+        sizeBytes,
+        sizeText,
         fileCount: Number(row.file_count || 0),
+        subItems,
+        collectionCount,
+        subItemsCount: collectionCount,
+        meta,
         googleBackupStatus: row.google_backup_status || 'none',
         googleBackupPath: row.google_backup_path || '',
         opcHandoffStatus: row.opc_handoff_status || 'none',
@@ -170,27 +249,51 @@ export class LibraryStore {
     return this._hydrateItems([row])[0];
   }
 
+  searchItems(query = '', options = {}) {
+    return this.listItems({ ...(options || {}), query });
+  }
+
   listItems({ query = '', category = 'all', provider = '', health = '', limit = 100 } = {}) {
+    const safeLimit = Math.max(1, Math.min(5000, Number(limit || 100)));
+    const kw = String(query || '').trim().toLowerCase();
+    const hasPostFilter = Boolean(kw || provider || (health && health !== 'all'));
+
     let sql = 'SELECT * FROM library_items WHERE 1=1';
     const params = [];
     if (category && category !== 'all') {
       sql += ' AND category = ?';
       params.push(String(category).trim().toLowerCase());
     }
-    sql += ' ORDER BY updated_at DESC LIMIT ?';
-    params.push(Math.max(1, Math.min(500, Number(limit || 100))));
+    sql += ' ORDER BY updated_at DESC';
+    if (!hasPostFilter) {
+      sql += ' LIMIT ?';
+      params.push(safeLimit);
+    }
 
     const rows = this.db.db.prepare(sql).all(...params);
     let items = this._hydrateItems(rows);
 
-    const kw = String(query || '').trim().toLowerCase();
     if (kw) {
-      items = items.filter((it) => {
-        const hay = [it.title, it.summary, it.category, ...it.aliases, ...it.tags, ...it.links.map((l) => l.shareUrl)]
+      const tokens = kw.split(/\s+/).filter(Boolean);
+      const matched = [];
+      for (const it of items) {
+        const titleLow = String(it.title || '').toLowerCase();
+        const titleHit = titleLow.includes(kw) || (tokens.length > 1 && tokens.every((t) => titleLow.includes(t)));
+        const baseHay = [it.title, it.summary, it.category, ...it.aliases, ...it.tags, ...it.links.map((l) => l.shareUrl)]
           .join(' ')
           .toLowerCase();
-        return hay.includes(kw);
-      });
+        const baseHit = baseHay.includes(kw) || (tokens.length > 1 && tokens.every((t) => baseHay.includes(t)));
+        const matchedSubItem = findMatchedSubItem(it.subItems, kw, tokens);
+        if (!baseHit && !matchedSubItem) continue;
+        const isCollectionMatch = Boolean(matchedSubItem && !titleHit);
+        matched.push({
+          ...it,
+          matchedSubItem,
+          isCollectionMatch,
+          subItemsCount: it.subItems.length,
+        });
+      }
+      items = matched;
     }
     if (provider) {
       const pLower = String(provider).trim().toLowerCase();
@@ -198,6 +301,9 @@ export class LibraryStore {
     }
     if (health && health !== 'all') {
       items = items.filter((it) => it.healthStatus === health);
+    }
+    if (hasPostFilter && items.length > safeLimit) {
+      items = items.slice(0, safeLimit);
     }
 
     const categories = {};
@@ -222,13 +328,19 @@ export class LibraryStore {
     const category = inferResourceCategory(title, input.category || '');
     const aliases = normalizeStringArray(input.aliases);
     const tags = normalizeStringArray(input.tags);
+    const subItems = normalizeSubItems(input.subItems ?? input.sub_items ?? []);
+    const sizeBytes = Math.max(0, Number(input.sizeBytes ?? input.size_bytes ?? 0));
+    const sizeText = String(input.sizeText ?? input.size_text ?? '').trim() || (sizeBytes > 0 ? formatShareBytesHuman(sizeBytes) : '');
+    const meta = normalizeMetaObject(input.meta ?? input.metaJson);
+    if (sizeText) meta.sizeText = sizeText;
+    if (subItems.length > 0) meta.collectionCount = subItems.length;
 
     this.db.db
       .prepare(
         `INSERT INTO library_items (
           id, title, aliases_json, category, tags_json, summary, source_type, local_path,
-          size_bytes, file_count, google_backup_status, google_backup_path, is_demo, created_at, updated_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+          size_bytes, file_count, sub_items_json, meta_json, google_backup_status, google_backup_path, is_demo, created_at, updated_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
       )
       .run(
         id,
@@ -239,8 +351,10 @@ export class LibraryStore {
         String(input.summary || '').trim(),
         String(input.sourceType || 'manual').trim(),
         String(input.localPath || '').trim(),
-        Math.max(0, Number(input.sizeBytes || 0)),
+        sizeBytes,
         Math.max(0, Number(input.fileCount || 0)),
+        JSON.stringify(subItems),
+        JSON.stringify(meta),
         String(input.googleBackupStatus || 'none').trim(),
         String(input.googleBackupPath || '').trim(),
         input.isDemo ? 1 : 0,
@@ -253,7 +367,7 @@ export class LibraryStore {
       this.addLinkToItem(id, link);
     }
 
-    this.db.logAudit({ actor: 'user', action: 'library.item.create', target: id, detail: { title, category } });
+    this.db.logAudit({ actor: 'user', action: 'library.item.create', target: id, detail: { title, category, subItemsCount: subItems.length } });
     return this.getItem(id);
   }
 
@@ -358,6 +472,34 @@ export class LibraryStore {
     const nextTags = patch.tags !== undefined ? JSON.stringify(normalizeStringArray(patch.tags)) : existing.tags_json;
     const nextSummary = patch.summary !== undefined ? String(patch.summary).trim() : existing.summary;
     const nextLocalPath = patch.localPath !== undefined ? String(patch.localPath).trim() : existing.local_path;
+    const nextSizeBytes =
+      patch.sizeBytes !== undefined || patch.size_bytes !== undefined
+        ? Math.max(0, Number(patch.sizeBytes ?? patch.size_bytes ?? 0))
+        : Math.max(0, Number(existing.size_bytes || 0));
+    const nextFileCount =
+      patch.fileCount !== undefined || patch.file_count !== undefined
+        ? Math.max(0, Number(patch.fileCount ?? patch.file_count ?? 0))
+        : Math.max(0, Number(existing.file_count || 0));
+    const hasSubItemsPatch = patch.subItems !== undefined || patch.sub_items !== undefined;
+    const existingSubItems = normalizeSubItems(safeJsonParse(existing.sub_items_json, []));
+    const nextSubItemsArr = hasSubItemsPatch
+      ? normalizeSubItems(patch.subItems ?? patch.sub_items ?? [])
+      : existingSubItems;
+    const nextSubItemsJson = JSON.stringify(nextSubItemsArr);
+
+    const prevMeta = normalizeMetaObject(existing.meta_json);
+    const patchMeta = patch.meta !== undefined ? normalizeMetaObject(patch.meta) : null;
+    const nextMetaObj = patchMeta ? { ...prevMeta, ...patchMeta } : { ...prevMeta };
+    if (patch.sizeText !== undefined || patch.size_text !== undefined) {
+      nextMetaObj.sizeText = String(patch.sizeText ?? patch.size_text ?? '').trim();
+    } else if (nextSizeBytes > 0) {
+      nextMetaObj.sizeText = formatShareBytesHuman(nextSizeBytes);
+    }
+    if (hasSubItemsPatch) {
+      nextMetaObj.collectionCount = nextSubItemsArr.length;
+    }
+    const nextMetaJson = JSON.stringify(nextMetaObj);
+
     const nextGoogleStatus = patch.googleBackupStatus !== undefined ? String(patch.googleBackupStatus) : existing.google_backup_status;
     const nextGooglePath = patch.googleBackupPath !== undefined ? String(patch.googleBackupPath) : existing.google_backup_path;
 
@@ -365,10 +507,26 @@ export class LibraryStore {
       .prepare(
         `UPDATE library_items
          SET title = ?, aliases_json = ?, category = ?, tags_json = ?, summary = ?,
-             local_path = ?, google_backup_status = ?, google_backup_path = ?, updated_at = ?
+             local_path = ?, size_bytes = ?, file_count = ?, sub_items_json = ?, meta_json = ?,
+             google_backup_status = ?, google_backup_path = ?, updated_at = ?
          WHERE id = ?`
       )
-      .run(nextTitle, nextAliases, nextCategory, nextTags, nextSummary, nextLocalPath, nextGoogleStatus, nextGooglePath, nowIso(), id);
+      .run(
+        nextTitle,
+        nextAliases,
+        nextCategory,
+        nextTags,
+        nextSummary,
+        nextLocalPath,
+        nextSizeBytes,
+        nextFileCount,
+        nextSubItemsJson,
+        nextMetaJson,
+        nextGoogleStatus,
+        nextGooglePath,
+        nowIso(),
+        id
+      );
 
     if (Array.isArray(patch.links)) {
       this.db.db.prepare('DELETE FROM library_links WHERE item_id = ?').run(id);
@@ -447,6 +605,9 @@ export class LibraryStore {
       const created = this.createItem({
         title: title || `未命名资料_${Date.now().toString(36)}`,
         aliases: rec.aliases || [],
+        subItems: rec.subItems || rec.sub_items || [],
+        sizeBytes: Number(rec.sizeBytes || rec.size_bytes || 0),
+        sizeText: rec.sizeText || rec.size_text || '',
         category: rec.category || defaultCategory || '',
         tags: rec.tags || [],
         summary: rec.summary || '',
@@ -481,6 +642,10 @@ export class LibraryStore {
             id: it.id,
             title: it.title,
             aliases: it.aliases,
+            subItems: it.subItems || [],
+            collectionCount: (it.subItems || []).length,
+            sizeBytes: Number(it.sizeBytes || 0),
+            sizeText: it.sizeText || '',
             category: it.category,
             tags: it.tags,
             summary: it.summary,
@@ -1100,10 +1265,13 @@ export class LibraryStore {
         id: item.id,
         title: item.title,
         aliases: item.aliases,
+        subItems: item.subItems || [],
+        collectionCount: (item.subItems || []).length,
         category: item.category,
         tags: item.tags,
         summary: item.summary,
         sizeBytes: item.sizeBytes,
+        sizeText: item.sizeText || '',
         fileCount: item.fileCount,
         googleBackupStatus: item.googleBackupStatus,
         links: item.links

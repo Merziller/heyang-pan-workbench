@@ -26,7 +26,15 @@ import { BrowserLoginManager } from './cloud/browser-login.mjs';
 import { CloudFileManager } from './cloud/file-manager.mjs';
 import { getProviderMeta } from './cloud/registry.mjs';
 import { AccountPoolManager } from './relay/pool.mjs';
-import { CrossDiskBridgeEngine } from './relay/cross-disk-bridge.mjs';
+import {
+  BRIDGE_CACHE_MODES,
+  CrossDiskBridgeEngine,
+  MAX_BRIDGE_DISK_THRESHOLD_GB,
+  MIN_BRIDGE_DISK_THRESHOLD_GB,
+  classifySavedNoShareError,
+  normalizeBridgeConfig,
+  validateBridgeTempDir,
+} from './relay/cross-disk-bridge.mjs';
 import { SearchGateway } from './relay/search-gateway.mjs';
 import { RemoteAccessManager } from './system/remote-access.mjs';
 import { BackupMigrateManager } from './system/backup-migrate.mjs';
@@ -51,10 +59,19 @@ import { LibraryStore } from './library/store.mjs';
 import { PersonalIsolationVault, isLoopbackAddress } from './isolation/personal-vault.mjs';
 import { TaskQueueManager } from './tasks/queue.mjs';
 import { PanAgentRuntime } from './agent/runtime.mjs';
+import { resolveBundledPaths } from '../scripts/bootstrap-deps.mjs';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 const DEFAULT_REPO_ROOT = path.resolve(__dirname, '..');
+const WORKBENCH_VERSION = (() => {
+  try {
+    const pkg = JSON.parse(fs.readFileSync(path.join(DEFAULT_REPO_ROOT, 'package.json'), 'utf8'));
+    return String(pkg?.version || '1.1.1');
+  } catch {
+    return '1.1.1';
+  }
+})();
 
 const MIME_TYPES = Object.freeze({
   '.html': 'text/html; charset=utf-8',
@@ -330,7 +347,7 @@ export function createPanWorkbenchRuntime(options = {}) {
     spawnFn: options.spawnFn,
   });
   const tasks = new TaskQueueManager({ db, eventBus });
-  const fileManager = new CloudFileManager({ db, pool, tasks, brandKit, eventBus });
+  const fileManager = new CloudFileManager({ db, pool, tasks, brandKit, eventBus, httpClient: options.httpClient });
   const remoteAccess = new RemoteAccessManager({
     db,
     vault,
@@ -695,28 +712,25 @@ export function createPanWorkbenchRuntime(options = {}) {
 
         const okFlag = Boolean(up && up.ok && up.verified !== false);
         const isSavedNoShare = Boolean(okFlag && provider !== 'google_drive' && !up?.share?.shareUrl && (up?.savedNoShare || up?.shareError));
-        const isExtForbiddenNoShare = Boolean(
-          isSavedNoShare &&
-            (up?.shareError?.code === 'ALIYUN_SHARE_EXT_FORBIDDEN' ||
-              /with extension .* share not allowed|FileExtensionNotSupported|ShareLinkForbidden/i.test(String(up?.shareError?.message || '')))
-        );
-        const isRealNameNoShare = Boolean(
-          isSavedNoShare &&
-            !isExtForbiddenNoShare &&
-            (up?.shareError?.code === 'UC_REAL_NAME_REQUIRED' ||
-              up?.shareError?.code === 'CAIYUN_REAL_NAME_REQUIRED' ||
-              /未实名|实名认证/.test(String(up?.shareError?.message || '')))
-        );
-        const savedNoShareMsg = isExtForbiddenNoShare
-          ? '已存盘（阿里禁分享此后缀）'
-          : isRealNameNoShare
-            ? '已存盘（待实名建链）'
-            : `已存盘（建链失败：${String(up?.shareError?.message || up?.shareError?.code || '未返回公开分享链')}）`;
-        const savedNoShareReason = isExtForbiddenNoShare
-          ? 'saved_no_share_ext_forbidden'
-          : isRealNameNoShare
-            ? 'saved_no_share_need_realname'
-            : String(up?.shareError?.code || 'saved_no_share_share_failed');
+        const classifiedNoShare = isSavedNoShare ? classifySavedNoShareError(up?.shareError || up, provider) : null;
+        const isDailyLimitNoShare = Boolean(classifiedNoShare?.code === 'ALIYUN_SHARE_DAILY_LIMIT');
+        const isExtForbiddenNoShare = Boolean(classifiedNoShare?.code === 'ALIYUN_SHARE_EXT_FORBIDDEN');
+        const isRealNameNoShare = Boolean(classifiedNoShare?.needRealName);
+        const savedNoShareMsg = isDailyLimitNoShare
+          ? classifiedNoShare.message
+          : isExtForbiddenNoShare
+            ? '已存盘（阿里禁分享此后缀）'
+            : isRealNameNoShare
+              ? '已存盘（待实名建链）'
+              : `已存盘（建链失败：${String(up?.shareError?.message || up?.shareError?.code || '未返回公开分享链')}）`;
+        const savedNoShareReason = isDailyLimitNoShare
+          ? 'saved_no_share_daily_limit'
+          : isExtForbiddenNoShare
+            ? 'saved_no_share_ext_forbidden'
+            : isRealNameNoShare
+              ? 'saved_no_share_need_realname'
+              : String(up?.shareError?.code || 'saved_no_share_share_failed');
+        const savedNoShareCode = classifiedNoShare?.code || up?.shareError?.code || 'SAVED_NO_SHARE';
         const providerRemotePath = up?.remotePath || up?.upload?.remote_path || '';
         livePerProvider[provider] = {
           provider,
@@ -729,7 +743,7 @@ export function createPanWorkbenchRuntime(options = {}) {
           passcode: up?.share?.passcode || '',
           accountId: up?.accountId || '',
           remotePath: providerRemotePath,
-          code: okFlag ? (isSavedNoShare ? (up?.shareError?.code || 'SAVED_NO_SHARE') : 'OK') : up?.code || 'UPLOAD_FAILED',
+          code: okFlag ? (isSavedNoShare ? savedNoShareCode : 'OK') : up?.code || 'UPLOAD_FAILED',
           message: okFlag
             ? isSavedNoShare
               ? savedNoShareMsg
@@ -894,18 +908,10 @@ export function createPanWorkbenchRuntime(options = {}) {
         if (!r || !r.provider) continue;
         const okFlag = Boolean(r.ok && r.verified !== false);
         const isSavedNoShare = Boolean(okFlag && r.provider !== 'google_drive' && !r.share?.shareUrl && (r.savedNoShare || r.shareError));
-        const isExtForbiddenNoShare = Boolean(
-          isSavedNoShare &&
-            (r.shareError?.code === 'ALIYUN_SHARE_EXT_FORBIDDEN' ||
-              /with extension .* share not allowed|FileExtensionNotSupported|ShareLinkForbidden/i.test(String(r.shareError?.message || '')))
-        );
-        const isRealNameNoShare = Boolean(
-          isSavedNoShare &&
-            !isExtForbiddenNoShare &&
-            (r.shareError?.code === 'UC_REAL_NAME_REQUIRED' ||
-              r.shareError?.code === 'CAIYUN_REAL_NAME_REQUIRED' ||
-              /未实名|实名认证/.test(String(r.shareError?.message || '')))
-        );
+        const classifiedNoShare = isSavedNoShare ? classifySavedNoShareError(r.shareError || r, r.provider) : null;
+        const isDailyLimitNoShare = Boolean(classifiedNoShare?.code === 'ALIYUN_SHARE_DAILY_LIMIT');
+        const isExtForbiddenNoShare = Boolean(classifiedNoShare?.code === 'ALIYUN_SHARE_EXT_FORBIDDEN');
+        const isRealNameNoShare = Boolean(classifiedNoShare?.needRealName);
         perProvider[r.provider] = {
           provider: r.provider,
           ok: okFlag,
@@ -917,14 +923,16 @@ export function createPanWorkbenchRuntime(options = {}) {
           passcode: r.share?.passcode || '',
           accountId: r.accountId || '',
           remotePath: r.remotePath || r.upload?.remote_path || '',
-          code: okFlag ? (isSavedNoShare ? (r.shareError?.code || 'SAVED_NO_SHARE') : 'OK') : r.code || 'UPLOAD_FAILED',
+          code: okFlag ? (isSavedNoShare ? (classifiedNoShare?.code || r.shareError?.code || 'SAVED_NO_SHARE') : 'OK') : r.code || 'UPLOAD_FAILED',
           message: okFlag
             ? isSavedNoShare
-              ? isExtForbiddenNoShare
-                ? '已存盘（阿里禁分享此后缀）'
-                : isRealNameNoShare
-                  ? '已存盘（待实名建链）'
-                  : `已存盘（建链失败：${String(r.shareError?.message || r.shareError?.code || '未返回公开分享链')}）`
+              ? isDailyLimitNoShare
+                ? classifiedNoShare.message
+                : isExtForbiddenNoShare
+                  ? '已存盘（阿里禁分享此后缀）'
+                  : isRealNameNoShare
+                    ? '已存盘（待实名建链）'
+                    : `已存盘（建链失败：${String(r.shareError?.message || r.shareError?.code || '未返回公开分享链')}）`
               : '上传并校验成功'
             : r.message || '上传失败',
         };
@@ -1046,6 +1054,9 @@ export function createPanWorkbenchRuntime(options = {}) {
       brandKitAssetIds: it.brandKitAssetIds || payload.brandKitAssetIds || null,
       brandKitPlacement: it.brandKitPlacement || payload.brandKitPlacement || '',
       privateOnly: Boolean(it.privateOnly || payload.privateOnly),
+      bridgeCacheMode: it.bridgeCacheMode ?? payload.bridgeCacheMode ?? '',
+      bridgeDiskThresholdGb: it.bridgeDiskThresholdGb ?? payload.bridgeDiskThresholdGb,
+      bridgeTempDir: it.bridgeTempDir ?? payload.bridgeTempDir ?? '',
       onProgress,
       isCancelled,
     });
@@ -1082,6 +1093,17 @@ export function createPanWorkbenchRuntime(options = {}) {
   tasks.registerExecutor('batch_relay', async (payload = {}, ctx) => {
     const items = Array.isArray(payload.items) ? payload.items : [];
     const results = [];
+    const previousPerProvider =
+      payload.previousPerProvider && typeof payload.previousPerProvider === 'object' ? payload.previousPerProvider : {};
+    const liveTaskResult = {
+      perProvider: {},
+    };
+    for (const [prevP, prevInfo] of Object.entries(previousPerProvider)) {
+      if (prevInfo && prevInfo.ok === true) {
+        liveTaskResult.perProvider[prevP] = { ...prevInfo };
+      }
+    }
+
     for (let i = 0; i < items.length; i++) {
       if (ctx.isCancelled()) return { ok: false, code: 'CANCELLED', message: '批量转存/跨盘桥接任务已取消', results };
       if (ctx.isPaused()) return { ok: true, paused: true, message: '任务已暂停', results };
@@ -1092,13 +1114,30 @@ export function createPanWorkbenchRuntime(options = {}) {
 
       const res = await executeDualTrackRelayItem(it, payload, {
         isCancelled: () => ctx.isCancelled() || ctx.isPaused(),
-        onProgress: (p) => {
+        onProgress: (p = {}) => {
           const inner = Math.min(100, Math.max(0, Number(p.progress || 0)));
           const overall = Math.min(98, basePct + Math.round((inner / 100) * spanPct));
+          if (p.perProvider && typeof p.perProvider === 'object') {
+            liveTaskResult.perProvider = { ...liveTaskResult.perProvider, ...p.perProvider };
+          }
+          if (p.transferMode) liveTaskResult.transferMode = p.transferMode;
+          if (p.downloadProgress) liveTaskResult.downloadProgress = { ...p.downloadProgress };
+          if (p.diskPeakBytes !== undefined) {
+            liveTaskResult.diskPeakBytes = Number(p.diskPeakBytes || 0);
+            liveTaskResult.localDiskPeakBytes = Number(p.diskPeakBytes || 0);
+          }
+          if (p.notice) liveTaskResult.notice = String(p.notice);
           ctx.report({
             progress: overall,
             stage: p.stage || `relaying_${i + 1}_of_${items.length}`,
             speedBps: Number(p.speedBps || 0),
+            ...(Array.isArray(p.targetProviders) ? { targetProviders: p.targetProviders } : {}),
+            ...(p.currentProvider !== undefined ? { currentProvider: p.currentProvider } : {}),
+            ...(p.currentFile !== undefined ? { currentFile: p.currentFile } : {}),
+            ...(p.fileIndex !== undefined ? { fileIndex: p.fileIndex } : {}),
+            ...(p.fileTotal !== undefined ? { fileTotal: p.fileTotal } : {}),
+            perProvider: liveTaskResult.perProvider,
+            result: { ...liveTaskResult },
           });
         },
       });
@@ -1109,8 +1148,6 @@ export function createPanWorkbenchRuntime(options = {}) {
       const allLinks = [];
       const allTrackResults = [];
       const allErrors = [];
-      const previousPerProvider =
-        payload.previousPerProvider && typeof payload.previousPerProvider === 'object' ? payload.previousPerProvider : {};
       const mergedPerProvider = {};
       for (const [prevP, prevInfo] of Object.entries(previousPerProvider)) {
         if (prevInfo && prevInfo.ok === true) {
@@ -1142,13 +1179,15 @@ export function createPanWorkbenchRuntime(options = {}) {
         }
       }
 
-      const overallTransferMode = seenTransferModes.has('rolling_file_cache')
-        ? 'rolling_file_cache'
-        : seenTransferModes.has('zero_disk_stream')
-          ? 'zero_disk_stream'
-          : seenTransferModes.has('zero_disk_instant')
-            ? 'zero_disk_instant'
-            : 'same_disk_instant';
+      const overallTransferMode = seenTransferModes.has('staged_disk_parallel')
+        ? 'staged_disk_parallel'
+        : seenTransferModes.has('rolling_file_cache')
+          ? 'rolling_file_cache'
+          : seenTransferModes.has('zero_disk_stream')
+            ? 'zero_disk_stream'
+            : seenTransferModes.has('zero_disk_instant')
+              ? 'zero_disk_instant'
+              : 'same_disk_instant';
 
       const mergedEntries = Object.values(mergedPerProvider);
       const anyMergedOk = mergedEntries.some((e) => e && e.ok === true);
@@ -1442,16 +1481,22 @@ export function createPanWorkbenchRuntime(options = {}) {
       // 1. 健康检查
       if (method === 'GET' && apiPath === '/health') {
         const [ffmpegTools, rcloneInfo] = await Promise.all([
-          detectFfmpegTools({ execFileFn: options.execFileFn }),
-          detectRcloneBinary({ dataDir, execFileFn: options.execFileFn }),
+          detectFfmpegTools({ rootDir: repoRoot, dataDir, execFileFn: options.execFileFn }),
+          detectRcloneBinary({ rootDir: repoRoot, dataDir, execFileFn: options.execFileFn }),
         ]);
+        const bundledPaths = resolveBundledPaths(repoRoot, dataDir);
+        const isBundledNode =
+          fs.existsSync(bundledPaths.node) &&
+          (process.platform === 'win32'
+            ? path.resolve(process.execPath).toLowerCase() === path.resolve(bundledPaths.node).toLowerCase()
+            : path.resolve(process.execPath) === path.resolve(bundledPaths.node));
         const isoGate = isolationVault.assertAccessAllowed({ remoteAddress, headers: reqHeaders, deployMode: currentDeployMode });
         return makeJsonResponse({
           ok: true,
           status: 'healthy',
           service: 'heyang-pan-workbench',
           productName: '禾杨云盘工坊',
-          version: '1.0.0',
+          version: WORKBENCH_VERSION,
           deployMode: currentDeployMode,
           isLoopback,
           isolationAvailable: isoGate.ok,
@@ -1465,6 +1510,12 @@ export function createPanWorkbenchRuntime(options = {}) {
           authEnabled: Boolean(accessToken),
           hotFolder: hotFolder.getStatus(),
           tools: {
+            node: {
+              installed: true,
+              version: process.versions.node,
+              binary: process.execPath,
+              bundled: isBundledNode,
+            },
             ffmpeg: ffmpegTools.ffmpeg,
             ffprobe: ffmpegTools.ffprobe,
             rclone: rcloneInfo,
@@ -1588,10 +1639,96 @@ export function createPanWorkbenchRuntime(options = {}) {
         });
       }
 
-      // 2. 偏好设置
-      if (apiPath === '/preferences') {
+      // 2. 偏好设置（/preferences、/settings 及专用跨盘缓存策略端点 /settings/bridge，自动支持 /api 与 /api/pan-workbench 双前缀）
+      const buildBridgeSettingsPayload = () => {
+        const cfg = normalizeBridgeConfig({
+          db,
+          dataDir,
+          protectedRoots,
+          getDiskSpaceFn: options.getDiskSpaceFn,
+        });
+        return {
+          ok: true,
+          bridgeCacheMode: cfg.bridgeCacheMode,
+          bridgeDiskThresholdGb: cfg.bridgeDiskThresholdGb,
+          thresholdBytes: cfg.thresholdBytes,
+          bridgeTempDir: cfg.bridgeTempDir,
+          resolvedTempDir: cfg.resolvedTempDir,
+          defaultTempDir: cfg.defaultTempDir,
+          freeDiskBytes: cfg.freeDiskBytes,
+          freeDiskText: cfg.freeDiskText,
+          totalDiskBytes: cfg.totalDiskBytes,
+          totalDiskText: cfg.totalDiskText,
+          minThresholdGb: cfg.minThresholdGb,
+          maxThresholdGb: cfg.maxThresholdGb,
+          safetyMarginBytes: cfg.safetyMarginBytes,
+        };
+      };
+
+      const validateAndNormalizeBridgePatch = (patchObj) => {
+        if (patchObj.bridgeCacheMode !== undefined) {
+          const modeVal = String(patchObj.bridgeCacheMode || '').trim().toLowerCase();
+          if (!BRIDGE_CACHE_MODES.includes(modeVal)) {
+            return {
+              ok: false,
+              message: `bridgeCacheMode 仅支持 ${BRIDGE_CACHE_MODES.join(' | ')}`,
+            };
+          }
+          patchObj.bridgeCacheMode = modeVal;
+        }
+        if (patchObj.bridgeDiskThresholdGb !== undefined) {
+          const numVal = Number(patchObj.bridgeDiskThresholdGb);
+          if (!Number.isFinite(numVal) || numVal < MIN_BRIDGE_DISK_THRESHOLD_GB || numVal > MAX_BRIDGE_DISK_THRESHOLD_GB) {
+            return {
+              ok: false,
+              message: `bridgeDiskThresholdGb 必须为 ${MIN_BRIDGE_DISK_THRESHOLD_GB} ~ ${MAX_BRIDGE_DISK_THRESHOLD_GB} GB 之间的数字`,
+            };
+          }
+          patchObj.bridgeDiskThresholdGb = Math.round(numVal * 100) / 100;
+        }
+        if (patchObj.bridgeTempDir !== undefined) {
+          const check = validateBridgeTempDir(patchObj.bridgeTempDir, { protectedRoots, dataDir });
+          if (!check.ok) {
+            return { ok: false, code: check.code || 'INVALID_BRIDGE_TEMP_DIR', message: check.message };
+          }
+          patchObj.bridgeTempDir = check.value;
+        }
+        return { ok: true };
+      };
+
+      if (apiPath === '/settings/bridge') {
         if (method === 'GET') {
-          return makeJsonResponse({ ok: true, preferences: sanitizePreferencesForClient(db.getAllPreferences()) });
+          return makeJsonResponse(buildBridgeSettingsPayload());
+        }
+        if (method === 'PUT' || method === 'PATCH') {
+          const raw = body && typeof body === 'object' ? body : {};
+          const patch = {};
+          if (raw.bridgeCacheMode !== undefined) patch.bridgeCacheMode = raw.bridgeCacheMode;
+          if (raw.bridgeDiskThresholdGb !== undefined) patch.bridgeDiskThresholdGb = raw.bridgeDiskThresholdGb;
+          if (raw.bridgeTempDir !== undefined) patch.bridgeTempDir = raw.bridgeTempDir;
+          const valid = validateAndNormalizeBridgePatch(patch);
+          if (!valid.ok) {
+            return makeJsonResponse({ ok: false, code: valid.code || 'BAD_REQUEST', message: valid.message }, 400);
+          }
+          if (Object.keys(patch).length > 0) {
+            db.updatePreferences(patch);
+          }
+          return makeJsonResponse(buildBridgeSettingsPayload());
+        }
+      }
+
+      if (apiPath === '/preferences' || apiPath === '/settings') {
+        if (method === 'GET') {
+          const sanitized = sanitizePreferencesForClient(db.getAllPreferences());
+          if (apiPath === '/settings') {
+            const bridgeInfo = buildBridgeSettingsPayload();
+            return makeJsonResponse({
+              ...bridgeInfo,
+              settings: sanitized,
+              preferences: sanitized,
+            });
+          }
+          return makeJsonResponse({ ok: true, preferences: sanitized });
         }
         if (method === 'PUT' || method === 'PATCH') {
           const patch = { ...(body || {}) };
@@ -1615,6 +1752,10 @@ export function createPanWorkbenchRuntime(options = {}) {
           if (patch.crossDiskMaxBytes !== undefined) {
             patch.crossDiskMaxBytes = Math.max(64 * 1024 * 1024, Number(patch.crossDiskMaxBytes));
           }
+          const bridgeValid = validateAndNormalizeBridgePatch(patch);
+          if (!bridgeValid.ok) {
+            return makeJsonResponse({ ok: false, code: bridgeValid.code || 'BAD_REQUEST', message: bridgeValid.message }, 400);
+          }
           if (patch.opc && typeof patch.opc === 'object' && patch.opc.token !== undefined) {
             const rawTok = String(patch.opc.token || '').trim();
             patch.opc = {
@@ -1625,7 +1766,16 @@ export function createPanWorkbenchRuntime(options = {}) {
             delete patch.opc.token;
           }
           const updated = db.updatePreferences(patch);
-          return makeJsonResponse({ ok: true, preferences: sanitizePreferencesForClient(updated) });
+          const sanitized = sanitizePreferencesForClient(updated);
+          if (apiPath === '/settings') {
+            const bridgeInfo = buildBridgeSettingsPayload();
+            return makeJsonResponse({
+              ...bridgeInfo,
+              settings: sanitized,
+              preferences: sanitized,
+            });
+          }
+          return makeJsonResponse({ ok: true, preferences: sanitized });
         }
       }
 
@@ -1872,7 +2022,7 @@ export function createPanWorkbenchRuntime(options = {}) {
         const target = String(body?.path || body?.dirPath || body?.targetPath || '').trim();
         if (!target) return makeJsonResponse({ ok: false, message: '请提供本地目录或文件路径 path' }, 400);
         const scan = scanLocalTarget(target, { extraAdPatterns: body?.extraAdPatterns || [] });
-        const ffmpegTools = await detectFfmpegTools({ execFileFn: options.execFileFn });
+        const ffmpegTools = await detectFfmpegTools({ rootDir: repoRoot, dataDir, execFileFn: options.execFileFn });
         return makeJsonResponse({ ok: true, ...scan, ffmpeg: ffmpegTools });
       }
       if (method === 'POST' && apiPath === '/ingest/clean-ads') {
@@ -2089,6 +2239,15 @@ export function createPanWorkbenchRuntime(options = {}) {
       const libPushMatch = /^\/library\/([^/]+)\/push$/.exec(apiPath);
       if (libPushMatch && method === 'POST') {
         const res = await pushTargets.pushLibraryItem(decodeURIComponent(libPushMatch[1]), body || {});
+        return makeJsonResponse(res, res.status || (res.ok ? 200 : 400));
+      }
+      if (method === 'POST' && apiPath === '/library/refresh-all-index') {
+        const res = await fileManager.refreshAllLibraryIndexes(body || {});
+        return makeJsonResponse(res, res.status || (res.ok ? 200 : 400));
+      }
+      const libRefreshIdxMatch = /^\/library\/([^/]+)\/refresh-index$/.exec(apiPath);
+      if (libRefreshIdxMatch && method === 'POST') {
+        const res = await fileManager.refreshLibraryItemIndex(decodeURIComponent(libRefreshIdxMatch[1]), body || {});
         return makeJsonResponse(res, res.status || (res.ok ? 200 : 400));
       }
 
@@ -2416,7 +2575,7 @@ export function createPanWorkbenchRuntime(options = {}) {
         return makeJsonResponse(clearDemoData());
       }
 
-      // 13. 在线网盘文件管理（跨盘目录浏览 / 建目录 / 删除 / 实时预览批量重命名 / 勾选批量下载到本地）
+      // 13. 在线网盘文件管理（跨盘目录浏览 / 全盘深度模糊搜索 / 建目录 / 删除 / 实时预览批量重命名 / 勾选批量下载到本地）
       if (method === 'GET' && apiPath === '/files/list') {
         const res = await fileManager.listDirectory({
           accountId: query.get('accountId') || '',
@@ -2425,6 +2584,21 @@ export function createPanWorkbenchRuntime(options = {}) {
           page: Number(query.get('page') || 1),
           size: Number(query.get('size') || 100),
         });
+        return makeJsonResponse(res, res.ok ? 200 : res.status || 400);
+      }
+      if (method === 'GET' && apiPath === '/files/search') {
+        const res = await fileManager.searchFiles({
+          accountId: query.get('accountId') || '',
+          query: query.get('query') || query.get('q') || '',
+          dirId: query.get('dirId') || '',
+          dirPath: query.get('dirPath') || '/',
+          limit: Number(query.get('limit') || 100),
+          maxDepth: query.get('maxDepth') ? Number(query.get('maxDepth')) : undefined,
+        });
+        return makeJsonResponse(res, res.ok ? 200 : res.status || 400);
+      }
+      if (method === 'POST' && apiPath === '/files/folder-sizes') {
+        const res = await fileManager.computeFolderSizes(body || {});
         return makeJsonResponse(res, res.ok ? 200 : res.status || 400);
       }
       if (method === 'POST' && apiPath === '/files/mkdir') {
@@ -2709,7 +2883,7 @@ export function createPanWorkbenchRuntime(options = {}) {
 
       writeEvent('hello', {
         service: 'heyang-pan-workbench',
-        version: '1.0.0',
+        version: WORKBENCH_VERSION,
         connectedAt: nowIso(),
         hotFolder: hotFolder.getStatus(),
       });
@@ -2804,7 +2978,7 @@ export function createPanWorkbenchRuntime(options = {}) {
               cleanup();
             }
           };
-          push('hello', { service: 'heyang-pan-workbench', version: '1.0.0', connectedAt: nowIso(), hostMode: reqOpts.hostMode || 'fetch' });
+          push('hello', { service: 'heyang-pan-workbench', version: WORKBENCH_VERSION, connectedAt: nowIso(), hostMode: reqOpts.hostMode || 'fetch' });
 
           const listeners = [];
           for (const evtName of SSE_EVENTS) {
