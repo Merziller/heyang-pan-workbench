@@ -673,10 +673,16 @@ export class BaiduPanHttpProvider extends BaseNetdiskProvider {
     const bdstoken = await this._ensureBdstoken();
     const rawPwd = pwd !== '' ? pwd : passcode;
     const effectivePwd = rawPwd === null ? '' : String(rawPwd || generatePasscode4()).trim().slice(0, 4);
+    const fidListJson = `[${list
+      .map((id) => {
+        const s = String(id).trim();
+        return /^\d+$/.test(s) ? s : JSON.stringify(s);
+      })
+      .join(',')}]`;
     const res = await this._requestJson('POST', '/share/set', {
       query: { ...(bdstoken ? { bdstoken } : {}) },
       form: {
-        fid_list: JSON.stringify(list),
+        fid_list: fidListJson,
         schannel: effectivePwd ? '4' : '0',
         channel_list: '[]',
         period: String(Number(period || 0)),

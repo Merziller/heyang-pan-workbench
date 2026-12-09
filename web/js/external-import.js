@@ -4,9 +4,10 @@
  * 严保 Base62 path/query 大小写与移动云盘 #/ SPA 路由，清晰标注 6 核心盘可转存换链 vs 扩展盘仅测活。
  * Copyright © 2026 绍兴市柯桥区禾杨智绘软件开发工作室（禾杨智绘） & Merziller（子墨）
  */
-import { apiPanId, guessPanFromUrl, isCoreRelayPan, panId, sanitizeText } from './domain.js';
+import { PANS, apiPanId, guessPanFromUrl, isCoreRelayPan, panId, sanitizeText } from './domain.js';
 
-const CORE_CSV_HEADERS = new Set(['title', 'name', 'url', 'share_url', 'shareurl', '标题', '链接']);
+const KNOWN_PAN_IDS = new Set(PANS.map((p) => p.id));
+const CORE_CSV_HEADERS = new Set(['title', 'name', 'url', 'share_url', 'shareurl', '标题', '链接', '链接地址']);
 const STRIP_DEDUPE_PARAMS = new Set([
   'pwd', 'passcode', 'password', 'code', 'extract', 'share_pwd', 'pass_code', 'passwd',
   'entry', 'from', 'utm_source', 'utm_medium', 'utm_campaign', 'utm_content', 'utm_term',
@@ -284,23 +285,26 @@ export function parseExternalLinksInput(rawText, format = 'auto') {
         for (let i = start; i < matrix.length; i++) {
           const row = {};
           headers.forEach((h, idx) => { row[h] = matrix[i][idx] || ''; });
-          const shareUrl = row.url || row.share_url || row.shareurl || row['链接'] || '';
+          const shareUrl = row.url || row.share_url || row.shareurl || row['链接地址'] || row['链接'] || '';
           if (!shareUrl) continue;
-          const srcLabel = sanitizeText(row.source || row.source_group || row.sourcegroup || row.origin || row['来源'] || '', 80);
+          const srcLabel = sanitizeText(row.source || row.source_group || row.sourcegroup || row.origin || row['来源群'] || row['来源'] || '', 80);
           const rowMeta = {};
           if (srcLabel) rowMeta.source = srcLabel;
-          if (row.source_group || row.sourcegroup) rowMeta.sourceGroup = sanitizeText(row.source_group || row.sourcegroup, 80);
-          if (row.license_grade || row.licensegrade) rowMeta.licenseGrade = sanitizeText(row.license_grade || row.licensegrade, 32);
-          if (row.discovered_at || row.discoveredat) rowMeta.discoveredAt = sanitizeText(row.discovered_at || row.discoveredat, 40);
+          const srcGroup = sanitizeText(row.source_group || row.sourcegroup || row['来源群'] || '', 80);
+          if (srcGroup) rowMeta.sourceGroup = srcGroup;
+          const licGrade = sanitizeText(row.license_grade || row.licensegrade || row['开源许可'] || row['许可'] || '', 32);
+          if (licGrade) rowMeta.licenseGrade = licGrade;
+          const discAt = sanitizeText(row.discovered_at || row.discoveredat || row['发现时间'] || '', 40);
+          if (discAt) rowMeta.discoveredAt = discAt;
           rawEntries.push({
             title: sanitizeText(row.title || row.name || row['标题'] || '', 180),
             shareUrl,
             passcode: sanitizeText(row.passcode || row.pwd || row.extract_code || row['提取码'] || '', 24),
-            provider: row.provider || row['网盘'] || row['平台'] || '',
+            provider: row.provider || row['来源平台'] || row['网盘'] || row['平台'] || '',
             category: sanitizeText(row.category || row['分类'] || '', 40),
             tags: normalizeStrList(row.tags || row['标签'] || ''),
             aliases: normalizeStrList(row.aliases || row['别名'] || ''),
-            summary: sanitizeText(row.summary || row.description || row.note || row['简介'] || row['说明'] || row['备注'] || '', 300),
+            summary: sanitizeText(row.summary || row.description || row.note || row['中文简介'] || row['简介'] || row['说明'] || row['备注'] || '', 300),
             source: srcLabel,
             meta: rowMeta,
           });
@@ -331,8 +335,8 @@ export function parseExternalLinksInput(rawText, format = 'auto') {
     const url = canonicalizeExternalShareUrl(rawUrl);
     if (!url) continue;
     const guessed = guessPanFromUrl(url);
-    const prov = panId(entry.provider || guessed || '');
-    if (!prov) continue;
+    const prov = panId(guessed || entry.provider || '');
+    if (!prov || !KNOWN_PAN_IDS.has(prov)) continue;
     const dedupeKey = canonicalizeExternalShareUrl(url, { stripPasscodeParams: true }) || url;
     const passcode = sanitizeText(entry.passcode || extractPasscodeFromUrl(rawUrl) || '', 24);
     const title = sanitizeText(entry.title || '', 180) || `外部网盘资源_${prov}`;

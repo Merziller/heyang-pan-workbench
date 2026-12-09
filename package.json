@@ -47,7 +47,8 @@
     "NOTICE.md",
     "一键启动禾杨云盘工坊.bat",
     "空闲笔记本启动.bat",
-    "start-workbench.vbs"
+    "start-workbench.vbs",
+    "HeyangPanLauncher.exe"
   ],
   "engines": {
     "node": ">=22.13.0"

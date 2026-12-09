@@ -40,6 +40,7 @@ function parseArgs(argv) {
   for (let i = 0; i < argv.length; i += 1) {
     const arg = argv[i]
     if (arg === '--open') opts.open = true
+    else if (arg === '--no-open') opts.open = false
     else if (arg === '--daemon' || arg === '--bg') opts.daemon = true
     else if (arg === '--foreground' || arg === '--fg') opts.foreground = true
     else if (arg === '--port' && argv[i + 1]) opts.port = Number(argv[++i]) || 43120

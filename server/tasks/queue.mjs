@@ -160,11 +160,26 @@ export class TaskQueueManager {
     };
 
     const nextPayload = { ...rawPayload };
-    if (nextPayload.targetAccountIds && typeof nextPayload.targetAccountIds === 'object') {
+    if (nextPayload.targetAccountIds && typeof nextPayload.targetAccountIds === 'object' && !Array.isArray(nextPayload.targetAccountIds)) {
       const cleaned = cleanMap(nextPayload.targetAccountIds);
       if (cleaned !== nextPayload.targetAccountIds) {
         nextPayload.targetAccountIds = cleaned;
       }
+    }
+    if (Array.isArray(nextPayload.targetAccounts)) {
+      nextPayload.targetAccounts = nextPayload.targetAccounts.map((entry) => {
+        if (!entry || typeof entry !== 'object') return entry;
+        const aid = String(entry.accountId || entry.id || '').trim();
+        const prov = String(entry.provider || '').trim().toLowerCase();
+        if (!aid || this._isPoolAccountUsable(prov, aid)) return entry;
+        changed = true;
+        if (prov) clearedProviders.add(prov);
+        return {
+          ...entry,
+          accountId: '',
+          ...(Object.prototype.hasOwnProperty.call(entry, 'id') ? { id: '' } : {}),
+        };
+      });
     }
     if (Array.isArray(nextPayload.items)) {
       nextPayload.items = nextPayload.items.map((it) => {

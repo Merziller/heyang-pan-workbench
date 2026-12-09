@@ -710,17 +710,20 @@ export class XunleiPanHttpProvider extends BaseNetdiskProvider {
   async listDir({ parentId = '', limit = 100, pageToken = '' } = {}) {
     const rawPid = String(parentId ?? '').trim();
     const normalizedPid = rawPid === '0' || rawPid === '/' || rawPid === 'root' ? '' : rawPid;
+    const curToken = String(pageToken || '').trim();
     const res = await this._requestJson('GET', '/drive/v1/files', {
-      query: { parent_id: normalizedPid, limit: Math.max(1, Math.min(200, Number(limit || 100))), page_token: pageToken || '', filters: JSON.stringify({ trashed: { eq: false } }) },
+      query: { parent_id: normalizedPid, limit: Math.max(1, Math.min(200, Number(limit || 100))), page_token: curToken, filters: JSON.stringify({ trashed: { eq: false } }) },
     });
     if (!res.ok) return res;
     const files = Array.isArray(res.data?.files) ? res.data.files : [];
+    const nextToken = String(res.data?.next_page_token || '').trim();
     return {
       ok: true,
       code: 'OK',
       mode: 'live_http',
       provider: 'xunlei',
       parent_id: normalizedPid,
+      next_page_token: nextToken && nextToken !== curToken ? nextToken : '',
       files: files.map((f) => ({
         id: String(f.id || ''),
         fid: String(f.id || ''),
@@ -1301,18 +1304,30 @@ export class XunleiPanHttpProvider extends BaseNetdiskProvider {
 
     const walk = async (dirId, prefix, depth, filterSet) => {
       if (depth > maxDepth) return { ok: true };
-      const listed = await this.listDir({ parentId: dirId, limit: 200 });
-      if (!listed.ok) return listed;
-      for (const f of listed.files || []) {
-        if (filterSet && !filterSet.has(String(f.id || f.fid))) continue;
-        if (cleanAds && !f.dir && isCloudAdFileName(f.file_name)) continue;
-        const relPath = prefix ? `${prefix}/${f.file_name}` : f.file_name;
-        if (f.dir) {
-          const sub = await walk(f.id || f.fid, relPath, depth + 1, null);
-          if (!sub.ok) return sub;
-        } else {
-          files.push({ fid: String(f.id || f.fid), id: String(f.id || f.fid), file_name: String(f.file_name), relPath, size: Number(f.size || 0) });
+      let pageToken = '';
+      const seenTokens = new Set();
+      for (let pageIdx = 0; pageIdx < 100; pageIdx += 1) {
+        if (pageToken) {
+          if (seenTokens.has(pageToken)) break;
+          seenTokens.add(pageToken);
         }
+        const listed = await this.listDir({ parentId: dirId, limit: 200, pageToken });
+        if (!listed.ok) return listed;
+        for (const f of listed.files || []) {
+          if (filterSet && !filterSet.has(String(f.id || f.fid))) continue;
+          if (!f.dir && f.phase && String(f.phase).toUpperCase() !== 'PHASE_TYPE_COMPLETE') continue;
+          if (cleanAds && !f.dir && isCloudAdFileName(f.file_name)) continue;
+          const relPath = prefix ? `${prefix}/${f.file_name}` : f.file_name;
+          if (f.dir) {
+            const sub = await walk(f.id || f.fid, relPath, depth + 1, null);
+            if (!sub.ok) return sub;
+          } else {
+            files.push({ fid: String(f.id || f.fid), id: String(f.id || f.fid), file_name: String(f.file_name), relPath, size: Number(f.size || 0) });
+          }
+        }
+        const nextToken = String(listed.next_page_token || '').trim();
+        if (!nextToken || nextToken === pageToken) break;
+        pageToken = nextToken;
       }
       return { ok: true };
     };

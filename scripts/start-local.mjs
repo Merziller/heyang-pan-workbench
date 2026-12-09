@@ -50,12 +50,14 @@ function parseArgs(argv) {
     daemon: false,
     foreground: false,
     hotFolder: process.env.PAN_HOT_FOLDER || '',
-    dataDir: resolveDefaultDataDir(),
+    dataDir: '',
     deployMode: process.env.PAN_DEPLOY_MODE || 'local',
   }
+  let rawDataDir = ''
   for (let i = 0; i < argv.length; i += 1) {
     const arg = argv[i]
     if (arg === '--open') opts.open = true
+    else if (arg === '--no-open') opts.open = false
     else if (arg === '--daemon' || arg === '--bg') opts.daemon = true
     else if (arg === '--foreground' || arg === '--fg') opts.foreground = true
     else if (arg === '--port' && argv[i + 1]) {
@@ -71,11 +73,16 @@ function parseArgs(argv) {
     } else if (arg.startsWith('--hot-folder=')) {
       opts.hotFolder = arg.slice(13)
     } else if (arg === '--data-dir' && argv[i + 1]) {
-      opts.dataDir = argv[++i]
+      rawDataDir = argv[++i]
+    } else if (arg.startsWith('--data-dir=')) {
+      rawDataDir = arg.slice(11)
     } else if (arg === '--mode' && argv[i + 1]) {
       opts.deployMode = argv[++i]
+    } else if (arg.startsWith('--mode=')) {
+      opts.deployMode = arg.slice(7)
     }
   }
+  opts.dataDir = resolveDefaultDataDir(rawDataDir)
   return opts
 }
 
@@ -87,11 +94,21 @@ export async function probeWorkbenchHealth(baseUrl, timeoutMs = 1500) {
       signal: ctrl.signal,
       headers: { Accept: 'application/json' },
     })
-    if (!res.ok) return { alive: false, status: res.status }
+    if (!res.ok) return { alive: false, portOccupiedByOther: false, status: res.status }
     const data = await res.json().catch(() => null)
-    return { alive: Boolean(data && (data.ok !== false)), status: res.status, data }
+    const isHeyangPan = Boolean(
+      data &&
+        data.ok !== false &&
+        String(data.service || '').trim() === 'heyang-pan-workbench',
+    )
+    return {
+      alive: isHeyangPan,
+      portOccupiedByOther: !isHeyangPan,
+      status: res.status,
+      data,
+    }
   } catch {
-    return { alive: false, status: 0 }
+    return { alive: false, portOccupiedByOther: false, status: 0 }
   } finally {
     clearTimeout(timer)
   }
@@ -143,6 +160,15 @@ export async function ensureLocalDaemonRunning(options = {}) {
   if (existing.alive) {
     return { started: false, alreadyRunning: true, url: baseUrl, health: existing.data }
   }
+  if (existing.portOccupiedByOther) {
+    return {
+      started: false,
+      alreadyRunning: false,
+      portOccupiedByOther: true,
+      url: baseUrl,
+      health: existing.data || null,
+    }
+  }
 
   const dataDir = resolveDefaultDataDir(options.dataDir)
   const logDir = resolveDefaultLogDir()
@@ -162,13 +188,29 @@ export async function ensureLocalDaemonRunning(options = {}) {
   if (options.hotFolder) env.PAN_HOT_FOLDER = options.hotFolder
   if (options.accessToken) env.PAN_ACCESS_TOKEN = options.accessToken
 
-  const child = spawn(resolveNodeExecPath(), [__filename, '--foreground', '--host', host, '--port', String(port), '--mode', deployMode], {
-    cwd: REPO_ROOT,
-    env,
-    detached: true,
-    windowsHide: true,
-    stdio: ['ignore', outLog, outLog],
-  })
+  const child = spawn(
+    resolveNodeExecPath(),
+    [
+      __filename,
+      '--foreground',
+      '--no-open',
+      '--host',
+      host,
+      '--port',
+      String(port),
+      '--mode',
+      deployMode,
+      '--data-dir',
+      dataDir,
+    ],
+    {
+      cwd: REPO_ROOT,
+      env,
+      detached: true,
+      windowsHide: true,
+      stdio: ['ignore', outLog, outLog],
+    },
+  )
   child.unref()
   fs.closeSync(outLog)
 
@@ -204,6 +246,9 @@ async function runForeground(opts) {
     process.stdout.write(`[禾杨云盘工坊] 检测到工作台已在运行：${baseUrl}\n`)
     if (opts.open) openUrlInBrowser(baseUrl)
     return
+  }
+  if (existing.portOccupiedByOther) {
+    throw new Error(`端口 ${opts.port} 已被其他本地服务占用，并非禾杨云盘工坊 (${baseUrl})`)
   }
 
   const httpServerMod = await import('../server/http-server.mjs')
@@ -253,13 +298,23 @@ async function runForeground(opts) {
   process.on('SIGTERM', shutdown)
 }
 
-const isDirectRun =
-  process.argv[1] && path.resolve(process.argv[1]) === path.resolve(__filename)
+const isDirectRun = (() => {
+  if (!process.argv[1]) return false
+  const a = path.resolve(process.argv[1])
+  const b = path.resolve(__filename)
+  return process.platform === 'win32'
+    ? a.toLowerCase() === b.toLowerCase()
+    : a === b
+})()
 
 if (isDirectRun) {
   const opts = parseArgs(process.argv.slice(2))
   if (opts.daemon && !opts.foreground) {
     const result = await ensureLocalDaemonRunning(opts)
+    if (result.portOccupiedByOther) {
+      process.stderr.write(`[禾杨云盘工坊] 端口 ${opts.port} 已被其他服务占用，无法启动 (${result.url})\n`)
+      process.exit(2)
+    }
     if (!result.started && !result.alreadyRunning) {
       process.stderr.write(`[禾杨云盘工坊] 后台守护启动超时，请查看 logs/workbench-daemon.log\n`)
       process.exit(1)

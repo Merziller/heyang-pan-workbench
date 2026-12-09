@@ -766,10 +766,11 @@ export class GoogleDriveColdBackupProvider extends BaseNetdiskProvider {
     }
   }
 
-  async listDir({ remoteDir = '', parentId = '', pageSize = 100 } = {}) {
+  async listDir({ remoteDir = '', parentId = '', pageSize = 100, pageToken = '' } = {}) {
     if (this._isNativeApiMode()) {
       const rawPid = String(parentId || '').trim();
       const rawDir = String(remoteDir || '').replace(/^\/+|\/+$/g, '');
+      const curToken = String(pageToken || '').trim();
       let folderId = 'root';
       let displayDir = '/';
 
@@ -780,7 +781,7 @@ export class GoogleDriveColdBackupProvider extends BaseNetdiskProvider {
         const resolved = await this._resolveOrCreateDriveFolderPath(rawDir, { createIfMissing: false });
         if (!resolved.ok) {
           if (resolved.code === 'DIR_NOT_FOUND') {
-            return { ok: true, code: 'OK', mode: this._resolveConfig().authMode, provider: 'google_drive', dir: `/${rawDir}`, parent_id: '', files: [] };
+            return { ok: true, code: 'OK', mode: this._resolveConfig().authMode, provider: 'google_drive', dir: `/${rawDir}`, parent_id: '', nextPageToken: '', files: [] };
           }
           return resolved;
         }
@@ -791,14 +792,16 @@ export class GoogleDriveColdBackupProvider extends BaseNetdiskProvider {
       const res = await this._driveApiJson('GET', '/files', {
         query: {
           q: `'${escapeDriveQueryLiteral(folderId)}' in parents and trashed = false`,
-          fields: 'files(id,name,mimeType,size,modifiedTime,parents)',
+          fields: 'nextPageToken,files(id,name,mimeType,size,modifiedTime,parents)',
           pageSize: Math.max(1, Math.min(200, Number(pageSize || 100))),
+          ...(curToken ? { pageToken: curToken } : {}),
           orderBy: 'folder,name',
           spaces: 'drive',
         },
       });
       if (!res.ok) return res;
       const list = Array.isArray(res.data?.files) ? res.data.files : [];
+      const nextToken = String(res.data?.nextPageToken || '').trim();
       return {
         ok: true,
         code: 'OK',
@@ -806,11 +809,13 @@ export class GoogleDriveColdBackupProvider extends BaseNetdiskProvider {
         provider: 'google_drive',
         dir: displayDir,
         parent_id: folderId,
+        nextPageToken: nextToken && nextToken !== curToken ? nextToken : '',
         files: list.map((f) => ({
           id: String(f.id || ''),
           fid: String(f.id || ''),
           file_name: String(f.name || ''),
           path: rawDir ? `${rawDir}/${f.name}` : String(f.name || ''),
+          mimeType: String(f.mimeType || ''),
           dir: f.mimeType === GOOGLE_DRIVE_FOLDER_MIME,
           size: Number(f.size || 0),
           mod_time: String(f.modifiedTime || ''),
@@ -839,6 +844,7 @@ export class GoogleDriveColdBackupProvider extends BaseNetdiskProvider {
         provider: 'google_drive',
         remote: env.configuredRemote,
         dir: targetSub ? `/${targetSub}` : '/',
+        nextPageToken: '',
         files: (Array.isArray(list) ? list : []).map((f) => {
           const itemPath = targetSub ? `${targetSub}/${f.Path || f.Name}` : String(f.Path || f.Name || '');
           return {
@@ -846,6 +852,7 @@ export class GoogleDriveColdBackupProvider extends BaseNetdiskProvider {
             fid: String(f.ID || itemPath),
             file_name: String(f.Name || ''),
             path: itemPath,
+            mimeType: String(f.MimeType || f.mimeType || ''),
             dir: Boolean(f.IsDir),
             size: Number(f.Size || 0),
             mod_time: String(f.ModTime || ''),
@@ -1728,12 +1735,25 @@ export class GoogleDriveColdBackupProvider extends BaseNetdiskProvider {
       } catch {
         // 已有公开权限时忽略重复授权错误
       }
-      const meta = await this._driveApiJson('GET', `/files/${encodeURIComponent(resolved.id)}`, {
+      const metaRes = await this._driveApiJson('GET', `/files/${encodeURIComponent(resolved.id)}`, {
         query: { fields: 'id,name,mimeType,webViewLink' },
       });
-      const rawUrl = String(meta?.webViewLink || `https://drive.google.com/file/d/${resolved.id}/view`);
+      const metaData = metaRes?.ok ? (metaRes.data && typeof metaRes.data === 'object' ? metaRes.data : metaRes) : {};
+      const isFolder = metaData.mimeType === GOOGLE_DRIVE_FOLDER_MIME;
+      const fallbackUrl = isFolder
+        ? `https://drive.google.com/drive/folders/${resolved.id}`
+        : `https://drive.google.com/file/d/${resolved.id}/view`;
+      const rawUrl = String(metaData.webViewLink || fallbackUrl);
       const shareUrl = rawUrl.includes('hl=zh-CN') ? rawUrl : `${rawUrl}${rawUrl.includes('?') ? '&' : '?'}hl=zh-CN`;
-      return { ok: true, provider: 'google_drive', shareUrl, url: shareUrl, passcode: '', title: title || meta?.name || '' };
+      return {
+        ok: true,
+        provider: 'google_drive',
+        share_url: shareUrl,
+        shareUrl,
+        url: shareUrl,
+        passcode: '',
+        title: title || metaData.name || '',
+      };
     }
     const env = await this.probeEnvironment();
     if (!env.ok || !env.configuredRemote) {

@@ -6,7 +6,7 @@
 import { get, post, asList, folderSizesApi, searchCloudFilesApi } from '../api.js';
 import { icon } from '../icons.js';
 import { esc, delegate, toast, toastError, busy, panTag, empty, checkbox, openModal, confirmDialog, badge, switchEl, debounce, formData, copyText } from '../ui.js';
-import { panInfo, fmtBytes, fmtRel, pick, pct, isAccountOnline, isAccountLowSpace } from '../domain.js';
+import { panInfo, panId, fmtBytes, fmtRel, pick, pct, isAccountOnline, isAccountLowSpace } from '../domain.js';
 import { persist } from '../store.js';
 import { openBatchAttachBrandKitModal } from '../brand-kit.js';
 import { openFsPicker } from '../fs-picker.js';
@@ -266,6 +266,8 @@ function normFile(f, idx) {
     renameDisabled,
     deleteDisabled,
     protectedReason,
+    mimeType: String(f?.mimeType || f?.mime_type || ''),
+    phase: String(f?.phase || ''),
     isDeepResult: Boolean(f?.isDeepResult),
   };
 }
@@ -797,7 +799,8 @@ export default {
         <span class="panel-sub">${acc ? `${esc(panInfo(acc.provider).name)} · ${esc(acc.name)}` : '请选择左侧网盘账号'}</span>
         <div class="panel-actions">
           ${selCount ? `<span class="badge accent plain">已选 ${selCount} 项</span>` : ''}
-          <button type="button" class="btn sm primary" data-act="batch-share-index" ${selCount ? '' : 'disabled'} title="为网盘里已有的历史资料或自行转存的文件直接生成分享链接，并自动收录进「03 资料库」（可选顺手推送聚合搜盘站）">${icon('link', 'sm')}生成分享链并入库${selCount ? ` (${selCount})` : ''}</button>
+          <button type="button" class="btn sm ${selCount ? 'primary' : ''}" data-act="batch-cross-disk" title="把勾选的网盘文件或文件夹直接跨盘发送到其他网盘（或同品牌其他账号），原网盘文件完全保留不动">${icon('route', 'sm')}跨盘发到其他网盘${selCount ? ` (${selCount})` : ''}</button>
+          <button type="button" class="btn sm secondary" data-act="batch-share-index" ${selCount ? '' : 'disabled'} title="为网盘里已有的历史资料或自行转存的文件直接生成分享链接，并自动收录进「03 资料库」（可选顺手推送聚合搜盘站）">${icon('link', 'sm')}生成分享链并入库${selCount ? ` (${selCount})` : ''}</button>
           <button type="button" class="btn sm" data-act="batch-attach-brand-kit" ${acc ? '' : 'disabled'} title="向已勾选的云端文件夹（未勾选目录时投放到当前目录）一键批量投放群二维码 / 海报 / 说明卡">${icon('paperclip', 'sm')}批量附带品牌件${selDirCount ? ` (${selDirCount})` : ''}</button>
           <button type="button" class="btn sm secondary" data-act="organize" ${acc ? '' : 'disabled'} title="按剧名/公共前缀、文件类型或自定义文件夹一键云端归类整理（自动跳过系统保护目录）">${icon('layers', 'sm')}智能整理归类</button>
           <button type="button" class="btn sm secondary" data-act="batch-rename" ${selCount ? '' : 'disabled'}>${icon('edit', 'sm')}批量重命名</button>
@@ -883,7 +886,7 @@ export default {
           <th>${searching ? '文件名 / 所属路径' : '文件名'}</th>
           <th class="num" style="width:168px">大小</th>
           <th style="width:130px">更新时间</th>
-          <th style="text-align:right;width:150px">操作</th>
+          <th style="text-align:right;width:184px">操作</th>
         </tr></thead>
         <tbody>${list.map((f) => {
           const sel = mem.selected.has(f.fid);
@@ -894,6 +897,7 @@ export default {
             <td class="num small muted dir-size-td" data-dir-size-cell="${esc(f.fid)}"></td>
             <td class="small muted">${esc(fmtRel(f.updatedAt))}</td>
             <td style="text-align:right;white-space:nowrap">
+              <button type="button" class="icon-btn sm bare" data-act="cross-disk-one" data-fid="${esc(f.fid)}" ${f.systemProtected ? 'disabled' : ''} title="${esc(f.systemProtected ? (f.protectedReason || '系统目录不可跨盘发送') : '跨盘发到其他网盘')}" aria-label="跨盘发到其他网盘">${icon('route', 'sm')}</button>
               <button type="button" class="icon-btn sm bare" data-act="share-one" data-fid="${esc(f.fid)}" ${f.systemProtected ? 'disabled' : ''} title="${esc(f.systemProtected ? (f.protectedReason || '系统目录不可分享') : '生成分享链接并收录入资料库')}" aria-label="生成分享链接并收录入资料库">${icon('link', 'sm')}</button>
               <button type="button" class="icon-btn sm bare" data-act="rename-one" data-fid="${esc(f.fid)}" ${f.renameDisabled ? 'disabled' : ''} title="${esc(f.renameDisabled ? (f.protectedReason || '官方系统目录，不支持重命名') : '重命名')}" aria-label="重命名">${icon('edit', 'sm')}</button>
               ${!f.isDir ? `<button type="button" class="icon-btn sm bare" data-act="download-one" data-fid="${esc(f.fid)}" title="下载到本地" aria-label="下载到本地">${icon('download', 'sm')}</button>` : ''}
@@ -1289,6 +1293,205 @@ export default {
             if (btn) copyText(btn.dataset.copyShare, '分享链接与提取码');
           });
           goBtn.onclick = run;
+        },
+      });
+    }
+
+    /* ---------- 自有云盘资料 2 步跨盘发送到其他网盘 ---------- */
+    function openCrossDiskTransferModal(rawFiles) {
+      const acc = currentAccount();
+      if (!acc) {
+        toast('请先选择来源网盘账号', '在左侧网盘账号栏选好要发出资料的网盘后重试', 'warn');
+        return;
+      }
+      const files = (rawFiles || []).filter((f) => !f.systemProtected);
+      if (!files.length) {
+        toast('请先勾选要跨盘发送的文件或文件夹', '点击文件左侧复选框勾选后再点「跨盘发到其他网盘」，或直接点击右侧每行的跨盘图标（系统保护目录自动跳过）', 'warn', 4200);
+        return;
+      }
+      const allAccounts = getAccounts();
+      const srcBrand = panId(acc.provider);
+      const srcHealth = accountHealthState(acc);
+      const previewList = files.slice(0, 3).map((f) => esc(f.name)).join('、');
+      const previewText = files.length > 3 ? `${previewList} 等 ${files.length} 项` : previewList;
+      const totalKnownBytes = files.reduce((sum, f) => {
+        const cached = mem.folderSizes.get(folderCacheKey(acc.id, f));
+        return sum + Math.max(Number(f.sizeBytes || 0), Number(cached?.status === 'done' ? cached.sizeBytes : 0));
+      }, 0);
+      const sizeText = totalKnownBytes > 0 ? ` · 约 ${esc(fmtBytes(totalKnownBytes))}` : '';
+      const defaultTitle = files.length === 1 ? files[0].name : `${files[0].name} 等 ${files.length} 项`;
+
+      const accountCards = allAccounts.map((a) => {
+        const p = panInfo(a.provider);
+        const brand = panId(a.provider);
+        const isSourceSame = String(a.id) === String(acc.id);
+        const isSameBrand = !isSourceSame && brand === srcBrand;
+        const health = accountHealthState(a);
+        const uploadable = ['relay', 'cold'].includes(p.kind);
+        const canPick = !isSourceSame && uploadable && health.ready;
+        const apiProvider = String(a.provider || '').trim().toLowerCase();
+
+        let subText = '';
+        if (isSourceSame) subText = `当前来源账号 · ${a.name || ''}`;
+        else if (!uploadable) subText = `暂不支持写入 · ${a.name || ''}`;
+        else if (!health.ready) subText = `${health.text} · ${a.name || ''}`;
+        else if (isSameBrand) subText = `${a.name || ''}（同品牌其他号${health.lowText ? ` · ${health.lowText}` : ''}）`;
+        else subText = `${a.name || ''}${health.lowText ? ` · ${health.lowText}` : ''}`;
+
+        const cardTip = isSourceSame
+          ? '不能传回当前同一个来源账号，可选择其他网盘或同品牌其他账号'
+          : (!canPick ? subText : `${p.name} · ${subText}`);
+
+        return { a, p, isSourceSame, isSameBrand, health, canPick, apiProvider, subText, cardTip };
+      });
+      const selectableCount = accountCards.filter((c) => c.canPick).length;
+
+      openModal({
+        title: `跨盘发到其他网盘 · ${panInfo(acc.provider).name} · ${acc.name}`,
+        icon: 'route',
+        wide: true,
+        body: `<form class="stack" data-xd-form autocomplete="off">
+          <div class="notice">${icon('shield')}<div><b>将要发出的资料：</b>已选 <b>${files.length}</b> 项（${previewText}${sizeText}），<b>原网盘文件完全保留不动</b>，不会删除或改动来源网盘中的任何文件。</div></div>
+          ${!srcHealth.ready ? `<div class="notice warn">${icon('alert')}<div>当前来源账号「${esc(acc.name)}」状态显示为「${esc(srcHealth.text)}」，若读取失败请先到 04 网盘号池更新登录凭据。</div></div>` : ''}
+          <div class="stack" style="gap:8px">
+            <div class="row between" style="gap:8px;flex-wrap:wrap">
+              <div class="row" style="gap:8px">
+                <b>第 1 步 · 选目标网盘（可多选）</b>
+                <span class="badge accent plain" data-xd-count>已选 0 个目标账号</span>
+              </div>
+              ${selectableCount > 0 ? `<div class="row" style="gap:6px">
+                <button type="button" class="btn xs secondary" data-xd-all>全选其他网盘 (${selectableCount})</button>
+                <button type="button" class="btn xs ghost" data-xd-none>清空</button>
+              </div>` : ''}
+            </div>
+            ${accountCards.length ? `<div class="target-grid ready" style="grid-template-columns:repeat(auto-fill,minmax(182px,1fr))" data-xd-targets>
+              ${accountCards.map((c) => `
+                <label class="target target-ready ${c.canPick ? (c.health.lowSpace ? 'is-low-space' : '') : 'disabled'}" title="${esc(c.cardTip)}">
+                  <input type="checkbox" name="targetAccount" value="${esc(c.a.id)}" data-provider="${esc(c.apiProvider)}" ${c.canPick ? '' : 'disabled'} />
+                  <span class="pan-dot" style="--pan-c:${esc(c.p.color)}">${esc(c.p.mark)}</span>
+                  <span class="target-meta">
+                    <span class="target-name ellipsis">${esc(c.p.name)}</span>
+                    <span class="target-sub ellipsis ${c.canPick && c.health.lowSpace ? 'is-low-space' : ''}">${esc(c.subText)}</span>
+                  </span>
+                  <span class="tick">${icon('check', 'sm')}</span>
+                </label>`).join('')}
+            </div>` : ''}
+            ${selectableCount === 0 ? `<div class="ready-targets-empty">
+              <div class="row" style="gap:8px">${icon('alert')}<span>除当前来源账号外，暂未发现其他在线可用的目标网盘账号。请先到「04 网盘号池」添加或测活其他网盘账号。</span></div>
+            </div>` : ''}
+          </div>
+          <div class="stack" style="gap:8px;padding-top:4px;border-top:1px solid var(--line)">
+            <b>第 2 步 · 顺手设置</b>
+            <label class="row" style="gap:8px;cursor:pointer">
+              <input type="checkbox" name="createShareLinks" checked />
+              <span>传完顺手生成多盘公开分享链，并自动收录到「03 资料库」</span>
+            </label>
+            <div class="muted small" data-xd-share-hint>传输完成后自动在目标网盘生成公开分享链并合入「03 资料库」（之前传过同一份资料时自动补充合并到原卡片，不产生重复条）。</div>
+            <details class="push-adv-details">
+              <summary>目标存放目录与备注（默认按原资料名自动建目录，一般不用改）</summary>
+              <div class="stack mt-s" style="gap:10px">
+                <label class="field">
+                  <span>目标存放目录（选填，留空则自动放在目标网盘根目录）</span>
+                  <input class="input" name="targetBaseDir" placeholder="例如：跨盘资料/2026合集" />
+                </label>
+                <div class="grid-2" style="gap:10px">
+                  <label class="field">
+                    <span>资料名称 / 任务标题（选填）</span>
+                    <input class="input" name="title" placeholder="${esc(defaultTitle)}" />
+                  </label>
+                  <label class="field">
+                    <span>资料简介 / 备注（选填，入库时展示）</span>
+                    <input class="input" name="summary" placeholder="补充一句话说明内容亮点或适用人群" />
+                  </label>
+                </div>
+              </div>
+            </details>
+          </div>
+        </form>`,
+        foot: `<button type="button" class="btn ghost" data-close>取消</button><button type="button" class="btn primary" data-go>${icon('route', 'sm')}开始跨盘发送</button>`,
+        onMount: (m, close) => {
+          const goBtn = m.querySelector('[data-go]');
+          const countEl = m.querySelector('[data-xd-count]');
+          const shareCb = m.querySelector('input[name=createShareLinks]');
+          const shareHint = m.querySelector('[data-xd-share-hint]');
+          const targetInputs = () => Array.from(m.querySelectorAll('input[name=targetAccount]:not(:disabled)'));
+          const syncSelectedCount = () => {
+            const n = targetInputs().filter((cb) => cb.checked).length;
+            if (countEl) countEl.textContent = `已选 ${n} 个目标账号`;
+          };
+          const syncShareHint = () => {
+            if (!shareHint || !shareCb) return;
+            shareHint.textContent = shareCb.checked
+              ? '传输完成后自动在目标网盘生成公开分享链并合入「03 资料库」（之前传过同一份资料时自动补充合并到原卡片，不产生重复条）。'
+              : '仅私密转存文件到目标网盘，不在源网盘或目标网盘生成任何临时/公开分享链，不写入「03 资料库」。';
+          };
+
+          m.querySelector('[data-xd-targets]')?.addEventListener('change', syncSelectedCount);
+          m.querySelector('[data-xd-all]')?.addEventListener('click', () => {
+            for (const cb of targetInputs()) cb.checked = true;
+            syncSelectedCount();
+          });
+          m.querySelector('[data-xd-none]')?.addEventListener('click', () => {
+            for (const cb of targetInputs()) cb.checked = false;
+            syncSelectedCount();
+          });
+          shareCb?.addEventListener('change', syncShareHint);
+          syncSelectedCount();
+          syncShareHint();
+
+          goBtn.onclick = () => busy(goBtn, async () => {
+            const selected = targetInputs().filter((cb) => cb.checked);
+            if (!selected.length) {
+              toast('请至少选择 1 个目标网盘账号', '请先在「第 1 步」勾选要接收文件的目标网盘', 'warn');
+              return;
+            }
+            const cur = currentCrumb();
+            const fd = formData(m.querySelector('[data-xd-form]'));
+            const createShareLinks = Boolean(shareCb?.checked);
+            const targetAccounts = selected.map((cb) => ({
+              accountId: String(cb.value || '').trim(),
+              provider: String(cb.dataset.provider || '').trim().toLowerCase(),
+            }));
+            const items = files.map((f) => {
+              const cachedSize = mem.folderSizes.get(folderCacheKey(acc.id, f));
+              const knownBytes = Math.max(Number(f.sizeBytes || 0), Number(cachedSize?.status === 'done' ? cachedSize.sizeBytes : 0));
+              return {
+                fid: f.fid,
+                fsId: f.fsId,
+                path: folderFullPath(f, cur),
+                name: f.name,
+                isDir: f.isDir,
+                sizeBytes: knownBytes,
+                ...(f.mimeType ? { mimeType: f.mimeType } : {}),
+                ...(f.phase ? { phase: f.phase } : {}),
+              };
+            });
+            try {
+              ctx.pulse({ pan: acc.provider, kind: 'bridge', stage: 5, strength: 3 });
+              const res = await post('/files/cross-disk-transfer', {
+                sourceAccountId: acc.id,
+                items,
+                targetAccounts,
+                createShareLinks,
+                targetBaseDir: String(fd.targetBaseDir || '').trim(),
+                title: String(fd.title || '').trim(),
+                summary: String(fd.summary || '').trim(),
+              }, { timeout: 30000 });
+              const tid = String(res?.taskId || res?.task?.id || '');
+              toast(
+                '已加入跨盘发送任务队列',
+                `正在把「${defaultTitle}」发往 ${targetAccounts.length} 个目标网盘（原网盘文件完全保留不动）`,
+                'ok',
+                4600
+              );
+              close();
+              if (ctx.refreshTasks) await ctx.refreshTasks().catch(() => {});
+              if (ctx.openTasksDrawer) ctx.openTasksDrawer({ filter: 'active', highlightTaskId: tid });
+              else ctx.go?.('ingest');
+            } catch (err) {
+              toastError(err, '创建跨盘发送任务失败');
+            }
+          });
         },
       });
     }
@@ -1888,6 +2091,8 @@ export default {
         openBatchAttachBrandKitModal({ account: acc, folders, ctx });
       },
       organize: openOrganizeModal,
+      'batch-cross-disk': () => openCrossDiskTransferModal(pickedFiles()),
+      'cross-disk-one': (b) => { const f = findFile(b.dataset.fid); if (f) openCrossDiskTransferModal([f]); },
       'batch-share-index': () => openShareAndIndexModal(pickedFiles()),
       'share-one': (b) => { const f = findFile(b.dataset.fid); if (f) openShareAndIndexModal([f]); },
       'batch-rename': () => openBatchRenameModal(pickedFiles()),

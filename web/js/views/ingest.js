@@ -65,13 +65,27 @@ function normDistribution(res) {
 }
 
 /** 统一归集跨盘 / 多盘本地上传任务的逐网盘独立实时进度明细（支持 waiting / uploading / succeeded / saved / failed） */
-function extractPerProviderOutcomes(t, result, targetProviders = [], currentProvider = '') {
+function extractPerProviderOutcomes(t, result, targetProviders = [], currentProvider = '', targetAccounts = []) {
   const map = new Map();
+  const dupBrands = new Set();
+  const seenBrands = new Set();
+  for (const ta of Array.isArray(targetAccounts) ? targetAccounts : []) {
+    const tp = panId(ta?.provider || '');
+    if (!tp) continue;
+    if (seenBrands.has(tp)) dupBrands.add(tp);
+    seenBrands.add(tp);
+  }
+  const hasPrefixedOutcome = (pid) => {
+    for (const k of map.keys()) {
+      if (k.startsWith(`${pid}#`)) return true;
+    }
+    return false;
+  };
   const normState = (entry, pid) => {
     const rawSt = String(entry?.status || '').toLowerCase();
     if (['waiting', 'queued', 'pending'].includes(rawSt)) return 'waiting';
     if (['uploading', 'running', 'processing', 'transferring', 'active'].includes(rawSt)) return 'uploading';
-    if (['saved_no_share'].includes(rawSt)) return 'succeeded';
+    if (['saved_no_share', 'synced_private'].includes(rawSt)) return 'succeeded';
     if (['failed', 'error', 'cancelled', 'canceled'].includes(rawSt)) return 'failed';
     if (['succeeded', 'success', 'completed', 'done', 'ok'].includes(rawSt)) return 'succeeded';
     if (entry?.ok === false || entry?.success === false || entry?.error) return 'failed';
@@ -81,8 +95,18 @@ function extractPerProviderOutcomes(t, result, targetProviders = [], currentProv
   };
   const ingestEntry = (provKey, entry) => {
     if (!entry || typeof entry !== 'object') return;
-    const pid = panId(entry.provider || entry.targetProvider || provKey || '');
+    const rawKeyStr = String(provKey || '').trim();
+    const hashIdx = rawKeyStr.indexOf('#');
+    const keyBase = hashIdx >= 0 ? rawKeyStr.slice(0, hashIdx) : rawKeyStr;
+    const keyAccountId = hashIdx >= 0 ? rawKeyStr.slice(hashIdx + 1).trim() : '';
+    const pid = panId(entry.provider || entry.targetProvider || keyBase || '');
     if (!pid) return;
+    const accountId = String(entry.accountId || keyAccountId || '').trim();
+    const accountName = String(entry.accountName || '').trim();
+    if (!accountId && !keyAccountId && hasPrefixedOutcome(pid)) return;
+    const mapKey = (hashIdx >= 0 || ((dupBrands.has(pid) || hasPrefixedOutcome(pid)) && accountId))
+      ? `${pid}#${accountId || keyAccountId}`
+      : pid;
     let state = normState(entry, pid);
     const rawHttpUrl = String(pick(entry, 'shareUrl', 'newShareUrl', 'share.shareUrl', 'url') || '');
     const remotePath = String(pick(entry, 'remotePath', 'remote_path', 'upload.remote_path') || '');
@@ -95,9 +119,11 @@ function extractPerProviderOutcomes(t, result, targetProviders = [], currentProv
     const isRealNameReason = /REAL_NAME|实名/i.test(codeMsg);
     const isExtForbidden = /SHARE_EXT_FORBIDDEN|EXT_FORBIDDEN|禁分享/i.test(codeMsg);
     const hasPublicShare = Boolean(rawHttpUrl && /^https?:\/\//i.test(rawHttpUrl));
+    const privateSync = Boolean(entry?.privateSync || String(entry?.status || '').toLowerCase() === 'synced_private');
     const ok = state === 'succeeded';
     const savedNoShare = Boolean(
-      (ok || (isDailyLimit && (entry?.savedNoShare === true || String(entry?.status || '').toLowerCase() === 'saved_no_share')))
+      !privateSync
+      && (ok || (isDailyLimit && (entry?.savedNoShare === true || String(entry?.status || '').toLowerCase() === 'saved_no_share')))
       && pid !== 'google'
       && (
         String(entry?.status || '').toLowerCase() === 'saved_no_share'
@@ -133,9 +159,13 @@ function extractPerProviderOutcomes(t, result, targetProviders = [], currentProv
       progress = Math.max(0, Math.min(100, Math.round((completedFiles / totalFiles) * 100)));
     }
     const nextRec = {
+      outcomeKey: mapKey,
       provider: pid,
+      accountId,
+      accountName,
       state,
       ok: state === 'succeeded',
+      privateSync,
       savedNoShare,
       savedNoShareKind,
       remotePath,
@@ -154,16 +184,16 @@ function extractPerProviderOutcomes(t, result, targetProviders = [], currentProv
       code,
       message,
     };
-    const prev = map.get(pid);
+    const prev = map.get(mapKey);
     const priority = { failed: 4, succeeded: 3, uploading: 2, waiting: 1 };
     if (!prev || priority[state] > priority[prev.state]) {
-      map.set(pid, nextRec);
+      map.set(mapKey, nextRec);
     } else if (priority[state] === priority[prev.state]) {
       if (state === 'uploading') {
         const prevProg = prev.progress ?? -1;
         const nextProg = nextRec.progress ?? -1;
         const useNext = nextProg >= prevProg || nextRec.completedFiles >= prev.completedFiles || (nextRec.speedBps > 0 && !prev.speedBps);
-        map.set(pid, useNext ? {
+        map.set(mapKey, useNext ? {
           ...prev,
           ...nextRec,
           completedFiles: Math.max(prev.completedFiles, nextRec.completedFiles),
@@ -171,14 +201,17 @@ function extractPerProviderOutcomes(t, result, targetProviders = [], currentProv
           progress: Math.max(prevProg, nextProg) >= 0 ? Math.max(prevProg, nextProg) : null,
         } : prev);
       } else if (state === 'succeeded') {
-        map.set(pid, {
+        map.set(mapKey, {
           ...prev,
           ...nextRec,
+          accountId: nextRec.accountId || prev.accountId,
+          accountName: nextRec.accountName || prev.accountName,
+          privateSync: prev.privateSync || nextRec.privateSync,
           shareUrl: nextRec.shareUrl || prev.shareUrl,
           passcode: nextRec.passcode || prev.passcode,
           completedFiles: Math.max(prev.completedFiles, nextRec.completedFiles),
           totalFiles: Math.max(prev.totalFiles, nextRec.totalFiles),
-          savedNoShare: prev.savedNoShare || nextRec.savedNoShare,
+          savedNoShare: !(prev.privateSync || nextRec.privateSync) && (prev.savedNoShare || nextRec.savedNoShare),
           savedNoShareKind: nextRec.savedNoShareKind || prev.savedNoShareKind,
         });
       }
@@ -211,14 +244,52 @@ function extractPerProviderOutcomes(t, result, targetProviders = [], currentProv
   }
   // 把任务勾选的全部目标网盘补齐展示（避免运行中只画 1 个网盘导致用户误以为其他网盘没勾上）
   const activeTask = isTaskActive(t);
-  for (const rawTp of targetProviders || []) {
-    const pid = panId(rawTp);
-    if (!pid || map.has(pid)) continue;
+  for (const ta of Array.isArray(targetAccounts) ? targetAccounts : []) {
+    const pid = panId(ta?.provider || '');
+    const aid = String(ta?.accountId || '').trim();
+    if (!pid) continue;
+    const k = dupBrands.has(pid) && aid ? `${pid}#${aid}` : pid;
+    if (map.has(k) || (!dupBrands.has(pid) && hasPrefixedOutcome(pid))) continue;
     const state = currentProvider && pid === currentProvider && activeTask ? 'uploading' : 'waiting';
-    map.set(pid, {
+    map.set(k, {
+      outcomeKey: k,
       provider: pid,
+      accountId: aid,
+      accountName: String(ta?.accountName || ''),
       state,
       ok: false,
+      privateSync: false,
+      savedNoShare: false,
+      savedNoShareKind: '',
+      remotePath: '',
+      progress: null,
+      completedFiles: 0,
+      totalFiles: 0,
+      uploadedBytes: 0,
+      totalBytes: 0,
+      speedBps: 0,
+      currentFile: '',
+      mode: '',
+      transferMode: '',
+      localDiskPeakBytes: null,
+      shareUrl: '',
+      passcode: '',
+      code: '',
+      message: '',
+    });
+  }
+  for (const rawTp of targetProviders || []) {
+    const pid = panId(rawTp);
+    if (!pid || map.has(pid) || hasPrefixedOutcome(pid)) continue;
+    const state = currentProvider && pid === currentProvider && activeTask ? 'uploading' : 'waiting';
+    map.set(pid, {
+      outcomeKey: pid,
+      provider: pid,
+      accountId: '',
+      accountName: '',
+      state,
+      ok: false,
+      privateSync: false,
       savedNoShare: false,
       savedNoShareKind: '',
       remotePath: '',
@@ -254,7 +325,8 @@ export function normTask(t) {
     targetProviders.push('google');
   }
   const currentProvider = panId(pick(t, 'currentProvider', 'progressDetail.currentProvider') || '');
-  const perProvider = extractPerProviderOutcomes(t, result, targetProviders, currentProvider);
+  const targetAccounts = Array.isArray(payload.targetAccounts) ? payload.targetAccounts : [];
+  const perProvider = extractPerProviderOutcomes(t, result, targetProviders, currentProvider, targetAccounts);
   const hasProvOk = perProvider.some((x) => x.state === 'succeeded');
   const hasProvFail = perProvider.some((x) => x.state === 'failed');
   let effectiveStatus = String(t.status || 'queued');
@@ -302,7 +374,7 @@ export function normTask(t) {
           reclaimedBytes: reclaimed,
         }
       : null);
-  const fromProvider = panId(pick(t, 'fromProvider', 'sourceProvider', 'payload.fromProvider', 'payload.items.0.provider', 'result.fromProvider') || '');
+  const fromProvider = panId(pick(t, 'fromProvider', 'sourceProvider', 'payload.fromProvider', 'payload.sourceProvider', 'payload.items.0.provider', 'result.fromProvider') || '');
   const toProvider = panId(pick(t, 'toProvider', 'targetProvider', 'provider', 'target') || currentProvider || targetProviders[0] || '');
   const isCrossDisk = Boolean(
     /batch_relay|cross_disk|bridge/i.test(kind)
@@ -405,6 +477,7 @@ const KIND_NAME = {
   search: '检索',
   relay: '双轨转存换链',
   batch_relay: '智能双轨跨盘同步',
+  cloud_cross_disk: '自有网盘跨盘转存',
   cross_disk_bridge: '跨盘流式桥接',
   cloud_batch_download: '云盘批量下载',
   cloud_batch_brand_kit: '批量附带品牌配套件',
@@ -437,10 +510,16 @@ function crossDiskStepsHtml(t, statusKey) {
 
 /** 计算单个目标网盘胶囊的展示语义（纯数据计算，供纯 DOM textContent 渲染与实时原地增量更新复用） */
 function describeProviderOutcome(o, t) {
-  const name = panInfo(o.provider).short;
+  const outcomeKey = String(o.outcomeKey || o.provider || '');
+  const showAccountTag = Boolean(
+    o.accountName
+    && (outcomeKey.includes('#') || (t?.fromProvider && panId(o.provider) === panId(t.fromProvider)))
+  );
+  const baseName = panInfo(o.provider).short;
+  const name = showAccountTag ? `${baseName}(${o.accountName})` : baseName;
   const fullName = panInfo(o.provider).name;
   const st = o.state || (o.ok ? 'succeeded' : 'failed');
-  const isSavedNoShare = Boolean(o.savedNoShare && st === 'succeeded');
+  const isSavedNoShare = Boolean(o.savedNoShare && !o.privateSync && st === 'succeeded');
   const codeMsg = `${o.code || ''} ${o.message || ''}`;
   const isDailyLimit = o.savedNoShareKind === 'daily_limit' || /ALIYUN_SHARE_DAILY_LIMIT|DAILY_LIMIT|daily\s*limit\s*exceeded|每日上限|每日建链/i.test(codeMsg);
   const isRealNameReason = o.savedNoShareKind === 'real_name' || /REAL_NAME|实名/i.test(codeMsg);
@@ -489,6 +568,13 @@ function describeProviderOutcome(o, t) {
       if (o.totalFiles > 0) {
         modeText = `${o.completedFiles || o.totalFiles}/${o.totalFiles}`;
       }
+    } else if (o.privateSync) {
+      cls = 'ok';
+      mainText = o.totalFiles > 0
+        ? `${name}：已私密转存 · ${o.completedFiles || o.totalFiles}/${o.totalFiles}`
+        : `${name}：已私密转存`;
+      const tm = transferModeInfo(o.transferMode);
+      modeText = tm ? `${tm.short} · 私密` : '私密同步';
     } else {
       cls = 'ok';
       mainText = o.totalFiles > 0
@@ -529,6 +615,7 @@ function describeProviderOutcome(o, t) {
     : '';
 
   return {
+    outcomeKey,
     provider: o.provider,
     name,
     cls,
@@ -641,11 +728,12 @@ function syncProviderOutcomesSlotDom(slotEl, t) {
   const seen = new Set();
   for (const o of list) {
     const info = describeProviderOutcome(o, t);
-    seen.add(info.provider);
-    let pill = existingByProv.get(info.provider);
+    const pillKey = info.outcomeKey || info.provider;
+    seen.add(pillKey);
+    let pill = existingByProv.get(pillKey);
     if (!pill) {
       pill = document.createElement('span');
-      pill.dataset.poProv = info.provider;
+      pill.dataset.poProv = pillKey;
 
       const dot = document.createElement('i');
       dot.className = 'po-dot';
@@ -746,8 +834,9 @@ function providerOutcomesHtml(t) {
   if (!t.perProvider || !t.perProvider.length) return '';
   return `<div class="provider-outcomes" aria-label="逐网盘独立实时进度">${t.perProvider.map((o) => {
     const info = describeProviderOutcome(o, t);
+    const pillKey = info.outcomeKey || info.provider;
     const hasBar = info.barPct !== null;
-    return `<span class="prov-outcome ${esc(info.cls)}${hasBar ? ' has-bar' : ''}" data-po-prov="${esc(info.provider)}" title="${esc(info.title)}">
+    return `<span class="prov-outcome ${esc(info.cls)}${hasBar ? ' has-bar' : ''}" data-po-prov="${esc(pillKey)}" title="${esc(info.title)}">
       <i class="po-dot" aria-hidden="true"></i>
       <b class="po-label">${esc(info.mainText)}</b>
       ${info.speedText ? `<span class="po-speed mono">${esc(info.speedText)}</span>` : '<span class="po-speed mono" hidden></span>'}
@@ -798,7 +887,7 @@ export function taskRows(tasks, { compact = false } = {}) {
     const canRetryFailed = Boolean(isFinished && !t.isInterrupted && failedProviders.length > 0 && succeededProviders.length > 0);
     const failedNames = failedProviders.map((o) => panInfo(o.provider).short).join('、');
     const succeededNames = succeededProviders.map((o) => panInfo(o.provider).short).join('/');
-    const retryFailedLabel = (t.isCrossDisk || /relay|bridge/i.test(t.kind))
+    const retryFailedLabel = (t.isCrossDisk || /relay|bridge|cross_disk/i.test(t.kind))
       ? `补同步失败 (${failedProviders.length})`
       : `补传失败 (${failedProviders.length})`;
     const retryFailedTip = `仅补跑 ${failedNames}，不重复保存已成功的 ${succeededNames}`;

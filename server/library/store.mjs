@@ -32,6 +32,23 @@ function normalizeStringArray(raw) {
   return [];
 }
 
+export function buildOwnedSourceFingerprint(sourceAccountId = '', sourceEntries = []) {
+  const aid = String(sourceAccountId || '').trim();
+  const list = Array.isArray(sourceEntries) ? sourceEntries : [];
+  if (!aid || list.length === 0) return '';
+  const tokens = [];
+  for (const e of list) {
+    if (!e || typeof e !== 'object') continue;
+    const fid = String(e.fid ?? e.fileId ?? e.id ?? e.fsId ?? e.fs_id ?? '').trim();
+    const rawPath = String(e.path || '').trim().replace(/\\/g, '/').replace(/\/+/g, '/').replace(/\/+$/, '');
+    const key = fid || rawPath || String(e.name || e.file_name || '').trim();
+    if (key) tokens.push(key);
+  }
+  if (tokens.length === 0) return '';
+  const uniqueSorted = [...new Set(tokens)].sort();
+  return `${aid}::${uniqueSorted.join('|')}`;
+}
+
 export function normalizeSubItems(raw, { maxItems = 3000 } = {}) {
   const limit = Math.max(1, Math.min(5000, Number(maxItems || 3000)));
   let list = [];
@@ -79,7 +96,37 @@ function findMatchedSubItem(subItems = [], queryLower = '', tokens = []) {
   return '';
 }
 
-const STANDARD_CSV_CORE_HEADERS = new Set(['title', 'name', 'url', 'share_url', 'shareurl', '标题', '链接']);
+const STANDARD_CSV_CORE_HEADERS = new Set(['title', 'name', 'url', 'share_url', 'shareurl', '标题', '链接', '链接地址']);
+
+const IMPORT_PROVIDER_ALIASES = {
+  quark: 'quark', kuake: 'quark', '夸克': 'quark', '夸克网盘': 'quark',
+  baidu: 'baidu', bdpan: 'baidu', baidupan: 'baidu', '百度': 'baidu', '百度网盘': 'baidu',
+  uc: 'uc', ucpan: 'uc', ucdrive: 'uc', fastuc: 'uc', 'uc网盘': 'uc',
+  xunlei: 'xunlei', thunder: 'xunlei', '迅雷': 'xunlei', '迅雷云盘': 'xunlei', '迅雷网盘': 'xunlei',
+  aliyun: 'aliyun', alipan: 'aliyun', aliyundrive: 'aliyun', ali: 'aliyun', '阿里': 'aliyun', '阿里云盘': 'aliyun', '阿里网盘': 'aliyun',
+  caiyun: 'caiyun', mobile: 'caiyun', '139': 'caiyun', yun139: 'caiyun', cmcc: 'caiyun', '移动': 'caiyun', '移动云盘': 'caiyun', '中国移动云盘': 'caiyun', '和彩云': 'caiyun',
+  google: 'google_drive', gdrive: 'google_drive', google_drive: 'google_drive', googledrive: 'google_drive', 'google-drive': 'google_drive',
+  '123pan': '123pan', pan123: '123pan', '123': '123pan', yun123: '123pan', '123592': '123pan', '123云盘': '123pan', '123网盘': '123pan',
+  lanzou: 'lanzou', lanzoui: 'lanzou', lanzoux: 'lanzou', ilanzou: 'lanzou', '蓝奏': 'lanzou', '蓝奏云': 'lanzou',
+  tianyi: 'tianyi', cloud189: 'tianyi', '189': 'tianyi', ctyun: 'tianyi', '天翼': 'tianyi', '天翼云盘': 'tianyi',
+  '115': '115', pan115: '115', anxia: '115', '115网盘': '115', '115生活': '115',
+  guangya: 'guangya', guangyapan: 'guangya', '光鸭': 'guangya', '光鸭云盘': 'guangya',
+  wukong: 'wukong', wukongwp: 'wukong', wukongpan: 'wukong', '悟空': 'wukong', '悟空网盘': 'wukong',
+  pikpak: 'pikpak', mypikpak: 'pikpak',
+  feijipan: 'feijipan', feiji: 'feijipan', '小飞机': 'feijipan', '小飞机网盘': 'feijipan', '飞极': 'feijipan', '飞极网盘': 'feijipan',
+};
+const KNOWN_NETDISK_IMPORT_PROVIDERS = new Set(Object.values(IMPORT_PROVIDER_ALIASES));
+
+function normalizeImportProvider(rawProvider = '', shareUrl = '') {
+  const parsed = shareUrl ? parseShareUrlMultiDisk(shareUrl) : null;
+  if (parsed && parsed.provider && parsed.provider !== 'unknown') {
+    return parsed.provider;
+  }
+  const clean = String(rawProvider || '').trim().toLowerCase().replace(/\s+/g, '');
+  if (!clean) return '';
+  if (IMPORT_PROVIDER_ALIASES[clean]) return IMPORT_PROVIDER_ALIASES[clean];
+  return clean;
+}
 
 function parseCsvMatrix(csvText) {
   const clean = String(csvText || '').replace(/^\uFEFF/, '');
@@ -560,6 +607,67 @@ export class LibraryStore {
     return null;
   }
 
+  /**
+   * 按自有网盘来源指纹（sourceAccountId + sourceEntries）查找已存在资料库条目 ID：
+   * 支持 `cloud_cross_disk` 写入的 `meta.sourceFingerprint`，
+   * 以及 `05 云盘管理 -> 生成分享链并入库` 写入的 `meta.sourceAccountId + meta.sourceEntries`。
+   */
+  findItemIdBySourceFingerprint(sourceAccountId = '', sourceEntries = []) {
+    let aid = '';
+    let list = [];
+    if (sourceAccountId && typeof sourceAccountId === 'object' && !Array.isArray(sourceAccountId)) {
+      aid = String(sourceAccountId.sourceAccountId || sourceAccountId.accountId || '').trim();
+      list = Array.isArray(sourceAccountId.sourceEntries)
+        ? sourceAccountId.sourceEntries
+        : Array.isArray(sourceAccountId.entries)
+          ? sourceAccountId.entries
+          : Array.isArray(sourceAccountId.items)
+            ? sourceAccountId.items
+            : [];
+    } else {
+      aid = String(sourceAccountId || '').trim();
+      list = Array.isArray(sourceEntries) ? sourceEntries : [];
+    }
+    const targetFp = buildOwnedSourceFingerprint(aid, list);
+    if (!targetFp) return null;
+
+    const targetIdSet = new Set();
+    const targetPathSet = new Set();
+    for (const e of list) {
+      if (!e || typeof e !== 'object') continue;
+      const fid = String(e.fid ?? e.fileId ?? e.id ?? e.fsId ?? e.fs_id ?? '').trim();
+      const rawPath = String(e.path || '').trim().replace(/\\/g, '/').replace(/\/+/g, '/').replace(/\/+$/, '');
+      if (fid) targetIdSet.add(fid);
+      if (rawPath) targetPathSet.add(rawPath);
+    }
+
+    const rows = this.db.db
+      .prepare("SELECT id, meta_json FROM library_items WHERE meta_json != '{}' AND meta_json != '' ORDER BY updated_at DESC")
+      .all();
+    for (const row of rows) {
+      const meta = normalizeMetaObject(row.meta_json);
+      if (meta.sourceFingerprint && String(meta.sourceFingerprint) === targetFp) {
+        return row.id;
+      }
+      if (Array.isArray(meta.sourceFingerprints) && meta.sourceFingerprints.includes(targetFp)) {
+        return row.id;
+      }
+      if (String(meta.sourceAccountId || '').trim() === aid && Array.isArray(meta.sourceEntries) && meta.sourceEntries.length > 0) {
+        const rowFp = buildOwnedSourceFingerprint(aid, meta.sourceEntries);
+        if (rowFp && rowFp === targetFp) return row.id;
+        if (meta.sourceEntries.length === list.length) {
+          const allMatch = meta.sourceEntries.every((me) => {
+            const mFid = String(me?.fid ?? me?.fileId ?? me?.id ?? '').trim();
+            const mPath = String(me?.path || '').trim().replace(/\\/g, '/').replace(/\/+/g, '/').replace(/\/+$/, '');
+            return (mFid && targetIdSet.has(mFid)) || (mPath && targetPathSet.has(mPath));
+          });
+          if (allMatch) return row.id;
+        }
+      }
+    }
+    return null;
+  }
+
   /** 将新链接与元数据去重合并回已有资料库条目（合并 tags/aliases/links/meta 并补全缺失 summary/passcode） */
   mergeIntoExistingItem(
     itemId,
@@ -869,26 +977,42 @@ export class LibraryStore {
         const rows = parseSimpleCsv(raw);
         parsedRecords = rows
           .map((r) => {
-            const shareUrl = r.url || r.share_url || r.shareurl || r['链接'] || '';
+            const hasLinkCol =
+              Object.prototype.hasOwnProperty.call(r, 'url') ||
+              Object.prototype.hasOwnProperty.call(r, 'share_url') ||
+              Object.prototype.hasOwnProperty.call(r, 'shareurl') ||
+              Object.prototype.hasOwnProperty.call(r, '链接地址') ||
+              Object.prototype.hasOwnProperty.call(r, '链接');
+            const rawShareUrl = String(r.url || r.share_url || r.shareurl || r['链接地址'] || r['链接'] || '').trim();
+            const shareUrl = rawShareUrl && /^https?:\/\//i.test(rawShareUrl) ? canonicalizeShareUrl(rawShareUrl) : '';
+            if (hasLinkCol && !shareUrl) return null;
             const passcode = r.passcode || r.pwd || r.extract_code || r['提取码'] || '';
-            const provider = r.provider || r['网盘'] || r['平台'] || '';
-            const source = r.source || r.source_group || r.sourcegroup || r.origin || r['来源'] || '';
+            const rawPlat = r.provider || r['来源平台'] || r['网盘'] || r['平台'] || '';
+            const provider = normalizeImportProvider(rawPlat, shareUrl);
+            if (hasLinkCol && !KNOWN_NETDISK_IMPORT_PROVIDERS.has(provider)) return null;
+            const source = r.source || r.source_group || r.sourcegroup || r.origin || r['来源群'] || r['来源'] || '';
             const csvMeta = {};
             if (source) csvMeta.source = source;
-            if (r.source_group || r.sourcegroup) csvMeta.sourceGroup = r.source_group || r.sourcegroup;
-            if (r.license_grade || r.licensegrade) csvMeta.licenseGrade = r.license_grade || r.licensegrade;
-            if (r.discovered_at || r.discoveredat) csvMeta.discoveredAt = r.discovered_at || r.discoveredat;
+            if (r.source_group || r.sourcegroup || r['来源群']) {
+              csvMeta.sourceGroup = r.source_group || r.sourcegroup || r['来源群'];
+            }
+            if (r.license_grade || r.licensegrade || r['开源许可'] || r['许可']) {
+              csvMeta.licenseGrade = r.license_grade || r.licensegrade || r['开源许可'] || r['许可'];
+            }
+            if (r.discovered_at || r.discoveredat || r['发现时间']) {
+              csvMeta.discoveredAt = r.discovered_at || r.discoveredat || r['发现时间'];
+            }
             return {
               title: r.title || r.name || r['标题'] || '未命名导入资料',
               category: r.category || r['分类'] || defaultCategory,
               aliases: parseCsvListField(r.aliases || r['别名'] || ''),
               tags: parseCsvListField(r.tags || r['标签'] || ''),
-              summary: r.summary || r.description || r.note || r['简介'] || r['说明'] || r['备注'] || '',
+              summary: r.summary || r.description || r.note || r['中文简介'] || r['简介'] || r['说明'] || r['备注'] || '',
               meta: csvMeta,
               links: shareUrl ? [{ shareUrl, passcode, provider }] : [],
             };
           })
-          .filter((r) => r.links.length > 0 || r.title !== '未命名导入资料');
+          .filter((r) => Boolean(r) && (r.links.length > 0 || r.title !== '未命名导入资料'));
       } else {
         // 混排纯文本自动按标题归组多盘链接
         const extracted = extractLinksFromText(raw);
@@ -963,7 +1087,7 @@ export class LibraryStore {
           return {
             ...itemObj,
             shareUrl: canonical,
-            provider: String(itemObj.provider || parsed.provider || '').trim().toLowerCase(),
+            provider: normalizeImportProvider(itemObj.provider || '', canonical) || (parsed.provider && parsed.provider !== 'unknown' ? parsed.provider : ''),
             passcode: String(itemObj.passcode || itemObj.pwd || itemObj.extract_code || itemObj.password || parsed.passcode || '').trim(),
           };
         })

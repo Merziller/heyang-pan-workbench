@@ -614,7 +614,7 @@ export class CloudFileManager {
       res = await client.listDir({ dir: targetDir, page, num: size });
     } else if (provider === 'google_drive') {
       const sub = currentDirPath === '/' ? '' : currentDirPath.replace(/^\/+|\/+$/g, '');
-      res = await client.listDir({ remoteDir: sub });
+      res = await client.listDir({ remoteDir: sub, parentId: isRootAlias ? '' : rawDirId, pageSize: size });
     } else if (provider === 'aliyun') {
       currentDirId = isRootAlias ? 'root' : rawDirId;
       res = await client.listDir({ parentFileId: currentDirId, limit: size });
@@ -661,6 +661,8 @@ export class CloudFileManager {
         isDir: Boolean(f.dir || f.isdir),
         sizeBytes: Number(f.size || 0),
         formatType: String(f.format_type || ''),
+        mimeType: String(f.mimeType || ''),
+        phase: String(f.phase || ''),
         updatedAt,
         isRootChild: isRootDir,
         systemProtected: prot.systemProtected,
@@ -812,6 +814,8 @@ export class CloudFileManager {
         parentPath: parentPath || (isRootParent ? '/' : ''),
         updatedAt,
         formatType: String(f.format_type || ''),
+        mimeType: String(f.mimeType || f.mime_type || ''),
+        phase: String(f.phase || ''),
         systemProtected: prot.systemProtected,
         renameDisabled: prot.renameDisabled,
         deleteDisabled: prot.deleteDisabled,
@@ -2519,6 +2523,468 @@ export class CloudFileManager {
   }
 
   /**
+   * 严格零回退枚举自有网盘选中条目（单文件 / 文件夹 / 多选混合）：
+   * 1. 严禁复用任何驱动的 listSavedFiles()，空目录绝不回退扫描父目录或根目录；
+   * 2. 复用 _listPageForFolderSize 的 7 大网盘完整分页能力；
+   * 3. 祖先目录折叠去重 + 自动过滤 systemProtected 系统保护条目；
+   * 4. 百度完整保留 { fs_id, fid, path, file_name, size }；
+   * 5. 迅雷自动过滤未完成离线项 (phase !== 'PHASE_TYPE_COMPLETE')；
+   * 6. Google Drive 自动过滤 application/vnd.google-apps.* 非二进制项并汇总 warning。
+   */
+  async enumerateOwnedEntries({
+    accountId = '',
+    provider = '',
+    items = [],
+    maxDepth = 20,
+    maxFiles = 5000,
+    cleanAds = false,
+  } = {}) {
+    const resolved = this._resolveAccountAndClient(accountId);
+    if (!resolved.ok) return { ...resolved, files: [], totalBytes: 0, warnings: [] };
+    const { row, account, client } = resolved;
+    const effectiveProvider = String(provider || row.provider || '').trim().toLowerCase();
+    const aid = String(account?.id || row.id || accountId || '').trim();
+    const depthLimit = Math.max(1, Math.min(50, Number(maxDepth || 20)));
+    const fileLimit = Math.max(1, Math.min(20000, Number(maxFiles || 5000)));
+    const rawItems = Array.isArray(items) ? items : [];
+
+    if (rawItems.length === 0) {
+      return {
+        ok: false,
+        status: 400,
+        code: 'ITEMS_REQUIRED',
+        message: '请至少选择 1 个文件或文件夹',
+        accountId: aid,
+        provider: effectiveProvider,
+        files: [],
+        totalBytes: 0,
+        warnings: [],
+      };
+    }
+
+    const normPosixPath = (rawP = '') => {
+      const s = String(rawP || '').trim().replace(/\\/g, '/').replace(/\/+/g, '/');
+      if (!s) return '';
+      if (s === '/') return '/';
+      return s.replace(/\/+$/, '');
+    };
+    const isPathBased = effectiveProvider === 'baidu' || effectiveProvider === 'google_drive';
+    const entryIdentityKey = (fid, p) => {
+      if (effectiveProvider === 'baidu') return p || fid;
+      return fid || p;
+    };
+
+    const warnings = [];
+    const skippedProtectedNames = [];
+    const emptyDirsSkipped = [];
+    let skippedUnsupportedCount = 0;
+
+    const dedupSelected = new Map();
+    for (const raw of rawItems) {
+      if (!raw || typeof raw !== 'object') continue;
+      let fid = String(raw.fid ?? raw.fileId ?? raw.id ?? raw.fsId ?? raw.fs_id ?? '').trim();
+      let rawPath = normPosixPath(raw.path || '');
+      if (effectiveProvider === 'baidu' && !rawPath && fid.startsWith('/')) {
+        rawPath = normPosixPath(fid);
+      }
+      if (!fid && rawPath) fid = rawPath;
+      const fsId = raw.fsId ?? raw.fs_id ?? fid;
+      const isDir = Boolean(raw.isDir ?? raw.dir ?? raw.isdir);
+      const name = String(
+        raw.name || raw.file_name || raw.server_filename || (rawPath && rawPath !== '/' ? path.posix.basename(rawPath) : '') || fid
+      ).trim();
+      const mimeType = String(raw.mimeType || raw.mime_type || '').trim();
+      const phase = String(raw.phase || '').trim();
+      const parentId = String(raw.parentId || raw.parent_id || raw.pdirFid || raw.pdir_fid || '').trim();
+      const size = Math.max(0, Number(raw.sizeBytes ?? raw.size ?? 0));
+
+      const prot = detectSystemProtectedEntry(
+        { ...raw, fid, path: rawPath, name, file_name: name, isDir, dir: isDir },
+        { provider: effectiveProvider, isRoot: Boolean(raw.isRoot || raw.isRootChild) }
+      );
+      if (prot.systemProtected) {
+        skippedProtectedNames.push(name || fid);
+        warnings.push(`已自动跳过系统保护条目：${name || fid}`);
+        continue;
+      }
+
+      if (!fid && !rawPath) {
+        warnings.push(`已跳过缺少有效标识的条目：${name || '未命名'}`);
+        continue;
+      }
+
+      // 绝对禁止将根目录或空 fid 当文件夹展开（防整盘扫描灾难）
+      if (isDir) {
+        const isRootFid = fid === '' || fid === '0' || fid === '/' || fid === 'root';
+        if (rawPath === '/' || (isRootFid && (!rawPath || rawPath === '/'))) {
+          warnings.push(`不支持直接选择网盘根目录，请进入具体文件夹后勾选：${name || '/'}`);
+          continue;
+        }
+      }
+
+      if (!isDir && effectiveProvider === 'xunlei' && phase && phase.toUpperCase() !== 'PHASE_TYPE_COMPLETE') {
+        skippedUnsupportedCount += 1;
+        warnings.push(`已跳过未完成的迅雷离线任务文件：${name}（${phase}）`);
+        continue;
+      }
+      if (!isDir && effectiveProvider === 'google_drive' && mimeType.toLowerCase().startsWith('application/vnd.google-apps.')) {
+        skippedUnsupportedCount += 1;
+        warnings.push(`已跳过 Google 在线文档/快捷方式（不支持直接下载）：${name}`);
+        continue;
+      }
+
+      const key = `${isDir ? 'D' : 'F'}:${entryIdentityKey(fid, rawPath)}`;
+      if (!dedupSelected.has(key)) {
+        dedupSelected.set(key, {
+          fid,
+          id: fid,
+          fsId,
+          fs_id: fsId,
+          path: rawPath,
+          name,
+          isDir,
+          size,
+          mimeType,
+          phase,
+          parentId,
+        });
+      }
+    }
+
+    const selectedEntries = [...dedupSelected.values()];
+    if (selectedEntries.length === 0) {
+      return {
+        ok: true,
+        accountId: aid,
+        provider: effectiveProvider,
+        files: [],
+        totalBytes: 0,
+        selectedRoots: [],
+        emptyDirsSkipped,
+        skippedProtectedCount: skippedProtectedNames.length,
+        skippedProtectedNames,
+        skippedUnsupportedCount,
+        truncated: false,
+        maxDepthExceeded: false,
+        maxFilesExceeded: false,
+        warnings,
+        message: warnings[0] || '所选条目中不包含可跨盘传输的文件',
+      };
+    }
+
+    // 第一阶段：按已知 path 与 parentId 做祖先目录预折叠，浅层目录优先
+    const rawDirs = selectedEntries
+      .filter((e) => e.isDir)
+      .sort((a, b) => {
+        const da = a.path ? a.path.split('/').filter(Boolean).length : 999;
+        const db = b.path ? b.path.split('/').filter(Boolean).length : 999;
+        return da - db;
+      });
+    const rawFiles = selectedEntries.filter((e) => !e.isDir);
+
+    const dirPaths = rawDirs.map((d) => d.path).filter((p) => p && p !== '/');
+    const dirFids = new Set(rawDirs.map((d) => d.fid).filter(Boolean));
+    const hasPathAncestor = (itemPath, selfPath = '') => {
+      if (!itemPath) return false;
+      for (const dp of dirPaths) {
+        if (dp === selfPath || dp === itemPath) continue;
+        if (itemPath.startsWith(`${dp}/`)) return true;
+      }
+      return false;
+    };
+
+    const rootDirs = rawDirs.filter((d) => !hasPathAncestor(d.path, d.path) && !(d.parentId && dirFids.has(d.parentId) && d.parentId !== d.fid));
+    const rootStandaloneFiles = rawFiles.filter((f) => !hasPathAncestor(f.path, '') && !(f.parentId && dirFids.has(f.parentId)));
+
+    // 建立 rootDir key -> index 索引，支持在无 path/parentId 的网盘中按遍历发现结果动态折叠祖先
+    const rootDirKeyToIdx = new Map();
+    rootDirs.forEach((d, idx) => {
+      const k = entryIdentityKey(d.fid, d.path);
+      if (k) rootDirKeyToIdx.set(k, idx);
+    });
+
+    const rootStates = rootDirs.map((d, idx) => ({
+      idx,
+      entry: d,
+      files: [],
+      foldedIntoIdx: -1,
+      foldedRelPrefix: '',
+    }));
+
+    const seenFileKeys = new Set();
+    let totalCollectedCount = 0;
+    let truncated = false;
+    let maxDepthExceeded = false;
+    let maxFilesExceeded = false;
+
+    for (let rIdx = 0; rIdx < rootStates.length; rIdx += 1) {
+      const rState = rootStates[rIdx];
+      if (rState.foldedIntoIdx >= 0) continue;
+      if (totalCollectedCount >= fileLimit) {
+        maxFilesExceeded = true;
+        truncated = true;
+        break;
+      }
+
+      const rootDir = rState.entry;
+      const rootVisitKey = entryIdentityKey(rootDir.fid, rootDir.path);
+      const queue = [{ id: rootDir.fid, path: rootDir.path, relPrefix: rootDir.name, depth: 0 }];
+      const localVisitedDirs = new Set(rootVisitKey ? [rootVisitKey] : []);
+      let rootHadSubDirs = false;
+      let rootFirstPageFailed = null;
+
+      while (queue.length > 0) {
+        if (totalCollectedCount >= fileLimit) {
+          maxFilesExceeded = true;
+          truncated = true;
+          break;
+        }
+        const cur = queue.shift();
+        let page = 1;
+        let marker = '';
+        let pageCursor = '';
+        const seenCursors = new Set();
+        let keepPaging = true;
+
+        for (let pageLoop = 0; pageLoop < 200 && keepPaging; pageLoop += 1) {
+          let pageRes;
+          try {
+            pageRes = await this._listPageForFolderSize({
+              client,
+              provider: effectiveProvider,
+              dirId: cur.id,
+              dirPath: cur.path,
+              page,
+              marker,
+              pageCursor,
+            });
+          } catch (err) {
+            pageRes = { ok: false, code: 'LIST_DIR_EXCEPTION', message: sanitizeDiagnosticMessage(err?.message || err) };
+          }
+
+          if (!pageRes?.ok) {
+            if (cur.depth === 0 && pageLoop === 0) {
+              rootFirstPageFailed = pageRes;
+            } else {
+              warnings.push(`读取子目录「${cur.relPrefix}」失败：${sanitizeDiagnosticMessage(pageRes?.message || '目录读取异常')}`);
+            }
+            break;
+          }
+
+          const pageFiles = Array.isArray(pageRes.files) ? pageRes.files : [];
+          for (const f of pageFiles) {
+            const isChildDir = Boolean(f.dir || f.isdir);
+            const childName = String(f.file_name || f.server_filename || f.name || '').trim();
+            if (!childName) continue;
+            const childId = String(f.fid || f.file_id || f.id || f.fs_id || f.path || '').trim();
+            const childPath = normPosixPath(
+              String(f.path || '').trim() ||
+                (isPathBased && cur.path ? `${cur.path === '/' ? '' : cur.path}/${childName}` : '')
+            );
+            const childRel = cur.relPrefix ? `${cur.relPrefix}/${childName}` : childName;
+            const childMime = String(f.mimeType || f.mime_type || '').trim();
+            const childPhase = String(f.phase || '').trim();
+
+            const prot = detectSystemProtectedEntry(
+              { ...f, fid: childId, path: childPath, name: childName, file_name: childName, isDir: isChildDir, dir: isChildDir },
+              { provider: effectiveProvider, isRoot: false }
+            );
+            if (prot.systemProtected) {
+              skippedProtectedNames.push(childRel);
+              warnings.push(`已跳过系统保护条目：${childRel}`);
+              continue;
+            }
+
+            if (!isChildDir) {
+              if (effectiveProvider === 'xunlei' && childPhase && childPhase.toUpperCase() !== 'PHASE_TYPE_COMPLETE') {
+                skippedUnsupportedCount += 1;
+                warnings.push(`已跳过未完成的迅雷离线任务文件：${childRel}（${childPhase}）`);
+                continue;
+              }
+              if (effectiveProvider === 'google_drive' && childMime.toLowerCase().startsWith('application/vnd.google-apps.')) {
+                skippedUnsupportedCount += 1;
+                warnings.push(`已跳过 Google 在线文档/快捷方式（不支持直接下载）：${childRel}`);
+                continue;
+              }
+              if (cleanAds && isCloudAdFileName(childName)) continue;
+
+              const fKey = entryIdentityKey(childId, childPath) || childRel;
+              if (seenFileKeys.has(fKey)) continue;
+              if (totalCollectedCount >= fileLimit) {
+                maxFilesExceeded = true;
+                truncated = true;
+                warnings.push(`待传输文件数已达到单次上限 ${fileLimit} 个，已停止继续扫描`);
+                break;
+              }
+              seenFileKeys.add(fKey);
+              totalCollectedCount += 1;
+              rState.files.push({
+                fid: childId,
+                id: childId,
+                fs_id: f.fs_id ?? childId,
+                fsId: f.fs_id ?? childId,
+                path: childPath,
+                file_name: childName,
+                name: childName,
+                size: Math.max(0, Number(f.size || 0)),
+                relativePath: childRel,
+                relPath: childRel,
+                mimeType: childMime,
+                phase: childPhase,
+                fromDir: true,
+                rootDirName: rootDir.name,
+              });
+              continue;
+            }
+
+            rootHadSubDirs = true;
+            const childVisitKey = entryIdentityKey(childId, childPath);
+            if (!childVisitKey || localVisitedDirs.has(childVisitKey)) continue;
+            localVisitedDirs.add(childVisitKey);
+
+            // 动态祖先折叠：若该子目录同时也在用户顶层选中列表里
+            const matchedOtherRootIdx = rootDirKeyToIdx.get(childVisitKey);
+            if (matchedOtherRootIdx !== undefined && matchedOtherRootIdx !== rIdx) {
+              const otherState = rootStates[matchedOtherRootIdx];
+              if (otherState.foldedIntoIdx < 0) {
+                const subRootRelPrefix = cur.relPrefix; // 父前缀，加上 otherState.entry.name 正好等于 childRel
+                otherState.foldedIntoIdx = rIdx;
+                otherState.foldedRelPrefix = subRootRelPrefix;
+                // 若该子目录之前已作为独立根扫描完毕，直接将其文件归并进当前祖先目录，避免重复 API 请求
+                if (matchedOtherRootIdx < rIdx) {
+                  for (const movedFile of otherState.files) {
+                    const nextRel = subRootRelPrefix ? `${subRootRelPrefix}/${movedFile.relativePath}` : movedFile.relativePath;
+                    rState.files.push({
+                      ...movedFile,
+                      relativePath: nextRel,
+                      relPath: nextRel,
+                      rootDirName: rootDir.name,
+                    });
+                  }
+                  otherState.files = [];
+                  continue;
+                }
+              }
+            }
+
+            if (cur.depth + 1 > depthLimit) {
+              maxDepthExceeded = true;
+              truncated = true;
+              warnings.push(`目录「${childRel}」超过最大递归深度 ${depthLimit} 层，已停止继续深入`);
+              continue;
+            }
+            queue.push({ id: childId, path: childPath, relPrefix: childRel, depth: cur.depth + 1 });
+          }
+
+          if (maxFilesExceeded) break;
+
+          if (pageRes.hasMore) {
+            const nextTokenKey = `${pageRes.nextPage}:${pageRes.nextMarker}:${pageRes.nextCursor}`;
+            if (seenCursors.has(nextTokenKey)) {
+              keepPaging = false;
+            } else {
+              seenCursors.add(nextTokenKey);
+              page = pageRes.nextPage;
+              marker = pageRes.nextMarker;
+              pageCursor = pageRes.nextCursor;
+            }
+          } else {
+            keepPaging = false;
+          }
+        }
+      }
+
+      if (rootFirstPageFailed) {
+        return {
+          ok: false,
+          status: 400,
+          code: rootFirstPageFailed.code || 'ENUMERATE_DIR_FAILED',
+          message: rootFirstPageFailed.message || `读取文件夹「${rootDir.name}」失败`,
+          accountId: aid,
+          provider: effectiveProvider,
+          files: [],
+          totalBytes: 0,
+          warnings,
+        };
+      }
+
+      if (rState.files.length === 0) {
+        emptyDirsSkipped.push(rootDir.name);
+        warnings.push(
+          rootHadSubDirs
+            ? `文件夹「${rootDir.name}」内没有可直接跨盘下载的文件（空目录或仅含不支持项），已自动跳过`
+            : `空文件夹「${rootDir.name}」不含任何文件，已自动跳过`
+        );
+      }
+    }
+
+    // 汇总有效顶层根目录与已枚举子文件
+    const collectedFiles = [];
+    const effectiveRootDirs = [];
+    for (const rState of rootStates) {
+      if (rState.foldedIntoIdx >= 0) continue;
+      effectiveRootDirs.push(rState.entry);
+      collectedFiles.push(...rState.files);
+    }
+
+    // 追加独立勾选的非目录文件（已在文件夹遍历中收集过的文件自动去重）
+    const effectiveStandaloneFiles = [];
+    for (const f of rootStandaloneFiles) {
+      if (cleanAds && isCloudAdFileName(f.name)) continue;
+      const fKey = entryIdentityKey(f.fid, f.path) || f.name;
+      if (seenFileKeys.has(fKey)) continue;
+      if (collectedFiles.length >= fileLimit) {
+        maxFilesExceeded = true;
+        truncated = true;
+        warnings.push(`待传输文件数已达到单次上限 ${fileLimit} 个，已停止继续添加`);
+        break;
+      }
+      seenFileKeys.add(fKey);
+      effectiveStandaloneFiles.push(f);
+      collectedFiles.push({
+        fid: f.fid,
+        id: f.fid,
+        fs_id: f.fs_id ?? f.fid,
+        fsId: f.fs_id ?? f.fid,
+        path: f.path,
+        file_name: f.name,
+        name: f.name,
+        size: f.size,
+        relativePath: f.name,
+        relPath: f.name,
+        mimeType: f.mimeType,
+        phase: f.phase,
+        fromDir: false,
+        rootDirName: '',
+      });
+    }
+
+    const selectedRoots = [...effectiveRootDirs, ...effectiveStandaloneFiles];
+    const totalBytes = collectedFiles.reduce((s, f) => s + Math.max(0, Number(f.size || 0)), 0);
+    return {
+      ok: true,
+      accountId: aid,
+      provider: effectiveProvider,
+      files: collectedFiles,
+      totalBytes,
+      selectedRoots,
+      hasDirectory: effectiveRootDirs.length > 0,
+      emptyDirsSkipped,
+      skippedProtectedCount: skippedProtectedNames.length,
+      skippedProtectedNames,
+      skippedUnsupportedCount,
+      truncated,
+      maxDepthExceeded,
+      maxFilesExceeded,
+      warnings: [...new Set(warnings)],
+      message:
+        collectedFiles.length > 0
+          ? `已枚举 ${collectedFiles.length} 个可跨盘文件（共 ${formatShareBytesHuman(totalBytes)}）`
+          : warnings[0] || '所选文件夹为空目录，无可跨盘发送的文件',
+    };
+  }
+
+  /**
    * 为网盘中已存在的历史文件或文件夹直接生成分享链接，并自动收录写入「03 资料库」（默认不限体积全层深度递归采集子作品名并可选推送外部聚合站）。
    * 彻底补齐“用户自行保存/历史存量资料无法一键生成分享链并纳入拉新资料库”的闭环！
    */
@@ -2901,32 +3367,38 @@ export class CloudFileManager {
     }
     if (provider === 'xunlei') {
       const pid = dirId === '0' || dirId === '/' || dirId === 'root' ? '' : dirId;
-      const res = await client.listDir({ parentId: pid, limit: 200 });
+      const curToken = String(pageCursor || '').trim();
+      const res = await client.listDir({ parentId: pid, limit: 200, pageToken: curToken });
       if (!res?.ok) return res;
       const files = Array.isArray(res.files) ? res.files : [];
+      const nextToken = String(res.next_page_token || res.nextPageToken || '').trim();
+      const hasMore = Boolean(nextToken && nextToken !== curToken);
       return {
         ok: true,
         files,
-        hasMore: false,
+        hasMore,
         nextPage: page + 1,
         nextMarker: '',
-        nextCursor: '',
-        truncatedNoNextToken: files.length >= 200,
+        nextCursor: hasMore ? nextToken : '',
+        truncatedNoNextToken: false,
       };
     }
     if (provider === 'google_drive') {
       const cleanPath = String(dirPath || '').replace(/^\/+|\/+$/g, '');
-      const res = await client.listDir({ remoteDir: cleanPath, parentId: dirId, pageSize: 200 });
+      const curToken = String(pageCursor || '').trim();
+      const res = await client.listDir({ remoteDir: cleanPath, parentId: dirId, pageSize: 200, pageToken: curToken });
       if (!res?.ok) return res;
       const files = Array.isArray(res.files) ? res.files : [];
+      const nextToken = String(res.nextPageToken || res.next_page_token || '').trim();
+      const hasMore = Boolean(nextToken && nextToken !== curToken);
       return {
         ok: true,
         files,
-        hasMore: false,
+        hasMore,
         nextPage: page + 1,
         nextMarker: '',
-        nextCursor: '',
-        truncatedNoNextToken: files.length >= 200,
+        nextCursor: hasMore ? nextToken : '',
+        truncatedNoNextToken: false,
       };
     }
     // quark / uc

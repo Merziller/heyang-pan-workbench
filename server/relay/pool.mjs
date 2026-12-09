@@ -539,8 +539,9 @@ export class AccountPoolManager {
   /**
    * 跨盘桥接前置容量预检：检查目标网盘是否存在可用账号，以及最大可用剩余容量是否装得下待同步资源。
    */
-  inspectTargetQuotaCapacity(provider, { requiredBytes = 0, preferredAccountId = '' } = {}) {
+  inspectTargetQuotaCapacity(provider, { requiredBytes = 0, preferredAccountId = '', excludeIds = [] } = {}) {
     const pid = String(provider || '').trim().toLowerCase();
+    const exclude = new Set(Array.isArray(excludeIds) ? excludeIds.map(String) : []);
     const nowMs = Date.now();
     const rows = this.db.db
       .prepare(
@@ -551,6 +552,7 @@ export class AccountPoolManager {
       .all(pid);
 
     const healthy = rows.filter((r) => {
+      if (exclude.has(String(r.id))) return false;
       const st = String(r.status || '').trim().toLowerCase();
       if (AUTH_OR_ERROR_STATUSES.has(st) || st === 'circuit_open') return false;
       const isLegacySpaceStatus = LEGACY_LOW_SPACE_STATUSES.has(st);

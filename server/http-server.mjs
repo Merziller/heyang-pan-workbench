@@ -28,7 +28,7 @@ import {
 } from './cloud/link-checker.mjs';
 import { detectRcloneBinary, GoogleOAuthManager, GoogleRcloneAuthManager } from './cloud/google-drive.mjs';
 import { BrowserLoginManager } from './cloud/browser-login.mjs';
-import { CloudFileManager } from './cloud/file-manager.mjs';
+import { CloudFileManager, detectSystemProtectedEntry } from './cloud/file-manager.mjs';
 import { getProviderMeta } from './cloud/registry.mjs';
 import { AccountPoolManager } from './relay/pool.mjs';
 import {
@@ -60,7 +60,7 @@ import {
   safeDeleteVerifiedLocalSource,
   scanLocalTarget,
 } from './media/processor.mjs';
-import { LibraryStore } from './library/store.mjs';
+import { LibraryStore, buildOwnedSourceFingerprint } from './library/store.mjs';
 import { PersonalIsolationVault, isLoopbackAddress } from './isolation/personal-vault.mjs';
 import { TaskQueueManager } from './tasks/queue.mjs';
 import { PanAgentRuntime } from './agent/runtime.mjs';
@@ -353,6 +353,7 @@ export function createPanWorkbenchRuntime(options = {}) {
   });
   const tasks = new TaskQueueManager({ db, eventBus });
   const fileManager = new CloudFileManager({ db, pool, tasks, brandKit, eventBus, httpClient: options.httpClient });
+  crossDiskBridge.setFileManager(fileManager);
   const remoteAccess = new RemoteAccessManager({
     db,
     vault,
@@ -1302,6 +1303,206 @@ export function createPanWorkbenchRuntime(options = {}) {
     return aggregateBatchRelaySummary(results, items.length);
   });
 
+  tasks.registerExecutor('cloud_cross_disk', async (payload = {}, ctx) => {
+    const sourceAccountId = String(payload.sourceAccountId || '').trim();
+    const rawItems = Array.isArray(payload.items) && payload.items.length > 0
+      ? payload.items
+      : Array.isArray(payload.entries)
+        ? payload.entries
+        : [];
+    const wantShareLinks = payload.createShareLinks !== false;
+    const previousPerProvider =
+      payload.previousPerProvider && typeof payload.previousPerProvider === 'object' ? payload.previousPerProvider : {};
+
+    const liveTaskResult = {
+      fromProvider: String(payload.sourceProvider || payload.fromProvider || '').trim().toLowerCase(),
+      sourceProvider: String(payload.sourceProvider || payload.fromProvider || '').trim().toLowerCase(),
+      sourceAccountId,
+      perProvider: {},
+    };
+    for (const [prevKey, prevInfo] of Object.entries(previousPerProvider)) {
+      if (prevInfo && prevInfo.ok === true) {
+        liveTaskResult.perProvider[prevKey] = { ...prevInfo };
+      }
+    }
+
+    const srcRow = sourceAccountId ? pool.getAccountRow(sourceAccountId) : null;
+    const srcProvider = String(srcRow?.provider || payload.sourceProvider || '').trim().toLowerCase();
+    if (srcProvider) {
+      liveTaskResult.fromProvider = srcProvider;
+      liveTaskResult.sourceProvider = srcProvider;
+    }
+
+    // 若 03 资料库已存在相同源指纹且已有有效源盘公开链，补传新网盘时避免重复调用源盘 createShareLink
+    let existingSourceItemId = String(payload.mergeIntoLibraryItemId || '').trim();
+    if (!existingSourceItemId && sourceAccountId && rawItems.length > 0) {
+      existingSourceItemId = library.findItemIdBySourceFingerprint(sourceAccountId, rawItems) || '';
+    }
+    let skipSourceShareCreation = Boolean(payload.skipSourceShareCreation);
+    if (!skipSourceShareCreation && existingSourceItemId && srcProvider) {
+      const existingLibItem = library.getItem(existingSourceItemId);
+      if (
+        existingLibItem &&
+        Array.isArray(existingLibItem.links) &&
+        existingLibItem.links.some(
+          (l) =>
+            l &&
+            l.provider === srcProvider &&
+            (!l.accountId || l.accountId === sourceAccountId) &&
+            l.shareUrl &&
+            l.status !== 'dead' &&
+            !l.isVoid
+        )
+      ) {
+        skipSourceShareCreation = true;
+      }
+    }
+
+    const res = await crossDiskBridge.bridgeOwnedEntriesToTargets({
+      ...payload,
+      sourceAccountId,
+      items: rawItems,
+      createShareLinks: wantShareLinks,
+      skipSourceShareCreation,
+      previousPerProvider,
+      isCancelled: () => ctx.isCancelled() || ctx.isPaused(),
+      onProgress: (p = {}) => {
+        if (p.perProvider && typeof p.perProvider === 'object') {
+          liveTaskResult.perProvider = { ...liveTaskResult.perProvider, ...p.perProvider };
+        }
+        if (p.transferMode) liveTaskResult.transferMode = p.transferMode;
+        if (p.downloadProgress) liveTaskResult.downloadProgress = { ...p.downloadProgress };
+        if (p.diskPeakBytes !== undefined) {
+          liveTaskResult.diskPeakBytes = Number(p.diskPeakBytes || 0);
+          liveTaskResult.localDiskPeakBytes = Number(p.diskPeakBytes || 0);
+        }
+        if (p.notice) liveTaskResult.notice = String(p.notice);
+        ctx.report({
+          progress: Math.min(98, Math.max(0, Number(p.progress || 0))),
+          stage: p.stage || 'cloud_cross_disk',
+          speedBps: Number(p.speedBps || 0),
+          ...(Array.isArray(p.targetProviders) ? { targetProviders: p.targetProviders } : {}),
+          ...(p.currentProvider !== undefined ? { currentProvider: p.currentProvider } : {}),
+          ...(p.currentFile !== undefined ? { currentFile: p.currentFile } : {}),
+          ...(p.fileIndex !== undefined ? { fileIndex: p.fileIndex } : {}),
+          ...(p.fileTotal !== undefined ? { fileTotal: p.fileTotal } : {}),
+          perProvider: liveTaskResult.perProvider,
+          result: { ...liveTaskResult },
+        });
+      },
+    });
+
+    if (res.ok && wantShareLinks && payload.saveToLibrary !== false) {
+      const normalizeTextList = (val) => {
+        if (Array.isArray(val)) return [...new Set(val.map((x) => String(x || '').trim()).filter(Boolean))];
+        if (typeof val === 'string' && val.trim()) {
+          return [...new Set(val.split(/[,，;\n]+/).map((x) => x.trim()).filter(Boolean))];
+        }
+        return [];
+      };
+      const incomingTags = normalizeTextList(payload.tags);
+      const incomingAliases = normalizeTextList(payload.aliases);
+      const incomingSummary = String(payload.summary || '').trim();
+      const sourceEntries = Array.isArray(res.sourceEntries) && res.sourceEntries.length > 0 ? res.sourceEntries : rawItems;
+      const sourceFingerprint = buildOwnedSourceFingerprint(sourceAccountId, sourceEntries);
+      const mergedMeta = {
+        ...(payload.meta && typeof payload.meta === 'object' && !Array.isArray(payload.meta) ? payload.meta : {}),
+        sourceAccountId,
+        sourceProvider: res.sourceProvider || srcProvider,
+        sourceEntries,
+        ...(sourceFingerprint ? { sourceFingerprint } : {}),
+        collectionCount: Array.isArray(res.subItems) ? res.subItems.length : 0,
+        lastIndexedAt: new Date().toISOString(),
+      };
+      const resultLinks = Array.isArray(res.links) ? res.links : [];
+      const dedupeUrls = resultLinks.map((l) => String(l?.shareUrl || l?.share_url || l?.url || '').trim()).filter(Boolean);
+      const resolvedTargetId =
+        String(payload.mergeIntoLibraryItemId || '').trim() ||
+        library.findItemIdBySourceFingerprint(sourceAccountId, sourceEntries) ||
+        library.findItemIdByShareUrls(dedupeUrls) ||
+        '';
+
+      let item = null;
+      if (resolvedTargetId) {
+        const merged = library.mergeIntoExistingItem(resolvedTargetId, {
+          tags: incomingTags,
+          aliases: incomingAliases,
+          summary: incomingSummary,
+          subItems: res.subItems || [],
+          meta: mergedMeta,
+          sizeBytes: Number(res.sizeBytes || 0),
+          fileCount: Number(res.fileCount || 0),
+          googleBackupStatus: res.googleBackupStatus || 'none',
+          googleBackupPath: res.googleBackupPath || '',
+          links: resultLinks,
+        });
+        if (merged?.item) {
+          item = merged.item;
+          res.libraryAction = 'merged';
+          eventBus.emit('library.update', { action: 'merged', itemId: item.id, mode: 'owned_cross_disk' });
+        }
+      }
+      if (!item) {
+        item = library.createItem({
+          title: payload.title || res.title || '自有跨盘资料',
+          category: payload.category || '',
+          tags: incomingTags,
+          aliases: incomingAliases,
+          summary: incomingSummary,
+          subItems: res.subItems || [],
+          meta: mergedMeta,
+          sourceType: 'cloud_cross_disk',
+          sizeBytes: Number(res.sizeBytes || 0),
+          fileCount: Number(res.fileCount || 0),
+          googleBackupStatus: res.googleBackupStatus || 'none',
+          googleBackupPath: res.googleBackupPath || '',
+          links: resultLinks,
+        });
+        res.libraryAction = 'created';
+        eventBus.emit('library.update', { action: 'created', itemId: item.id, mode: 'owned_cross_disk' });
+      }
+      res.libraryItem = item;
+    }
+
+    // 合并之前已成功网盘回执（用于 /tasks/:id/retry-failed 增量补跑）
+    const mergedPerProvider = {};
+    for (const [prevKey, prevInfo] of Object.entries(previousPerProvider)) {
+      if (prevInfo && prevInfo.ok === true) mergedPerProvider[prevKey] = { ...prevInfo };
+    }
+    if (res.perProvider && typeof res.perProvider === 'object') {
+      for (const [k, v] of Object.entries(res.perProvider)) {
+        mergedPerProvider[k] = { ...v };
+      }
+    }
+    const mergedVals = Object.values(mergedPerProvider);
+    const anyMergedOk = mergedVals.some((x) => x && x.ok === true);
+    const anyMergedFail = mergedVals.some((x) => !x || x.ok !== true);
+    const finalOk = Boolean(res.ok || anyMergedOk);
+    const finalPartial = Boolean(finalOk && (res.partial || anyMergedFail));
+    const displayTargets =
+      Array.isArray(payload.originalTargetProviders) && payload.originalTargetProviders.length > 0
+        ? [...new Set([...payload.originalTargetProviders, ...(res.targetProviders || [])])]
+        : [...new Set([...(res.targetProviders || []), ...mergedVals.map((v) => v?.provider).filter(Boolean)])];
+
+    return {
+      ...res,
+      ok: finalOk,
+      partial: finalPartial,
+      allTargetsSucceeded: finalOk && !finalPartial,
+      code: !finalOk ? res.code || 'BRIDGE_FAILED' : finalPartial ? 'PARTIAL_SUCCESS' : 'OK',
+      fromProvider: res.sourceProvider || srcProvider,
+      sourceProvider: res.sourceProvider || srcProvider,
+      sourceAccountId,
+      targetProviders: displayTargets,
+      perProvider: mergedPerProvider,
+      retryOfTaskId: payload.retryOfTaskId || '',
+      message:
+        payload.retryOfTaskId && finalOk && !finalPartial
+          ? '失败网盘增量补跑已全部完成，并已合并回原资料库条目'
+          : res.message,
+    };
+  });
+
   function configureHotFolder(opts = {}) {
     const pref = db.getPreference('hotFolder') || {};
     const isCycle = opts.mode === 'cycle';
@@ -2137,7 +2338,7 @@ export function createPanWorkbenchRuntime(options = {}) {
         const tid = decodeURIComponent(taskRetryFailedMatch[1]);
         const origTask = tasks.getTask(tid);
         if (!origTask) return makeJsonResponse({ ok: false, code: 'TASK_NOT_FOUND', message: '任务不存在' }, 404);
-        if (!['local_ingest', 'batch_relay'].includes(origTask.type)) {
+        if (!['local_ingest', 'batch_relay', 'cloud_cross_disk'].includes(origTask.type)) {
           return makeJsonResponse({ ok: false, code: 'UNSUPPORTED_TASK_TYPE', message: `任务类型 ${origTask.type} 暂不支持按失败网盘增量补跑` }, 400);
         }
 
@@ -2149,14 +2350,29 @@ export function createPanWorkbenchRuntime(options = {}) {
         const explicitList = Array.isArray(body?.providers)
           ? [...new Set(body.providers.map((p) => String(p || '').trim().toLowerCase()).filter(Boolean))]
           : [];
-        const failedProviders = explicitList.length > 0
-          ? explicitList
-          : Object.entries(rawPer)
+        const rawEntries = Object.entries(rawPer);
+        const failedKeys = explicitList.length > 0
+          ? rawEntries
+              .filter(([k, info]) => {
+                const kLow = String(k).trim().toLowerCase();
+                const pLow = String(info?.provider || k.split('#')[0] || '').trim().toLowerCase();
+                return explicitList.includes(kLow) || explicitList.includes(pLow);
+              })
+              .map(([k]) => k)
+          : rawEntries
               .filter(([, info]) => info && (info.ok !== true || info.status === 'failed'))
-              .map(([p]) => String(p).trim().toLowerCase())
+              .map(([k]) => k)
               .filter(Boolean);
+        const failedProviders = explicitList.length > 0 && failedKeys.length === 0
+          ? explicitList
+          : [...new Set(
+              (failedKeys.length > 0 ? failedKeys : []).map((k) => {
+                const info = rawPer[k];
+                return String(info?.provider || k.split('#')[0] || '').trim().toLowerCase();
+              }).filter(Boolean)
+            )];
 
-        if (failedProviders.length === 0) {
+        if (failedKeys.length === 0 && failedProviders.length === 0) {
           return makeJsonResponse({
             ok: false,
             code: 'NO_FAILED_PROVIDERS',
@@ -2166,11 +2382,20 @@ export function createPanWorkbenchRuntime(options = {}) {
 
         const previousPerProvider = {};
         const skippedSucceededProviders = [];
-        const failedSet = new Set(failedProviders);
-        for (const [p, info] of Object.entries(rawPer)) {
-          if (info && info.ok === true && !failedSet.has(p)) {
-            previousPerProvider[p] = { ...info };
-            skippedSucceededProviders.push(p);
+        const skippedDisplayLabels = [];
+        const explicitPlainBrands = new Set(explicitList.filter((x) => !x.includes('#')));
+        const failedKeyLowSet = new Set(failedKeys.map((k) => String(k).trim().toLowerCase()));
+        for (const [k, info] of rawEntries) {
+          const kLow = String(k).trim().toLowerCase();
+          const pLow = String(info?.provider || k.split('#')[0] || '').trim().toLowerCase();
+          const isMatchedFailed = k.includes('#')
+            ? failedKeyLowSet.has(kLow) || explicitPlainBrands.has(pLow)
+            : failedKeyLowSet.has(kLow) || failedKeyLowSet.has(pLow) || failedProviders.includes(pLow);
+          if (info && info.ok === true && !isMatchedFailed) {
+            previousPerProvider[k] = { ...info };
+            skippedSucceededProviders.push(pLow || k);
+            const baseLabel = getProviderMeta(pLow)?.name || pLow || k;
+            skippedDisplayLabels.push(k.includes('#') && info.accountName ? `${baseLabel}(${info.accountName})` : baseLabel);
           }
         }
 
@@ -2181,12 +2406,12 @@ export function createPanWorkbenchRuntime(options = {}) {
           ''
         ).trim();
         const originalTargetProviders = Array.isArray(origTask.targetProviders) && origTask.targetProviders.length > 0
-          ? [...new Set([...origTask.targetProviders, ...Object.keys(rawPer)])]
-          : [...new Set([...Object.keys(rawPer), ...failedProviders])];
+          ? [...new Set([...origTask.targetProviders, ...rawEntries.map(([k, info]) => info?.provider || k.split('#')[0]).filter(Boolean)])]
+          : [...new Set([...rawEntries.map(([k, info]) => info?.provider || k.split('#')[0]).filter(Boolean), ...failedProviders])];
 
-        const fmtNames = (arr) => arr.map((p) => getProviderMeta(p)?.name || p).join('、');
+        const fmtNames = (arr) => [...new Set(arr)].map((p) => getProviderMeta(p)?.name || p).join('、');
         const failedNames = fmtNames(failedProviders);
-        const skippedNames = fmtNames(skippedSucceededProviders);
+        const skippedNames = [...new Set(skippedDisplayLabels)].join('、');
 
         const nextPayload = {
           ...(origTask.payload || {}),
@@ -2197,6 +2422,25 @@ export function createPanWorkbenchRuntime(options = {}) {
           mergeIntoLibraryItemId,
           retryOfTaskId: origTask.id,
         };
+        if (origTask.type === 'cloud_cross_disk') {
+          const origTargetAccounts = Array.isArray(origTask.payload?.targetAccounts) ? origTask.payload.targetAccounts : [];
+          const keysToRetry = failedKeys.length > 0 ? failedKeys : failedProviders;
+          const retryAccounts = [];
+          for (const fk of keysToRetry) {
+            const info = rawPer[fk] || {};
+            const prov = String(info.provider || fk.split('#')[0] || '').trim().toLowerCase();
+            let accId = String(info.accountId || (fk.includes('#') ? fk.split('#')[1] : '') || '').trim();
+            if (!accId && origTargetAccounts.length > 0) {
+              const matched = origTargetAccounts.find((ta) => String(ta?.provider || '').toLowerCase() === prov && ta?.accountId);
+              if (matched) accId = String(matched.accountId || '').trim();
+            }
+            if (prov || accId) retryAccounts.push({ ...(accId ? { accountId: accId } : {}), ...(prov ? { provider: prov } : {}) });
+          }
+          if (retryAccounts.length > 0) {
+            nextPayload.targetAccounts = retryAccounts;
+          }
+          delete nextPayload.targetAccountIds;
+        }
         if (origTask.type === 'batch_relay' && Array.isArray(origTask.payload?.items)) {
           nextPayload.items = origTask.payload.items.map((it) => ({
             ...it,
@@ -2705,6 +2949,146 @@ export function createPanWorkbenchRuntime(options = {}) {
       if (method === 'POST' && apiPath === '/files/share-and-index') {
         const res = await fileManager.shareAndIndexEntries(body || {});
         return makeJsonResponse(res, res.ok ? 200 : res.status || 400);
+      }
+      if (method === 'POST' && apiPath === '/files/cross-disk-transfer') {
+        const payload = body || {};
+        const sourceAccountId = String(payload.sourceAccountId || payload.accountId || '').trim();
+        if (!sourceAccountId) {
+          return makeJsonResponse({ ok: false, code: 'SOURCE_ACCOUNT_REQUIRED', message: '请提供来源网盘账号 (sourceAccountId)' }, 400);
+        }
+        const srcRow = pool.getAccountRow(sourceAccountId);
+        if (!srcRow) {
+          return makeJsonResponse({ ok: false, code: 'SOURCE_ACCOUNT_NOT_FOUND', message: '来源网盘账号不存在' }, 404);
+        }
+        if (!srcRow.credential_enc) {
+          return makeJsonResponse({ ok: false, code: 'SOURCE_CREDENTIAL_MISSING', message: `来源账号「${srcRow.name}」尚未配置有效凭据` }, 400);
+        }
+        const srcProvider = String(srcRow.provider || '').trim().toLowerCase();
+        const srcMeta = getProviderMeta(srcProvider);
+        if (!srcMeta || !srcMeta.capabilities.includes('direct_download')) {
+          return makeJsonResponse({
+            ok: false,
+            code: 'SOURCE_DOWNLOAD_UNSUPPORTED',
+            message: `来源网盘（${srcMeta?.name || srcProvider}）暂不支持直链下载，无法作为跨盘源`,
+          }, 400);
+        }
+
+        const rawItems = Array.isArray(payload.items) && payload.items.length > 0
+          ? payload.items
+          : Array.isArray(payload.entries)
+            ? payload.entries
+            : [];
+        if (rawItems.length === 0) {
+          return makeJsonResponse({ ok: false, code: 'ITEMS_REQUIRED', message: '请至少选择 1 个要跨盘发送的文件或文件夹' }, 400);
+        }
+
+        const transferableItems = rawItems.filter((it) => {
+          if (!it || typeof it !== 'object') return false;
+          const prot = detectSystemProtectedEntry(it, { provider: srcProvider, isRoot: Boolean(it.isRoot || it.isRootChild) });
+          return !prot.systemProtected;
+        });
+        if (transferableItems.length === 0) {
+          return makeJsonResponse({ ok: false, code: 'NO_TRANSFERABLE_ITEMS', message: '所选条目均为官方系统保护目录，不可跨盘转存' }, 400);
+        }
+
+        const specRes = crossDiskBridge._resolveOwnedTargetSpecs({
+          sourceAccountId,
+          srcProvider,
+          targetAccounts: payload.targetAccounts,
+          targetAccountIds: payload.targetAccountIds,
+          targetProviders: payload.targetProviders,
+          coldBackupGoogle: Boolean(payload.coldBackupGoogle),
+        });
+        if (!specRes.ok) {
+          const status = specRes.code === 'TARGET_ACCOUNT_NOT_FOUND' ? 404 : 400;
+          return makeJsonResponse({ ok: false, code: specRes.code, message: specRes.message }, status);
+        }
+
+        for (const spec of specRes.specs) {
+          if (spec.explicitAccountId) {
+            const tRow = pool.getAccountRow(spec.explicitAccountId);
+            if (!tRow || !tRow.credential_enc) {
+              return makeJsonResponse({
+                ok: false,
+                code: 'TARGET_CREDENTIAL_MISSING',
+                message: `目标账号「${tRow?.name || spec.explicitAccountId}」尚未配置有效凭据`,
+              }, 400);
+            }
+          } else {
+            const cap = pool.inspectTargetQuotaCapacity(spec.provider, { excludeIds: [sourceAccountId] });
+            if (!cap.hasAccount) {
+              const isSameBrandOnly = spec.provider === srcProvider;
+              return makeJsonResponse({
+                ok: false,
+                code: isSameBrandOnly ? 'SAME_ACCOUNT_FORBIDDEN' : 'NO_AVAILABLE_ACCOUNT',
+                message: isSameBrandOnly
+                  ? `当前 ${srcMeta.name} 品牌下暂无其他可用账号，不能传回同一来源账号`
+                  : `号池中暂无可用的 ${getProviderMeta(spec.provider)?.name || spec.provider} 账号`,
+              }, 400);
+            }
+          }
+          const tMeta = getProviderMeta(spec.provider);
+          if (!tMeta || !tMeta.capabilities.includes('direct_upload')) {
+            return makeJsonResponse({
+              ok: false,
+              code: 'TARGET_UPLOAD_UNSUPPORTED',
+              message: `目标网盘（${tMeta?.name || spec.provider}）暂不支持直传写入`,
+            }, 400);
+          }
+        }
+
+        const firstItemName = String(transferableItems[0]?.name || transferableItems[0]?.file_name || '选中资料').trim();
+        const displayTitle = String(payload.title || '').trim() || (
+          transferableItems.length === 1
+            ? firstItemName
+            : `${firstItemName} 等 ${transferableItems.length} 项`
+        );
+        const createShareLinks = payload.createShareLinks !== false;
+        const targetProviders = [...new Set(specRes.specs.map((s) => s.provider))];
+        const normalizedTargetAccounts = specRes.specs.map((s) => ({
+          ...(s.explicitAccountId ? { accountId: s.explicitAccountId } : {}),
+          provider: s.provider,
+        }));
+
+        const task = tasks.createTask({
+          type: 'cloud_cross_disk',
+          title: `自有跨盘：${displayTitle}`,
+          payload: {
+            sourceAccountId,
+            sourceProvider: srcProvider,
+            items: transferableItems,
+            targetAccounts: normalizedTargetAccounts,
+            targetProviders,
+            targetBaseDir: String(payload.targetBaseDir || '').trim(),
+            title: String(payload.title || '').trim(),
+            summary: String(payload.summary || '').trim(),
+            category: String(payload.category || '').trim(),
+            tags: payload.tags || [],
+            aliases: payload.aliases || [],
+            passcode: String(payload.passcode || '').trim(),
+            createShareLinks,
+            saveToLibrary: createShareLinks && payload.saveToLibrary !== false,
+            includeSourceShareLink: createShareLinks && payload.includeSourceShareLink !== false,
+            cleanAds: Boolean(payload.cleanAds),
+            attachBrandKit: payload.attachBrandKit,
+            brandKitAssetIds: payload.brandKitAssetIds || null,
+            brandKitPlacement: payload.brandKitPlacement || '',
+            privateOnly: Boolean(payload.privateOnly || !createShareLinks),
+            bridgeCacheMode: payload.bridgeCacheMode || '',
+            bridgeDiskThresholdGb: payload.bridgeDiskThresholdGb,
+            bridgeTempDir: payload.bridgeTempDir || '',
+            maxDepth: payload.maxDepth,
+            maxFiles: payload.maxFiles,
+            allowTruncated: Boolean(payload.allowTruncated),
+          },
+        });
+        db.logAudit({
+          actor: 'user',
+          action: 'files.cross_disk_transfer',
+          target: task.id,
+          detail: { sourceAccountId, sourceProvider: srcProvider, itemCount: transferableItems.length, targetProviders, createShareLinks },
+        });
+        return makeJsonResponse({ ok: true, queued: true, taskId: task.id, task }, 202);
       }
 
       // 13.5 可控品牌配套件 / 推广附件配置与资产管理（默认关闭、安全格式白名单、零硬编码文件）

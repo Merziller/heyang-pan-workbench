@@ -23,21 +23,21 @@ export const PANS = [
 ];
 
 const ALIAS = {
-  quark: 'quark', kuake: 'quark', '夸克': 'quark',
-  baidu: 'baidu', bdpan: 'baidu', baidupan: 'baidu', '百度': 'baidu',
-  uc: 'uc', ucpan: 'uc', ucdrive: 'uc', fastuc: 'uc',
-  xunlei: 'xunlei', thunder: 'xunlei', '迅雷': 'xunlei',
-  aliyun: 'aliyun', alipan: 'aliyun', aliyundrive: 'aliyun', ali: 'aliyun', '阿里': 'aliyun',
-  caiyun: 'caiyun', mobile: 'caiyun', '139': 'caiyun', yun139: 'caiyun', cmcc: 'caiyun', '移动': 'caiyun',
+  quark: 'quark', kuake: 'quark', '夸克': 'quark', '夸克网盘': 'quark',
+  baidu: 'baidu', bdpan: 'baidu', baidupan: 'baidu', '百度': 'baidu', '百度网盘': 'baidu',
+  uc: 'uc', ucpan: 'uc', ucdrive: 'uc', fastuc: 'uc', 'uc网盘': 'uc',
+  xunlei: 'xunlei', thunder: 'xunlei', '迅雷': 'xunlei', '迅雷云盘': 'xunlei', '迅雷网盘': 'xunlei',
+  aliyun: 'aliyun', alipan: 'aliyun', aliyundrive: 'aliyun', ali: 'aliyun', '阿里': 'aliyun', '阿里云盘': 'aliyun', '阿里网盘': 'aliyun',
+  caiyun: 'caiyun', mobile: 'caiyun', '139': 'caiyun', yun139: 'caiyun', cmcc: 'caiyun', '移动': 'caiyun', '移动云盘': 'caiyun', '中国移动云盘': 'caiyun', '和彩云': 'caiyun',
   google: 'google', gdrive: 'google', google_drive: 'google', googledrive: 'google', 'google-drive': 'google',
-  pan123: 'pan123', '123': 'pan123', '123pan': 'pan123', yun123: 'pan123', '123592': 'pan123',
-  lanzou: 'lanzou', lanzoui: 'lanzou', lanzoux: 'lanzou', ilanzou: 'lanzou', '蓝奏': 'lanzou',
-  tianyi: 'tianyi', cloud189: 'tianyi', '189': 'tianyi', ctyun: 'tianyi', '天翼': 'tianyi',
-  pan115: 'pan115', '115': 'pan115', anxia: 'pan115',
-  guangya: 'guangya', guangyapan: 'guangya', '光鸭': 'guangya',
-  wukong: 'wukong', wukongwp: 'wukong', wukongpan: 'wukong', '悟空': 'wukong',
+  pan123: 'pan123', '123': 'pan123', '123pan': 'pan123', yun123: 'pan123', '123592': 'pan123', '123云盘': 'pan123', '123 云盘': 'pan123', '123网盘': 'pan123',
+  lanzou: 'lanzou', lanzoui: 'lanzou', lanzoux: 'lanzou', ilanzou: 'lanzou', '蓝奏': 'lanzou', '蓝奏云': 'lanzou',
+  tianyi: 'tianyi', cloud189: 'tianyi', '189': 'tianyi', ctyun: 'tianyi', '天翼': 'tianyi', '天翼云盘': 'tianyi',
+  pan115: 'pan115', '115': 'pan115', anxia: 'pan115', '115网盘': 'pan115', '115生活': 'pan115',
+  guangya: 'guangya', guangyapan: 'guangya', '光鸭': 'guangya', '光鸭云盘': 'guangya',
+  wukong: 'wukong', wukongwp: 'wukong', wukongpan: 'wukong', '悟空': 'wukong', '悟空网盘': 'wukong',
   pikpak: 'pikpak', mypikpak: 'pikpak',
-  feijipan: 'feijipan', feiji: 'feijipan', '小飞机': 'feijipan', '飞极': 'feijipan',
+  feijipan: 'feijipan', feiji: 'feijipan', '小飞机': 'feijipan', '小飞机网盘': 'feijipan', '飞极': 'feijipan', '飞极网盘': 'feijipan',
 };
 
 export function panId(raw) {
