@@ -30,7 +30,7 @@ export const UC_CLIENT_DOWNLOAD_UA =
 
 export function parseUcShareUrl(shareUrl) {
   const raw = String(shareUrl || '').trim();
-  const m = /drive\.uc\.cn\/s\/([A-Za-z0-9_-]{6,64})/i.exec(raw);
+  const m = /(?:drive|fast)\.uc\.cn\/s\/([A-Za-z0-9_-]{6,64})/i.exec(raw);
   if (!m) return { ok: false, pwdId: '', passcode: '' };
   const pwdMatch = /[?&]pwd=([A-Za-z0-9]{4,8})/i.exec(raw);
   return { ok: true, pwdId: m[1], passcode: pwdMatch ? pwdMatch[1] : '' };

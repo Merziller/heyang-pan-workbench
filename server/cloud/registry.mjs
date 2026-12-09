@@ -146,6 +146,15 @@ export const PROVIDER_MATRIX = Object.freeze([
     capabilities: ['link_check_only'],
     summary: '免登录链接识别、存活测活与资料库统一归集',
   },
+  {
+    id: 'feijipan',
+    name: '小飞机网盘',
+    group: 'extended_probe',
+    protocol: 'public_probe',
+    authType: 'none',
+    capabilities: ['link_check_only'],
+    summary: '免登录链接识别、存活测活与资料库统一归集',
+  },
 ]);
 
 export const PROVIDER_BY_ID = Object.freeze(

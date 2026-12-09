@@ -11,7 +11,15 @@
  */
 import fs from 'node:fs';
 import { createId, nowIso, safeJsonParse } from '../db/database.mjs';
-import { batchProbeShareLinks, detectNetdiskProvider, extractLinksFromText, formatShareBytesHuman } from '../cloud/link-checker.mjs';
+import {
+  batchProbeShareLinks,
+  buildShareDedupeKeys,
+  canonicalizeShareUrl,
+  detectNetdiskProvider,
+  extractLinksFromText,
+  formatShareBytesHuman,
+  parseShareUrlMultiDisk,
+} from '../cloud/link-checker.mjs';
 import { getProviderMeta } from '../cloud/registry.mjs';
 import { defaultHttpClient, readHttpResponse } from '../cloud/base.mjs';
 import { inferResourceCategory } from '../relay/search-gateway.mjs';
@@ -71,43 +79,83 @@ function findMatchedSubItem(subItems = [], queryLower = '', tokens = []) {
   return '';
 }
 
-function parseSimpleCsv(csvText) {
-  const lines = String(csvText || '')
-    .split(/\r?\n/)
-    .map((l) => l.trim())
-    .filter(Boolean);
-  if (lines.length === 0) return [];
+const STANDARD_CSV_CORE_HEADERS = new Set(['title', 'name', 'url', 'share_url', 'shareurl', '标题', '链接']);
 
-  const splitRow = (line) => {
-    const cols = [];
-    let curr = '';
-    let inQuotes = false;
-    for (let i = 0; i < line.length; i++) {
-      const ch = line[i];
-      if (ch === '"' && line[i + 1] === '"') {
-        curr += '"';
-        i++;
-      } else if (ch === '"') {
-        inQuotes = !inQuotes;
-      } else if (ch === ',' && !inQuotes) {
-        cols.push(curr.trim());
-        curr = '';
+function parseCsvMatrix(csvText) {
+  const clean = String(csvText || '').replace(/^\uFEFF/, '');
+  if (!clean.trim()) return [];
+  const rows = [];
+  let row = [];
+  let curr = '';
+  let inQuotes = false;
+
+  for (let i = 0; i < clean.length; i++) {
+    const ch = clean[i];
+    if (inQuotes) {
+      if (ch === '"') {
+        if (clean[i + 1] === '"') {
+          curr += '"';
+          i++;
+        } else {
+          inQuotes = false;
+        }
       } else {
         curr += ch;
       }
+    } else if (ch === '"') {
+      inQuotes = true;
+    } else if (ch === ',') {
+      row.push(curr.trim());
+      curr = '';
+    } else if (ch === '\r' || ch === '\n') {
+      if (ch === '\r' && clean[i + 1] === '\n') i++;
+      row.push(curr.trim());
+      if (row.some((c) => c !== '')) rows.push(row);
+      row = [];
+      curr = '';
+    } else {
+      curr += ch;
     }
-    cols.push(curr.trim());
-    return cols;
-  };
+  }
+  row.push(curr.trim());
+  if (row.some((c) => c !== '')) rows.push(row);
+  return rows;
+}
 
-  const first = splitRow(lines[0]).map((h) => h.toLowerCase());
-  const hasHeader = first.some((h) => ['title', 'name', 'url', 'share_url', 'shareurl', '标题', '链接'].includes(h));
+function hasStandardCsvHeader(csvText) {
+  const clean = String(csvText || '').replace(/^\uFEFF/, '').trimStart();
+  if (!clean) return false;
+  const firstLineEnd = clean.search(/\r?\n/);
+  const firstLine = firstLineEnd >= 0 ? clean.slice(0, firstLineEnd) : clean;
+  if (!firstLine.includes(',') || /https?:\/\//i.test(firstLine)) return false;
+  const parsed = parseCsvMatrix(firstLine);
+  if (!parsed.length) return false;
+  const cols = parsed[0].map((h) => h.trim().toLowerCase());
+  if (cols.length < 2) return false;
+  return cols.some((h) => STANDARD_CSV_CORE_HEADERS.has(h));
+}
+
+function parseCsvListField(raw) {
+  if (Array.isArray(raw)) return normalizeStringArray(raw);
+  if (typeof raw !== 'string' || !raw.trim()) return [];
+  return [...new Set(raw.split(/[,，;|\n]+/).map((s) => s.trim()).filter(Boolean))];
+}
+
+function parseSimpleCsv(csvText) {
+  const matrix = parseCsvMatrix(csvText);
+  if (matrix.length === 0) return [];
+
+  const first = matrix[0].map((h) => h.trim().toLowerCase());
+  const hasHeader =
+    first.length >= 2 &&
+    !first.some((h) => /https?:\/\//i.test(h)) &&
+    first.some((h) => STANDARD_CSV_CORE_HEADERS.has(h));
   const startIdx = hasHeader ? 1 : 0;
   const headers = hasHeader ? first : ['title', 'url', 'passcode', 'category', 'aliases'];
 
   const rows = [];
-  for (let i = startIdx; i < lines.length; i++) {
-    const cols = splitRow(lines[i]);
+  for (let i = startIdx; i < matrix.length; i++) {
+    const cols = matrix[i];
     const obj = {};
     headers.forEach((h, idx) => {
       obj[h] = cols[idx] || '';
@@ -371,12 +419,15 @@ export class LibraryStore {
     return this.getItem(id);
   }
 
-  addLinkToItem(itemId, link = {}) {
-    const shareUrl = String(link.shareUrl || link.share_url || link.url || '').trim();
+  _upsertLinkToItem(itemId, link = {}) {
+    const rawShareUrl = String(link.shareUrl || link.share_url || link.url || '').trim();
+    const shareUrl = rawShareUrl ? canonicalizeShareUrl(rawShareUrl) : '';
     const status = String(link.status || 'unknown').trim();
     const isSavedNoShare = status === 'saved_no_share' || link.savedNoShare === true;
+    const parsedUrl = rawShareUrl ? parseShareUrlMultiDisk(rawShareUrl) : null;
     const provider = String(link.provider || (shareUrl ? detectNetdiskProvider(shareUrl) : '')).trim().toLowerCase();
-    if (!shareUrl && !(isSavedNoShare && provider)) return null;
+    const passcode = String(link.passcode || link.pwd || link.password || link.extract_code || parsedUrl?.passcode || '').trim();
+    if (!shareUrl && !(isSavedNoShare && provider)) return { id: null, added: false, updated: false };
 
     const remotePath = String(link.remotePath || link.remote_path || '').trim();
     const lastReason = String(
@@ -385,10 +436,42 @@ export class LibraryStore {
     const ts = nowIso();
 
     if (shareUrl) {
-      const existing = this.db.db
-        .prepare('SELECT id FROM library_links WHERE item_id = ? AND share_url = ?')
+      let existing = this.db.db
+        .prepare('SELECT * FROM library_links WHERE item_id = ? AND share_url = ?')
         .get(itemId, shareUrl);
-      if (existing) return existing.id;
+      if (!existing) {
+        const incomingKeys = new Set(buildShareDedupeKeys(shareUrl));
+        if (incomingKeys.size > 0) {
+          const siblings = this.db.db
+            .prepare("SELECT * FROM library_links WHERE item_id = ? AND share_url != ''")
+            .all(itemId);
+          existing = siblings.find((row) =>
+            buildShareDedupeKeys(row.share_url).some((k) => incomingKeys.has(k))
+          ) || null;
+        }
+      }
+      if (existing) {
+        let updated = false;
+        const nextPasscode = !String(existing.passcode || '').trim() && passcode ? passcode : existing.passcode;
+        if (nextPasscode !== existing.passcode) updated = true;
+        const canUpgradeStatus =
+          (!existing.status || existing.status === 'unknown' || existing.status === 'unchecked') &&
+          status &&
+          status !== 'unknown' &&
+          status !== 'unchecked';
+        const nextStatus = canUpgradeStatus ? status : existing.status;
+        if (nextStatus !== existing.status) updated = true;
+        const nextAlive =
+          canUpgradeStatus && link.alive !== undefined && link.alive !== null
+            ? (link.alive ? 1 : 0)
+            : existing.alive;
+        if (updated) {
+          this.db.db
+            .prepare('UPDATE library_links SET passcode = ?, status = ?, alive = ?, updated_at = ? WHERE id = ?')
+            .run(nextPasscode, nextStatus, nextAlive, ts, existing.id);
+        }
+        return { id: existing.id, added: false, updated };
+      }
     } else if (isSavedNoShare) {
       const existingSaved = this.db.db
         .prepare("SELECT id FROM library_links WHERE item_id = ? AND provider = ? AND status = 'saved_no_share'")
@@ -397,7 +480,7 @@ export class LibraryStore {
         this.db.db
           .prepare('UPDATE library_links SET remote_path = ?, last_reason = ?, account_id = ?, updated_at = ? WHERE id = ?')
           .run(remotePath, lastReason, String(link.accountId || link.account_id || '').trim(), ts, existingSaved.id);
-        return existingSaved.id;
+        return { id: existingSaved.id, added: false, updated: true };
       }
     }
 
@@ -413,7 +496,7 @@ export class LibraryStore {
         itemId,
         provider || 'unknown',
         shareUrl,
-        String(link.passcode || link.pwd || '').trim(),
+        passcode,
         String(link.accountId || link.account_id || '').trim(),
         isSavedNoShare ? 'saved_no_share' : status,
         isSavedNoShare ? null : (link.alive === undefined || link.alive === null ? null : link.alive ? 1 : 0),
@@ -423,7 +506,201 @@ export class LibraryStore {
         ts,
         ts
       );
-    return id;
+    return { id, added: true, updated: false };
+  }
+
+  addLinkToItem(itemId, link = {}) {
+    return this._upsertLinkToItem(itemId, link).id;
+  }
+
+  /** 构建全库分享链接与来源链接的规范化去重索引（严保 Base62 大小写 + 移动 #/ 路由） */
+  _buildGlobalShareIndex() {
+    const index = new Map();
+    const linkRows = this.db.db
+      .prepare("SELECT item_id, share_url FROM library_links WHERE share_url != ''")
+      .all();
+    for (const row of linkRows) {
+      for (const key of buildShareDedupeKeys(row.share_url)) {
+        if (!index.has(key)) index.set(key, row.item_id);
+      }
+    }
+    const itemRows = this.db.db
+      .prepare("SELECT id, meta_json FROM library_items WHERE meta_json != '{}' AND meta_json != ''")
+      .all();
+    for (const row of itemRows) {
+      const meta = normalizeMetaObject(row.meta_json);
+      const srcUrls = [];
+      if (typeof meta.sourceShareUrl === 'string' && meta.sourceShareUrl.trim()) {
+        srcUrls.push(meta.sourceShareUrl.trim());
+      }
+      if (Array.isArray(meta.sourceShareUrls)) {
+        for (const u of meta.sourceShareUrls) {
+          if (typeof u === 'string' && u.trim()) srcUrls.push(u.trim());
+        }
+      }
+      for (const u of srcUrls) {
+        for (const key of buildShareDedupeKeys(u)) {
+          if (!index.has(key)) index.set(key, row.id);
+        }
+      }
+    }
+    return index;
+  }
+
+  /** 按规范化 URL 或分享码在全库查找已存在条目 ID */
+  findItemIdByShareUrls(urls = []) {
+    const list = (Array.isArray(urls) ? urls : [urls]).map((u) => String(u || '').trim()).filter(Boolean);
+    if (!list.length) return null;
+    const index = this._buildGlobalShareIndex();
+    for (const u of list) {
+      for (const key of buildShareDedupeKeys(u)) {
+        if (index.has(key)) return index.get(key);
+      }
+    }
+    return null;
+  }
+
+  /** 将新链接与元数据去重合并回已有资料库条目（合并 tags/aliases/links/meta 并补全缺失 summary/passcode） */
+  mergeIntoExistingItem(
+    itemId,
+    {
+      links = [],
+      tags = [],
+      aliases = [],
+      summary = '',
+      subItems = [],
+      sizeBytes = 0,
+      sizeText = '',
+      fileCount = 0,
+      meta = null,
+      googleBackupStatus = '',
+      googleBackupPath = '',
+      localPath = undefined,
+    } = {}
+  ) {
+    const cleanId = String(itemId || '').trim();
+    if (!cleanId) return null;
+    const existing = this.db.db.prepare('SELECT * FROM library_items WHERE id = ?').get(cleanId);
+    if (!existing) return null;
+
+    let changed = false;
+
+    const existingTags = normalizeStringArray(safeJsonParse(existing.tags_json, []));
+    const incomingTags = normalizeStringArray(tags);
+    const mergedTags = [...new Set([...existingTags, ...incomingTags])];
+    if (mergedTags.length !== existingTags.length) changed = true;
+
+    const existingAliases = normalizeStringArray(safeJsonParse(existing.aliases_json, []));
+    const incomingAliases = normalizeStringArray(aliases);
+    const mergedAliases = [...new Set([...existingAliases, ...incomingAliases])];
+    if (mergedAliases.length !== existingAliases.length) changed = true;
+
+    const existingSummary = String(existing.summary || '').trim();
+    const incomingSummary = String(summary || '').trim();
+    const nextSummary = existingSummary || incomingSummary;
+    if (nextSummary !== existingSummary) changed = true;
+
+    const existingSubItems = normalizeSubItems(safeJsonParse(existing.sub_items_json, []));
+    const incomingSubItems = normalizeSubItems(subItems);
+    const mergedSubItems = incomingSubItems.length > 0
+      ? normalizeSubItems([...existingSubItems, ...incomingSubItems])
+      : existingSubItems;
+    if (mergedSubItems.length !== existingSubItems.length) changed = true;
+
+    const prevSizeBytes = Math.max(0, Number(existing.size_bytes || 0));
+    const incSizeBytes = Math.max(0, Number(sizeBytes || 0));
+    const nextSizeBytes = incSizeBytes > prevSizeBytes ? incSizeBytes : prevSizeBytes;
+    if (nextSizeBytes !== prevSizeBytes) changed = true;
+
+    const prevFileCount = Math.max(0, Number(existing.file_count || 0));
+    const incFileCount = Math.max(0, Number(fileCount || 0));
+    const nextFileCount = incFileCount > prevFileCount ? incFileCount : prevFileCount;
+    if (nextFileCount !== prevFileCount) changed = true;
+
+    const prevMeta = normalizeMetaObject(existing.meta_json);
+    const nextMeta = { ...prevMeta };
+    const incMeta = meta && typeof meta === 'object' && !Array.isArray(meta) ? normalizeMetaObject(meta) : {};
+    for (const [k, v] of Object.entries(incMeta)) {
+      if (v === undefined || v === null || v === '') continue;
+      if (k === 'sourceShareUrls' && Array.isArray(v)) {
+        const prevArr = Array.isArray(nextMeta.sourceShareUrls) ? nextMeta.sourceShareUrls : [];
+        const mergedArr = [...new Set([...prevArr, ...v.map((x) => canonicalizeShareUrl(x)).filter(Boolean)])];
+        if (mergedArr.length !== prevArr.length) {
+          nextMeta.sourceShareUrls = mergedArr;
+          changed = true;
+        }
+        continue;
+      }
+      if (JSON.stringify(nextMeta[k]) !== JSON.stringify(v)) {
+        nextMeta[k] = v;
+        changed = true;
+      }
+    }
+    const cleanSizeText = String(sizeText || '').trim();
+    if (!nextMeta.sizeText && (cleanSizeText || nextSizeBytes > 0)) {
+      nextMeta.sizeText = cleanSizeText || formatShareBytesHuman(nextSizeBytes);
+      changed = true;
+    }
+    if (mergedSubItems.length > 0 && nextMeta.collectionCount !== mergedSubItems.length) {
+      nextMeta.collectionCount = mergedSubItems.length;
+      changed = true;
+    }
+
+    const nextGoogleStatus = googleBackupStatus === 'backed_up' ? 'backed_up' : existing.google_backup_status;
+    const nextGooglePath =
+      googleBackupStatus === 'backed_up' && googleBackupPath ? String(googleBackupPath) : existing.google_backup_path;
+    const nextLocalPath = localPath !== undefined && String(localPath).trim() ? String(localPath).trim() : existing.local_path;
+    if (
+      nextGoogleStatus !== existing.google_backup_status ||
+      nextGooglePath !== existing.google_backup_path ||
+      nextLocalPath !== existing.local_path
+    ) {
+      changed = true;
+    }
+
+    const list = Array.isArray(links) ? links : [];
+    for (const l of list) {
+      if (!l || typeof l !== 'object') continue;
+      const shareUrl = String(l.shareUrl || l.share_url || l.url || '').trim();
+      const provider = String(l.provider || (shareUrl ? detectNetdiskProvider(shareUrl) : '')).trim().toLowerCase();
+      if (shareUrl && provider && l.status !== 'saved_no_share') {
+        const delInfo = this.db.db
+          .prepare(
+            "DELETE FROM library_links WHERE item_id = ? AND provider = ? AND (status = 'saved_no_share' OR status = 'dead' OR is_void = 1)"
+          )
+          .run(cleanId, provider);
+        if (delInfo && delInfo.changes > 0) changed = true;
+      }
+      const res = this._upsertLinkToItem(cleanId, l);
+      if (res.added || res.updated) changed = true;
+    }
+
+    if (changed) {
+      this.db.db
+        .prepare(
+          `UPDATE library_items
+           SET aliases_json = ?, tags_json = ?, summary = ?, local_path = ?,
+               size_bytes = ?, file_count = ?, sub_items_json = ?, meta_json = ?,
+               google_backup_status = ?, google_backup_path = ?, updated_at = ?
+           WHERE id = ?`
+        )
+        .run(
+          JSON.stringify(mergedAliases),
+          JSON.stringify(mergedTags),
+          nextSummary,
+          nextLocalPath,
+          nextSizeBytes,
+          nextFileCount,
+          JSON.stringify(mergedSubItems),
+          JSON.stringify(nextMeta),
+          nextGoogleStatus,
+          nextGooglePath,
+          nowIso(),
+          cleanId
+        );
+    }
+
+    return { item: this.getItem(cleanId), changed };
   }
 
   /** 将增量补跑产出的新网盘链接合并回已有资料库条目（绝不重复建卡；若同盘产出了有效公开链，自动升级替换旧的 saved_no_share / dead 记录） */
@@ -546,33 +823,71 @@ export class LibraryStore {
     return true;
   }
 
-  /** 批量导入（自动识别纯文本链接混排 / CSV / JSON） */
-  importBatch({ format = 'auto', content = '', items = null, defaultCategory = '' } = {}) {
-    const imported = [];
+  /** 批量导入（自动识别纯文本链接混排 / CSV / JSON；全局按规范化 URL + 分享码去重合并，严保 Base62 大小写与移动 #/ 路由） */
+  importBatch({ format = 'auto', content = '', text = '', items = null, defaultCategory = '' } = {}) {
     let parsedRecords = [];
+    let manifestSchema = '';
 
     if (Array.isArray(items)) {
       parsedRecords = items;
     } else {
-      const raw = String(content || '').trim();
-      if (!raw) return { ok: false, importedCount: 0, items: [], message: '导入内容不能为空' };
+      const raw = String(content || text || '').trim();
+      if (!raw) {
+        return {
+          ok: false,
+          added: 0,
+          merged: 0,
+          skipped: 0,
+          importedCount: 0,
+          mergedCount: 0,
+          skippedCount: 0,
+          items: [],
+          message: '导入内容不能为空',
+        };
+      }
 
       const fmt = String(format || 'auto').toLowerCase();
+      const isStandardCsv = hasStandardCsvHeader(raw);
       if (fmt === 'json' || (fmt === 'auto' && (raw.startsWith('[') || raw.startsWith('{')))) {
         const obj = JSON.parse(raw);
-        parsedRecords = Array.isArray(obj) ? obj : Array.isArray(obj.items) ? obj.items : [obj];
-      } else if (fmt === 'csv' || (fmt === 'auto' && raw.includes(',') && raw.split(/\r?\n/).length >= 2 && /https?:\/\//i.test(raw) && !raw.includes('链接：'))) {
+        if (obj && typeof obj === 'object' && !Array.isArray(obj) && typeof obj.schema === 'string') {
+          manifestSchema = obj.schema.trim();
+        }
+        parsedRecords = Array.isArray(obj)
+          ? obj
+          : Array.isArray(obj.items)
+            ? obj.items
+            : Array.isArray(obj.records)
+              ? obj.records
+              : [obj];
+      } else if (
+        fmt === 'csv' ||
+        (fmt === 'auto' &&
+          (isStandardCsv ||
+            (raw.includes(',') && raw.split(/\r?\n/).length >= 2 && /https?:\/\//i.test(raw) && !raw.includes('链接：'))))
+      ) {
         const rows = parseSimpleCsv(raw);
         parsedRecords = rows
-          .map((r) => ({
-            title: r.title || r.name || r['标题'] || '未命名导入资料',
-            category: r.category || r['分类'] || defaultCategory,
-            aliases: normalizeStringArray(r.aliases || r['别名'] || ''),
-            tags: normalizeStringArray(r.tags || r['标签'] || ''),
-            links: (r.url || r.share_url || r.shareurl || r['链接'])
-              ? [{ shareUrl: r.url || r.share_url || r.shareurl || r['链接'], passcode: r.passcode || r.pwd || r['提取码'] || '' }]
-              : [],
-          }))
+          .map((r) => {
+            const shareUrl = r.url || r.share_url || r.shareurl || r['链接'] || '';
+            const passcode = r.passcode || r.pwd || r.extract_code || r['提取码'] || '';
+            const provider = r.provider || r['网盘'] || r['平台'] || '';
+            const source = r.source || r.source_group || r.sourcegroup || r.origin || r['来源'] || '';
+            const csvMeta = {};
+            if (source) csvMeta.source = source;
+            if (r.source_group || r.sourcegroup) csvMeta.sourceGroup = r.source_group || r.sourcegroup;
+            if (r.license_grade || r.licensegrade) csvMeta.licenseGrade = r.license_grade || r.licensegrade;
+            if (r.discovered_at || r.discoveredat) csvMeta.discoveredAt = r.discovered_at || r.discoveredat;
+            return {
+              title: r.title || r.name || r['标题'] || '未命名导入资料',
+              category: r.category || r['分类'] || defaultCategory,
+              aliases: parseCsvListField(r.aliases || r['别名'] || ''),
+              tags: parseCsvListField(r.tags || r['标签'] || ''),
+              summary: r.summary || r.description || r.note || r['简介'] || r['说明'] || r['备注'] || '',
+              meta: csvMeta,
+              links: shareUrl ? [{ shareUrl, passcode, provider }] : [],
+            };
+          })
           .filter((r) => r.links.length > 0 || r.title !== '未命名导入资料');
       } else {
         // 混排纯文本自动按标题归组多盘链接
@@ -593,14 +908,117 @@ export class LibraryStore {
       }
     }
 
-    for (const rec of parsedRecords) {
+    const globalIndex = this._buildGlobalShareIndex();
+    const indexItemLinks = (itemId, linkList = [], metaObj = {}) => {
+      for (const l of linkList) {
+        const u = String(l?.shareUrl || l?.share_url || l?.url || '').trim();
+        if (!u) continue;
+        for (const k of buildShareDedupeKeys(u)) {
+          if (!globalIndex.has(k)) globalIndex.set(k, itemId);
+        }
+      }
+      if (metaObj && typeof metaObj === 'object') {
+        const srcs = [metaObj.sourceShareUrl, ...(Array.isArray(metaObj.sourceShareUrls) ? metaObj.sourceShareUrls : [])];
+        for (const u of srcs) {
+          if (!u) continue;
+          for (const k of buildShareDedupeKeys(u)) {
+            if (!globalIndex.has(k)) globalIndex.set(k, itemId);
+          }
+        }
+      }
+    };
+
+    let added = 0;
+    let merged = 0;
+    let skipped = 0;
+    const touchedById = new Map();
+
+    for (const rawRec of parsedRecords) {
+      const rec = typeof rawRec === 'string' ? { shareUrl: rawRec } : rawRec;
+      if (!rec || typeof rec !== 'object') {
+        skipped += 1;
+        continue;
+      }
       const title = String(rec.title || rec.name || '').trim();
-      const rawLinks = Array.isArray(rec.links)
+      const singleUrl = String(rec.shareUrl || rec.share_url || rec.url || '').trim();
+      const rawLinks = Array.isArray(rec.links) && rec.links.length > 0
         ? rec.links
-        : rec.shareUrl || rec.url
-          ? [{ shareUrl: rec.shareUrl || rec.url, passcode: rec.passcode || rec.pwd || '', provider: rec.provider || '' }]
+        : singleUrl
+          ? [
+              {
+                shareUrl: singleUrl,
+                passcode: rec.passcode || rec.pwd || rec.extract_code || rec.password || '',
+                provider: rec.provider || '',
+              },
+            ]
           : [];
-      if (!title && rawLinks.length === 0) continue;
+      const normalizedLinks = rawLinks
+        .map((l) => {
+          const itemObj = typeof l === 'string' ? { shareUrl: l } : l;
+          if (!itemObj || typeof itemObj !== 'object') return null;
+          const u = String(itemObj.shareUrl || itemObj.share_url || itemObj.url || '').trim();
+          const canonical = u ? canonicalizeShareUrl(u) : '';
+          if (!canonical) return null;
+          const parsed = parseShareUrlMultiDisk(u);
+          return {
+            ...itemObj,
+            shareUrl: canonical,
+            provider: String(itemObj.provider || parsed.provider || '').trim().toLowerCase(),
+            passcode: String(itemObj.passcode || itemObj.pwd || itemObj.extract_code || itemObj.password || parsed.passcode || '').trim(),
+          };
+        })
+        .filter(Boolean);
+
+      if (!title && normalizedLinks.length === 0) {
+        skipped += 1;
+        continue;
+      }
+
+      const recMeta = normalizeMetaObject(rec.meta ?? rec.metaJson);
+      if (manifestSchema && !recMeta.manifestSchema) recMeta.manifestSchema = manifestSchema;
+      if (rec.source && !recMeta.source) recMeta.source = String(rec.source).trim();
+      if ((rec.sourceGroup || rec.source_group) && !recMeta.source) recMeta.source = String(rec.sourceGroup || rec.source_group).trim();
+      if ((rec.sourceGroup || rec.source_group) && !recMeta.sourceGroup) recMeta.sourceGroup = String(rec.sourceGroup || rec.source_group).trim();
+      if (rec.origin && !recMeta.source) recMeta.source = String(rec.origin).trim();
+      if ((rec.licenseGrade || rec.license_grade) && !recMeta.licenseGrade) recMeta.licenseGrade = String(rec.licenseGrade || rec.license_grade).trim();
+      if ((rec.discoveredAt || rec.discovered_at) && !recMeta.discoveredAt) recMeta.discoveredAt = String(rec.discoveredAt || rec.discovered_at).trim();
+      if (rec.mentionCount !== undefined && recMeta.mentionCount === undefined) recMeta.mentionCount = Number(rec.mentionCount || 1);
+
+      let matchedItemId = null;
+      for (const l of normalizedLinks) {
+        for (const k of buildShareDedupeKeys(l.shareUrl)) {
+          if (globalIndex.has(k)) {
+            matchedItemId = globalIndex.get(k);
+            break;
+          }
+        }
+        if (matchedItemId) break;
+      }
+
+      if (matchedItemId) {
+        const mergeRes = this.mergeIntoExistingItem(matchedItemId, {
+          links: normalizedLinks,
+          tags: rec.tags || [],
+          aliases: rec.aliases || [],
+          summary: rec.summary || rec.description || rec.note || '',
+          subItems: rec.subItems || rec.sub_items || [],
+          sizeBytes: Number(rec.sizeBytes || rec.size_bytes || 0),
+          sizeText: rec.sizeText || rec.size_text || '',
+          meta: recMeta,
+        });
+        if (mergeRes?.item) {
+          indexItemLinks(mergeRes.item.id, normalizedLinks, recMeta);
+          if (mergeRes.changed) {
+            merged += 1;
+            touchedById.set(mergeRes.item.id, mergeRes.item);
+          } else {
+            skipped += 1;
+          }
+        } else {
+          skipped += 1;
+        }
+        continue;
+      }
 
       const created = this.createItem({
         title: title || `未命名资料_${Date.now().toString(36)}`,
@@ -610,14 +1028,26 @@ export class LibraryStore {
         sizeText: rec.sizeText || rec.size_text || '',
         category: rec.category || defaultCategory || '',
         tags: rec.tags || [],
-        summary: rec.summary || '',
+        summary: rec.summary || rec.description || rec.note || '',
+        meta: recMeta,
         sourceType: 'import',
-        links: rawLinks,
+        links: normalizedLinks,
       });
-      imported.push(created);
+      added += 1;
+      touchedById.set(created.id, created);
+      indexItemLinks(created.id, created.links, created.meta);
     }
 
-    return { ok: true, importedCount: imported.length, items: imported };
+    return {
+      ok: true,
+      added,
+      merged,
+      skipped,
+      importedCount: added,
+      mergedCount: merged,
+      skippedCount: skipped,
+      items: [...touchedById.values()],
+    };
   }
 
   /** 导出资料库（json / syncpan / csv / markdown） */

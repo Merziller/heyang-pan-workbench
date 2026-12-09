@@ -115,13 +115,22 @@ function matchShareItemKeyword(name = '', keyword = '') {
   return tokens.every((tok) => target.includes(tok)) || target.includes(kw);
 }
 
-/** 识别 13 种常见网盘分享链接所属平台 */
+/** 识别常见多网盘分享链接所属平台（覆盖 6 核心盘 + 扩展盘与镜像域名） */
 export function detectNetdiskProvider(shareUrl) {
   const s = String(shareUrl || '').trim().toLowerCase();
   if (!s) return 'unknown';
   if (s.includes('pan.quark.cn/s/')) return 'quark';
-  if (s.includes('drive.uc.cn/s/')) return 'uc';
-  if (s.includes('pan.baidu.com/s/') || s.includes('pan.baidu.com/share/init')) return 'baidu';
+  if (s.includes('drive.uc.cn/s/') || /(?:^|\/\/)fast\.uc\.cn(?:\/|$)/i.test(s)) return 'uc';
+  if (
+    s.includes('pan.baidu.com/s/') ||
+    s.includes('yun.baidu.com/s/') ||
+    s.includes('pan.baidu.com/share/init') ||
+    s.includes('pan.baidu.com/share/link') ||
+    s.includes('yun.baidu.com/share/init') ||
+    s.includes('yun.baidu.com/share/link')
+  ) {
+    return 'baidu';
+  }
   if (s.includes('pan.xunlei.com/s/')) return 'xunlei';
   if (s.includes('aliyundrive.com/s/') || s.includes('alipan.com/s/')) return 'aliyun';
   if (s.includes('yun.139.com/') || s.includes('caiyun.139.com/')) return 'caiyun';
@@ -130,16 +139,19 @@ export function detectNetdiskProvider(shareUrl) {
     s.includes('123pan.cn/s/') ||
     s.includes('123684.com/s/') ||
     s.includes('123865.com/s/') ||
-    s.includes('123912.com/s/')
+    s.includes('123912.com/s/') ||
+    /(?:^|\/\/|\.)123592\.com\//i.test(s) ||
+    /(?:^|\/\/|\.)mshare\.123pan\.cn(?:\/|$)/i.test(s)
   ) {
     return '123pan';
   }
-  if (/lanzou[a-z0-9]*\.com\//i.test(s) || /lanzn\.com\//i.test(s)) return 'lanzou';
+  if (/(?:^|\/\/|\.)(?:i?lanzou[a-z0-9]*|lanzn)\.com\//i.test(s)) return 'lanzou';
   if (s.includes('cloud.189.cn/t/') || s.includes('cloud.189.cn/web/share')) return 'tianyi';
   if (s.includes('115.com/s/') || s.includes('115cdn.com/s/') || s.includes('anxia.com/s/')) return '115';
   if (s.includes('guangyapan.com/') || s.includes('pan.guangya.') || s.includes('guangya.cn/s/')) return 'guangya';
   if (s.includes('wukongwp.com/') || s.includes('pan.wkbrowser.com/') || s.includes('wukongpan.com/')) return 'wukong';
   if (s.includes('mypikpak.com/s/')) return 'pikpak';
+  if (/(?:^|\/\/|\.)feijipan\.com\//i.test(s)) return 'feijipan';
   if (s.includes('drive.google.com/')) return 'google_drive';
   return 'unknown';
 }
@@ -188,9 +200,126 @@ export function sanitizeExtractedShareUrl(rawUrl = '') {
     // 保留 #/list/share、#/w/i/... 等 SPA 路径型 hash，其余伪锚点（孤立 #、#密码:...、#提取码:...）一律剔除
     if (!/^#\//.test(hashPart)) {
       u = u.slice(0, hashIdx);
+    } else {
+      // 保留 SPA 路由本体，仅剥离追加在末尾的 #提取码:... 伪片段
+      const cleanedHash = hashPart.replace(/#(?:提取码|密码|访问码|提取密码|口令|pwd|code)\s*[:：=]?\s*[A-Za-z0-9]{4,8}.*$/i, '');
+      u = u.slice(0, hashIdx) + cleanedHash;
     }
   }
   return u.replace(/[?&]+$/, '');
+}
+
+const PASSCODE_OR_TRACK_PARAMS = new Set([
+  'pwd',
+  'passcode',
+  'password',
+  'code',
+  'extract',
+  'share_pwd',
+  'pass_code',
+  'passwd',
+  'entry',
+  'from',
+  'utm_source',
+  'utm_medium',
+  'utm_campaign',
+  'utm_content',
+  'utm_term',
+]);
+
+/**
+ * 规范化网盘分享 URL（严保 Base62 path/query 大小写敏感 + 保留移动云盘 #/ SPA 路由，仅小写 scheme 与 host）
+ */
+export function canonicalizeShareUrl(rawUrl = '', { stripPasscodeParams = false } = {}) {
+  const cleaned = sanitizeExtractedShareUrl(rawUrl);
+  if (!cleaned) return '';
+  try {
+    const u = new URL(cleaned);
+    const protocol = u.protocol.toLowerCase();
+    const hostname = u.hostname.toLowerCase();
+    const isDefaultPort = (protocol === 'https:' && u.port === '443') || (protocol === 'http:' && u.port === '80');
+    const portPart = u.port && !isDefaultPort ? `:${u.port}` : '';
+    const hasSpaHash = Boolean(u.hash && /^#\//.test(u.hash));
+    let pathname = u.pathname || '/';
+    if (!hasSpaHash && pathname.length > 1) pathname = pathname.replace(/\/+$/, '');
+
+    let searchPart = '';
+    if (u.search) {
+      const entries = [];
+      for (const [k, v] of u.searchParams.entries()) {
+        if (stripPasscodeParams && PASSCODE_OR_TRACK_PARAMS.has(k.toLowerCase())) continue;
+        entries.push([k, v]);
+      }
+      if (stripPasscodeParams) {
+        entries.sort((a, b) => a[0].localeCompare(b[0]) || a[1].localeCompare(b[1]));
+      }
+      if (entries.length > 0) {
+        const sp = new URLSearchParams();
+        for (const [k, v] of entries) sp.append(k, v);
+        searchPart = `?${sp.toString()}`;
+      }
+    }
+
+    let hashPart = '';
+    if (u.hash && /^#\//.test(u.hash)) {
+      hashPart = u.hash;
+      if (stripPasscodeParams) {
+        const qIdx = hashPart.indexOf('?');
+        if (qIdx > 1) {
+          const hashPath = hashPart.slice(0, qIdx).replace(/\/+$/, '');
+          const hashSp = new URLSearchParams(hashPart.slice(qIdx + 1));
+          const kept = [];
+          for (const [k, v] of hashSp.entries()) {
+            if (PASSCODE_OR_TRACK_PARAMS.has(k.toLowerCase())) continue;
+            kept.push([k, v]);
+          }
+          kept.sort((a, b) => a[0].localeCompare(b[0]) || a[1].localeCompare(b[1]));
+          if (kept.length > 0) {
+            const nextSp = new URLSearchParams();
+            for (const [k, v] of kept) nextSp.append(k, v);
+            hashPart = `${hashPath}?${nextSp.toString()}`;
+          } else {
+            hashPart = hashPath;
+          }
+        } else {
+          hashPart = hashPart.replace(/\/+$/, '');
+        }
+      }
+    }
+
+    return `${protocol}//${hostname}${portPart}${pathname}${searchPart}${hashPart}`;
+  } catch {
+    return cleaned;
+  }
+}
+
+/**
+ * 构建网盘分享链的全局去重身份键列表（含规范化 URL 键 + 分享码键，严格保留 Base62 大小写敏感）
+ */
+export function buildShareDedupeKeys(rawUrl = '') {
+  const keys = [];
+  const normUrl = canonicalizeShareUrl(rawUrl, { stripPasscodeParams: true });
+  if (normUrl) keys.push(`url::${normUrl}`);
+  const parsed = parseShareUrlMultiDisk(rawUrl);
+  if (parsed.provider && parsed.provider !== 'unknown') {
+    let code = '';
+    if ((parsed.provider === 'quark' || parsed.provider === 'uc') && parsed.ok && parsed.pwdId) {
+      code = parsed.pwdId;
+    } else if (parsed.provider === 'baidu' && parsed.ok && parsed.surl) {
+      code = parsed.surl;
+    } else if ((parsed.provider === 'xunlei' || parsed.provider === 'aliyun') && parsed.ok && parsed.shareId) {
+      code = parsed.shareId;
+    } else if (parsed.provider === 'caiyun' && parsed.ok && parsed.linkId) {
+      code = parsed.linkId;
+    } else if (parsed.provider === '123pan') {
+      const m = /(?:123pan\.(?:com|cn)|123684\.com|123865\.com|123912\.com|123592\.com|mshare\.123pan\.cn)\/s\/([A-Za-z0-9_-]{4,64})/i.exec(
+        String(rawUrl || '')
+      );
+      if (m) code = m[1];
+    }
+    if (code) keys.push(`code::${parsed.provider}::${code}`);
+  }
+  return [...new Set(keys)];
 }
 
 /** 从任意混排文本中批量提取网盘链接与提取码 */
@@ -214,14 +343,15 @@ export function extractLinksFromText(rawText) {
       const parsed = parseShareUrlMultiDisk(rawTrimmed);
       if (parsed.provider === 'unknown') continue;
       const cleanUrl = sanitizeExtractedShareUrl(rawTrimmed);
-      if (!cleanUrl || seen.has(cleanUrl)) continue;
-      seen.add(cleanUrl);
+      const dedupeUrl = canonicalizeShareUrl(cleanUrl, { stripPasscodeParams: true }) || cleanUrl;
+      if (!cleanUrl || seen.has(dedupeUrl)) continue;
+      seen.add(dedupeUrl);
 
       // 尽量从同一行 URL 前或上一行推断标题
       let inferredTitle = line
         .replace(rawUrl, '')
         .replace(pwdHintRe, '')
-        .replace(/^(?:链接|地址|下载地址|夸克|百度|迅雷|UC|阿里|移动|123|蓝奏|天翼|115|光鸭|悟空)[:：\s-]*/i, '')
+        .replace(/^(?:链接|地址|下载地址|夸克|百度|迅雷|UC|阿里|移动|123|蓝奏|天翼|115|光鸭|悟空|小飞机|飞极)[:：\s-]*/i, '')
         .trim();
       if (!inferredTitle && i > 0 && !urlRe.test(lines[i - 1])) {
         inferredTitle = lines[i - 1].replace(/^[\d.\-*•#\s]+/, '').trim();
@@ -603,7 +733,12 @@ export async function probeShareLinkMultiDisk(
   const run = (async () => {
     try {
       if (parsed.provider === 'quark' || parsed.provider === 'uc') {
-        if (!parsed.ok) return { ok: false, provider: parsed.provider, status: 'dead', alive: false, is_void: true, http_status: 0, reason: 'invalid_url' };
+        if (!parsed.ok) {
+          if (parsed.provider === 'uc' && /(?:^|\/\/)fast\.uc\.cn(?:\/|$)/i.test(cleanUrl)) {
+            return await probeByPublicHtml({ provider: 'uc', shareUrl: cleanUrl, httpClient: client, timeoutMs });
+          }
+          return { ok: false, provider: parsed.provider, status: 'dead', alive: false, is_void: true, http_status: 0, reason: 'invalid_url' };
+        }
         return await probeQuarkOrUc({ provider: parsed.provider, pwdId: parsed.pwdId, passcode: effectivePwd, httpClient: client, timeoutMs });
       }
       if (parsed.provider === 'aliyun') {

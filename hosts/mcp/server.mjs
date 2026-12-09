@@ -331,25 +331,47 @@ export function buildMcpTools() {
       name: 'check_links',
       title: '多网盘免登录测活',
       description:
-        '对夸克、百度、UC、迅雷、阿里、移动、123、蓝奏、天翼、115 等多网盘分享链接执行批量免登录测活。',
+        '对夸克、百度、UC、迅雷、阿里、移动、123、蓝奏、天翼、115、光鸭、悟空、PikPak、小飞机等多网盘分享链接执行批量免登录测活。links 同时支持字符串数组与 { url, passcode } 对象数组。',
       inputSchema: {
         type: 'object',
         properties: {
           links: {
             type: 'array',
-            items: { type: 'string' },
-            description: '待测活分享链接数组',
+            items: {
+              type: 'object',
+              properties: {
+                url: { type: 'string', description: '网盘分享链接' },
+                passcode: { type: 'string', description: '提取码（可选）' },
+              },
+              additionalProperties: true,
+            },
+            description: '待测活分享链接数组，兼容 ["https://..."] 字符串数组与 [{ url, passcode }] 对象数组',
           },
           url: { type: 'string', description: '快捷单条链接' },
+          passcode: { type: 'string', description: '快捷单条链接提取码（可选）' },
+          concurrency: { type: 'number', description: '可选测活并发数（1-12，默认 5）' },
         },
         additionalProperties: true,
       },
       async execute(args = {}) {
-        const links = Array.isArray(args.links)
-          ? args.links.filter(Boolean).map(String)
-          : args.url
-            ? [String(args.url)]
+        const rawList = Array.isArray(args.links)
+          ? args.links
+          : args.url || args.shareUrl
+            ? [{ url: String(args.url || args.shareUrl), passcode: String(args.passcode || args.pwd || '') }]
             : []
+        const links = []
+        for (const entry of rawList) {
+          if (!entry) continue
+          if (typeof entry === 'string') {
+            const u = entry.trim()
+            if (u) links.push({ url: u, passcode: '' })
+          } else if (typeof entry === 'object') {
+            const u = String(entry.shareUrl || entry.share_url || entry.url || '').trim()
+            if (!u) continue
+            const passcode = String(entry.passcode || entry.pwd || entry.password || '').trim()
+            links.push({ url: u, passcode })
+          }
+        }
         if (!links.length) {
           return asToolResult('未提供待测活链接，请在 links 或 url 参数中传入分享地址。', {
             ok: true,
@@ -357,7 +379,11 @@ export function buildMcpTools() {
             aliveCount: 0,
           })
         }
-        const res = await apiCall('/api/discover/check-links', 'POST', { links })
+        const body = { links }
+        if (Number.isFinite(Number(args.concurrency)) && Number(args.concurrency) > 0) {
+          body.concurrency = Number(args.concurrency)
+        }
+        const res = await apiCall('/api/discover/check-links', 'POST', body)
         return asToolResult(
           `已完成 ${links.length} 条网盘链接测活。`,
           res,
@@ -368,7 +394,7 @@ export function buildMcpTools() {
       name: 'relay_to_pool',
       title: '商业号池云端直转存换链',
       description:
-        '【通道 1 · 云端直转存，零占用本地硬盘】将外部网盘分享链接通过 SWRR 商业号池直接在云端完成转存并换取自有推广分享链，全程不下载到本地磁盘，可选冷备至 Google Drive。',
+        '【通道 1 · 云端直转存，零占用本地硬盘】将外部网盘分享链接通过 SWRR 商业号池直接在云端完成转存并换取自有推广分享链，全程不下载到本地磁盘，可选冷备至 Google Drive。批量多条或 async:true 时自动走后台异步队列返回 taskId 防超时。',
       inputSchema: {
         type: 'object',
         properties: {
@@ -381,10 +407,15 @@ export function buildMcpTools() {
                 shareUrl: { type: 'string' },
                 provider: { type: 'string' },
                 passcode: { type: 'string' },
+                category: { type: 'string' },
+                tags: { type: 'array', items: { type: 'string' } },
+                aliases: { type: 'array', items: { type: 'string' } },
+                summary: { type: 'string' },
+                meta: { type: 'object', additionalProperties: true },
               },
               additionalProperties: true,
             },
-            description: '资源数组 [{ title, shareUrl, provider, passcode }]',
+            description: '资源数组 [{ title, shareUrl, provider, passcode, tags, aliases, summary, meta }]',
           },
           shareUrl: { type: 'string', description: '单条转存链接' },
           title: { type: 'string', description: '资源标题' },
@@ -394,6 +425,12 @@ export function buildMcpTools() {
             items: { type: 'string' },
             description: '目标网盘数组，例如 ["quark","baidu"]',
           },
+          async: {
+            type: 'boolean',
+            description: '是否走异步任务队列并返回 taskId（多条批量 items.length > 1 时默认 true，单条默认 false，可显式覆盖）',
+          },
+          saveToLibrary: { type: 'boolean', description: '转存成功后是否自动去重入库（默认 true）' },
+          cleanAds: { type: 'boolean', description: '是否自动清洗网盘广告文件（默认 true）' },
           coldBackupGoogle: { type: 'boolean', description: '是否同时冷备到 Google Drive' },
           attachBrandKit: { type: 'boolean', description: '可选：单次覆盖是否附带已启用的品牌配套件' },
         },
@@ -403,21 +440,42 @@ export function buildMcpTools() {
         const items = Array.isArray(args.items) && args.items.length
           ? args.items
           : args.shareUrl
-            ? [{ title: args.title || '未命名资源', shareUrl: String(args.shareUrl), passcode: args.passcode || '' }]
+            ? [{
+                title: args.title || '未命名资源',
+                shareUrl: String(args.shareUrl),
+                passcode: args.passcode || '',
+                ...(args.provider ? { provider: args.provider } : {}),
+                ...(args.category ? { category: args.category } : {}),
+                ...(args.tags !== undefined ? { tags: args.tags } : {}),
+                ...(args.aliases !== undefined ? { aliases: args.aliases } : {}),
+                ...(args.summary !== undefined ? { summary: args.summary } : {}),
+                ...(args.meta !== undefined ? { meta: args.meta } : {}),
+              }]
             : []
         if (!items.length) {
           return asToolResult('请提供 shareUrl 或 items 以执行云端号池转存换链。', { ok: false, error: '缺少待转存链接' })
         }
+        const shouldAsync = typeof args.async === 'boolean' ? args.async : items.length > 1
         const payload = {
           items,
           targetProviders: Array.isArray(args.targetProviders) && args.targetProviders.length
             ? args.targetProviders
             : ['quark'],
           coldBackupGoogle: Boolean(args.coldBackupGoogle),
+          async: shouldAsync,
         }
         if (typeof args.attachBrandKit === 'boolean') payload.attachBrandKit = args.attachBrandKit
+        if (typeof args.saveToLibrary === 'boolean') payload.saveToLibrary = args.saveToLibrary
+        if (typeof args.cleanAds === 'boolean') payload.cleanAds = args.cleanAds
         const res = await apiCall('/api/discover/relay', 'POST', payload)
-        return asToolResult(`已提交 ${items.length} 条资源云端直转存换链任务（零占用本地硬盘）。`, res)
+        const taskId = res?.task?.id || res?.taskId || ''
+        const structured = res && typeof res === 'object' && taskId && !res.taskId
+          ? { ...res, taskId }
+          : res
+        const summary = shouldAsync && taskId
+          ? `已加入异步转存换链队列（共 ${items.length} 条，taskId: ${taskId}），可通过 list_tasks 跟踪进度。`
+          : `已提交 ${items.length} 条资源云端直转存换链任务（零占用本地硬盘）。`
+        return asToolResult(summary, structured)
       },
     },
     {

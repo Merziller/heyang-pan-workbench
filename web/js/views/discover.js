@@ -8,6 +8,7 @@ import { CATEGORIES, FILTER_PANS, PANS, BRIDGE_MODES, catInfo, normResult, apiPa
 import { openSourcesModal } from '../sources.js';
 import { getBrandKitSummary } from '../brand-kit.js';
 import { openShareInspectorModal, summarizeSelectedFiles, LARGE_SHARE_BYTES } from '../share-inspector.js';
+import { parseExternalLinksInput } from '../external-import.js';
 
 const QUICK_TEST_QUERIES = [
   'Python 自动化课件',
@@ -470,6 +471,7 @@ export default {
           <p class="view-desc">多源并发聚合检索并实时回显分享体积与超大提醒；支持展开分享目录树精准只选目标文件，同盘 0 流量秒转，异构网盘优先跨盘秒传与零落盘纯内存流式直传。</p>
         </div>
         <div class="view-actions">
+          <button type="button" class="btn secondary" data-act="import-external" title="批量粘贴或读取 JSON / CSV / TXT 外部网盘链，自动区分 6 核心盘与扩展盘，一键测活并转存换链入库">${icon('importIco', 'sm')}批量导入外部网盘链</button>
           <button class="btn" data-act="sources">${icon('globe', 'sm')}聚合源管理 <span class="badge plain accent" data-src-count>—</span></button>
         </div>
       </div>
@@ -1542,12 +1544,483 @@ export default {
       });
     }
 
+    /** 批量导入外部网盘链（支持 JSON/CSV/TXT → 自动识别 6 核心盘 vs 7+ 扩展盘 → 批量测活 → 勾选存活核心盘一键异步转存换链入库） */
+    function openExternalImportModal() {
+      const { ready, effectiveCold } = syncReadyTargets();
+      let fmt = 'auto';
+      let filterTab = 'all';
+      let parsedItems = [];
+      let detectedFormat = '';
+      let manifestSchema = '';
+      let dedupedCount = 0;
+      let parseError = '';
+      const selectedIds = new Set();
+      let localTargets = [...mem.targets];
+      if (!localTargets.length && ready.relayGroups.length) {
+        const roomy = ready.relayGroups.filter((g) => !g.lowSpace);
+        localTargets = (roomy.length ? roomy : ready.relayGroups).slice(0, 2).map((g) => g.id);
+      }
+      let localCold = effectiveCold;
+      let localAccMap = { ...mem.targetAccountIds };
+      const bk = getBrandKitSummary(state.brandKit);
+      let localAttachBk = mem.attachBrandKitOverride !== null ? mem.attachBrandKitOverride : bk.relayDefault;
+
+      openModal({
+        title: '批量导入外部网盘链 · 测活与一键换链',
+        icon: 'importIco',
+        wide: true,
+        body: `
+          <div class="stack" style="gap:12px">
+            <div class="notice">
+              ${icon('importIco')}
+              <div>支持粘贴或导入 <b>JSON</b>（兼容 <code>intel-bureau-netdisk-manifest/v1</code> 与通用数组）、<b>CSV</b> 或 <b>TXT 混排文本</b>；自动区分 <b>6 核心盘（可转存换链）</b> 与 <b>7 扩展盘（仅免登测活）</b>，严保 Base62 大小写与移动云盘 <code>#/</code> 路由。</div>
+            </div>
+            <div class="ext-import-bar">
+              <div class="seg" data-ext-fmt role="tablist" aria-label="导入格式">
+                <button type="button" role="tab" data-f="auto" aria-pressed="true">自动识别</button>
+                <button type="button" role="tab" data-f="json" aria-pressed="false">JSON</button>
+                <button type="button" role="tab" data-f="csv" aria-pressed="false">CSV</button>
+                <button type="button" role="tab" data-f="text" aria-pressed="false">TXT 混排</button>
+              </div>
+              <div class="row" style="gap:6px">
+                <input type="file" accept=".json,.csv,.txt,.md" data-ext-file hidden />
+                <button type="button" class="btn sm ghost" data-ext-pick-file>${icon('folder', 'sm')}从文件读取</button>
+                <button type="button" class="btn sm secondary" data-ext-parse>${icon('search', 'sm')}解析链接列表</button>
+                <button type="button" class="btn sm ghost" data-ext-clear>清空</button>
+              </div>
+            </div>
+            <textarea class="textarea mono" rows="5" data-ext-input placeholder="粘贴 JSON（intel-bureau-netdisk-manifest/v1 或数组）/ CSV / TXT 混排文本，例如：&#10;Python 自动化课件&#10;https://pan.quark.cn/s/AbCdEf12 提取码：8899&#10;https://www.123592.com/s/XyZ987-ab"></textarea>
+            <div data-ext-stage></div>
+          </div>`,
+        foot: `
+          <div class="ext-import-foot-meta" data-ext-foot-meta>粘贴内容并点击「解析链接列表」开始</div>
+          <button type="button" class="btn ghost" data-close>取消</button>
+          <button type="button" class="btn secondary" data-ext-check disabled>${icon('activity', 'sm')}一键批量测活</button>
+          <button type="button" class="btn primary" data-ext-relay disabled>${icon('route', 'sm')}一键转存换链入库</button>`,
+        onMount: (m, close) => {
+          const inputEl = m.querySelector('[data-ext-input]');
+          const fileEl = m.querySelector('[data-ext-file]');
+          const stageEl = m.querySelector('[data-ext-stage]');
+          const footMetaEl = m.querySelector('[data-ext-foot-meta]');
+          const checkBtn = m.querySelector('[data-ext-check]');
+          const relayBtn = m.querySelector('[data-ext-relay]');
+
+          const isAliveStatus = (st) => {
+            const cls = linkStatus(st).cls;
+            return cls === 'ok' || String(st || '').toLowerCase() === 'needs_pwd';
+          };
+
+          const getSelectedCoreItems = () => parsedItems.filter((it) => it.isCore && selectedIds.has(it.id));
+
+          const renderStage = () => {
+            const coreItems = parsedItems.filter((it) => it.isCore);
+            const extItems = parsedItems.filter((it) => !it.isCore);
+            const aliveItems = parsedItems.filter((it) => isAliveStatus(it.status));
+            const aliveCoreItems = coreItems.filter((it) => isAliveStatus(it.status));
+            const deadItems = parsedItems.filter((it) => linkStatus(it.status).cls === 'danger');
+            const selectedCore = getSelectedCoreItems();
+            const plan = analyzeDualTrack(selectedCore, localTargets, Boolean(ready.googleGroup && localCold));
+
+            if (checkBtn) checkBtn.disabled = parsedItems.length === 0;
+            if (relayBtn) {
+              relayBtn.disabled = selectedCore.length === 0 || !plan.valid;
+              relayBtn.innerHTML = `${icon('route', 'sm')}${selectedCore.length ? `一键转存换链入库 (${selectedCore.length} 条)` : '一键转存换链入库'}`;
+            }
+
+            if (footMetaEl) {
+              if (!parsedItems.length) {
+                footMetaEl.textContent = parseError || '粘贴内容并点击「解析链接列表」开始';
+              } else {
+                const segs = [`已选核心盘 ${selectedCore.length}/${coreItems.length} 条`];
+                if (extItems.length) segs.push(`扩展盘仅测活 ${extItems.length} 条`);
+                if (aliveCoreItems.length) segs.push(`存活核心盘 ${aliveCoreItems.length} 条`);
+                footMetaEl.textContent = segs.join(' · ');
+              }
+            }
+
+            if (parseError && !parsedItems.length) {
+              stageEl.innerHTML = `<div class="notice warn">${icon('alert')}<div>${esc(parseError)}</div></div>`;
+              return;
+            }
+            if (!parsedItems.length) {
+              stageEl.innerHTML = '';
+              return;
+            }
+
+            const visible = parsedItems.filter((it) => {
+              if (filterTab === 'core') return it.isCore;
+              if (filterTab === 'extended') return !it.isCore;
+              if (filterTab === 'alive') return isAliveStatus(it.status);
+              return true;
+            });
+
+            const fmtTag = manifestSchema ? manifestSchema : (detectedFormat ? detectedFormat.toUpperCase() : 'AUTO');
+
+            stageEl.innerHTML = `
+              <div class="stack" style="gap:10px">
+                <div class="ext-import-bar">
+                  <div class="ext-import-stats">
+                    <span class="badge accent plain">${icon('layers', 'sm')}共解析 ${parsedItems.length} 条 · ${esc(fmtTag)}</span>
+                    <span class="badge ok plain">6 核心盘可转存 ${coreItems.length}</span>
+                    <span class="badge muted plain">扩展盘仅测活 ${extItems.length}</span>
+                    ${aliveItems.length ? `<span class="badge ok plain">存活 ${aliveItems.length}</span>` : ''}
+                    ${deadItems.length ? `<span class="badge danger plain">失效 ${deadItems.length}</span>` : ''}
+                    ${dedupedCount > 0 ? `<span class="badge muted plain">已去重 ${dedupedCount}</span>` : ''}
+                  </div>
+                  <div class="row" style="gap:6px;flex-wrap:wrap">
+                    <div class="seg" data-ext-filter role="tablist" aria-label="列表筛选">
+                      <button type="button" role="tab" data-flt="all" aria-pressed="${filterTab === 'all'}">全部 (${parsedItems.length})</button>
+                      <button type="button" role="tab" data-flt="core" aria-pressed="${filterTab === 'core'}">核心盘 (${coreItems.length})</button>
+                      <button type="button" role="tab" data-flt="extended" aria-pressed="${filterTab === 'extended'}">扩展盘 (${extItems.length})</button>
+                      <button type="button" role="tab" data-flt="alive" aria-pressed="${filterTab === 'alive'}">存活 (${aliveItems.length})</button>
+                    </div>
+                  </div>
+                </div>
+
+                <div class="ext-import-bar">
+                  <div class="row" style="gap:6px;flex-wrap:wrap">
+                    <button type="button" class="btn xs secondary" data-ext-sel-alive ${aliveCoreItems.length ? '' : 'disabled'}>${icon('okCircle', 'sm')}勾选存活核心盘 (${aliveCoreItems.length})</button>
+                    <button type="button" class="btn xs ghost" data-ext-sel-core ${coreItems.length ? '' : 'disabled'}>全选核心盘</button>
+                    <button type="button" class="btn xs ghost" data-ext-sel-none ${selectedIds.size ? '' : 'disabled'}>清空勾选</button>
+                  </div>
+                  ${extItems.length ? `<button type="button" class="btn xs ghost" data-ext-save-extended title="将扩展盘链接直接去重归集到 03 资料库（仅存档测活，不走号池转存）">${icon('library', 'sm')}归集扩展盘到资料库 (${extItems.length})</button>` : ''}
+                </div>
+
+                <div class="list ext-import-list">
+                  ${visible.length ? visible.map((it) => {
+                    const checked = it.isCore && selectedIds.has(it.id);
+                    const href = safeHttpUrl(it.url);
+                    const isDead = linkStatus(it.status).cls === 'danger';
+                    const sizeStr = it.sizeText || (it.sizeBytes > 0 ? fmtBytes(it.sizeBytes) : '');
+                    const tagsPreview = (it.tags || []).slice(0, 3);
+                    return `
+                      <div class="list-row ${checked ? 'selected' : ''} ${it.isCore ? '' : 'is-extended'} ${isDead ? 'is-dead' : ''}" data-ext-id="${esc(it.id)}">
+                        <div class="row nowrap" style="gap:8px">
+                          ${it.isCore
+                            ? checkbox({ checked, attrs: `data-ext-pick="${esc(it.id)}"`, label: `选择转存 ${it.title}` })
+                            : `<span class="badge muted plain" title="扩展网盘仅支持免登录测活与资料库归集，不支持号池转存换链">${icon('activity', 'sm')}</span>`}
+                        </div>
+                        <div style="min-width:0;flex:1">
+                          <div class="row" style="gap:6px;flex-wrap:wrap">
+                            <span class="row-title" title="${esc(it.title)}">${esc(it.title)}</span>
+                            ${it.isCore
+                              ? '<span class="badge ok plain">核心盘 · 可转存换链</span>'
+                              : '<span class="badge muted plain">扩展盘 · 仅测活</span>'}
+                            ${sizeStr ? `<span class="badge plain muted mono">${esc(sizeStr)}</span>` : ''}
+                            ${tagsPreview.map((tg) => `<span class="badge plain accent">${esc(tg)}</span>`).join('')}
+                          </div>
+                          <div class="row-meta">
+                            ${panTag(it.provider)}
+                            ${it.passcode ? `<span class="mono">提取码 ${esc(it.passcode)}</span>` : ''}
+                            ${it.source ? `<span>来源 ${esc(it.source)}</span>` : ''}
+                            ${href ? `<span class="mono ellipsis" style="max-width:260px" title="${esc(href)}">${esc(href.replace(/^https?:\/\//i, ''))}</span>` : ''}
+                          </div>
+                        </div>
+                        <div class="row-side">
+                          ${statusBadge(it.status)}
+                          <button type="button" class="icon-btn sm bare" data-ext-copy="${esc(it.id)}" title="复制链接" aria-label="复制链接">${icon('copy', 'sm')}</button>
+                          ${href ? `<a class="icon-btn sm bare" href="${esc(href)}" target="_blank" rel="noopener noreferrer" title="打开分享页" aria-label="打开分享页">${icon('link', 'sm')}</a>` : ''}
+                          <button type="button" class="icon-btn sm bare" data-ext-rm="${esc(it.id)}" title="移除该条" aria-label="移除该条">${icon('close', 'sm')}</button>
+                        </div>
+                      </div>`;
+                  }).join('') : `<div style="padding:20px;text-align:center" class="small muted">当前筛选条件下暂无链接</div>`}
+                </div>
+
+                ${coreItems.length ? `
+                  <div class="stack" style="gap:8px;padding-top:4px;border-top:1px solid var(--line)">
+                    <div class="row between">
+                      <div class="section-label" style="margin:0">${icon('route', 'sm')}转存换链目标号池（提交时启用 async 队列 + 自动入库 + 广告清洗）</div>
+                      ${ready.unconfiguredCount > 0 ? `<button type="button" class="btn xs ghost" data-ext-go-pool>${icon('plus', 'sm')}前往号池添加网盘</button>` : ''}
+                    </div>
+                    ${readyTargetPicker(ready.relayGroups, { name: 'ext-relay-target', checked: localTargets, emptyActionAct: 'ext-go-pool', compact: true })}
+                    ${ready.googleGroup ? `
+                      <label class="target target-ready${ready.googleGroup.lowSpace ? ' is-low-space' : ''}" style="--pan-c:${ready.googleGroup.pan.color}">
+                        <input type="checkbox" data-ext-cold ${localCold ? 'checked' : ''}/><span class="pan-dot">${icon('snow', 'sm')}</span>
+                        <span class="target-meta"><span class="target-name">顺手冷备 Google Drive</span><span class="target-sub mono">${esc(ready.googleGroup.subText)}</span></span>
+                        ${icon('check', 'tick')}
+                      </label>` : ''}
+                    <div data-ext-schedule>${accountScheduleHtml(ready.allGroups, [...localTargets, ...(ready.googleGroup && localCold ? ['google'] : [])], localAccMap, { attrName: 'data-ext-acc' })}</div>
+                    ${ready.totalReadyPans > 0 ? `
+                      <label class="target" title="生成公开分享链前自动附带已启用的群二维码 / 海报 / 说明卡">
+                        <input type="checkbox" data-ext-brand-kit ${localAttachBk ? 'checked' : ''}/><span class="pan-dot" style="--pan-c:var(--accent)">${icon('paperclip', 'sm')}</span><span>附带品牌配套件${bk.enabledAssetsCount ? ` · 已配 ${bk.enabledAssetsCount} 件` : ''}</span>${icon('check', 'tick')}
+                      </label>` : ''}
+                    ${ready.totalReadyPans > 0 && selectedCore.length ? dualTrackHtml(plan, state.bridgeSettings) : ''}
+                  </div>` : ''}
+              </div>`;
+          };
+
+          const runParse = () => {
+            const raw = inputEl.value.trim();
+            if (!raw) {
+              parsedItems = [];
+              selectedIds.clear();
+              parseError = '请先粘贴内容或从本地文件读取';
+              renderStage();
+              return;
+            }
+            const res = parseExternalLinksInput(raw, fmt);
+            detectedFormat = res.detectedFormat || '';
+            manifestSchema = res.manifestSchema || '';
+            dedupedCount = Number(res.dedupedCount || 0);
+            parsedItems = Array.isArray(res.items) ? res.items : [];
+            parseError = res.ok ? '' : (res.error || '未能识别到有效网盘链接');
+            selectedIds.clear();
+            for (const it of parsedItems) {
+              if (it.isCore) selectedIds.add(it.id);
+            }
+            filterTab = 'all';
+            renderStage();
+            if (res.ok) {
+              toast('链接解析完成', `共 ${parsedItems.length} 条（6 核心盘 ${res.coreCount} 条 · 扩展盘仅测活 ${res.extendedCount} 条）`, 'ok', 2800);
+            }
+          };
+
+          m.querySelector('[data-ext-fmt]').addEventListener('click', (e) => {
+            const b = e.target.closest('[data-f]');
+            if (!b) return;
+            fmt = b.dataset.f;
+            m.querySelectorAll('[data-ext-fmt] [data-f]').forEach((x) => x.setAttribute('aria-pressed', String(x === b)));
+            if (inputEl.value.trim()) runParse();
+          });
+
+          m.querySelector('[data-ext-pick-file]').addEventListener('click', () => fileEl.click());
+          fileEl.addEventListener('change', async () => {
+            const f = fileEl.files && fileEl.files[0];
+            if (!f) return;
+            inputEl.value = await f.text();
+            runParse();
+          });
+          m.querySelector('[data-ext-parse]').addEventListener('click', runParse);
+          m.querySelector('[data-ext-clear]').addEventListener('click', () => {
+            inputEl.value = '';
+            fileEl.value = '';
+            parsedItems = [];
+            selectedIds.clear();
+            parseError = '';
+            detectedFormat = '';
+            manifestSchema = '';
+            dedupedCount = 0;
+            renderStage();
+          });
+
+          stageEl.addEventListener('click', async (e) => {
+            const fltBtn = e.target.closest('[data-flt]');
+            if (fltBtn) {
+              filterTab = fltBtn.dataset.flt;
+              renderStage();
+              return;
+            }
+            if (e.target.closest('[data-ext-sel-alive]')) {
+              selectedIds.clear();
+              parsedItems.filter((it) => it.isCore && isAliveStatus(it.status)).forEach((it) => selectedIds.add(it.id));
+              renderStage();
+              return;
+            }
+            if (e.target.closest('[data-ext-sel-core]')) {
+              selectedIds.clear();
+              parsedItems.filter((it) => it.isCore && linkStatus(it.status).cls !== 'danger').forEach((it) => selectedIds.add(it.id));
+              renderStage();
+              return;
+            }
+            if (e.target.closest('[data-ext-sel-none]')) {
+              selectedIds.clear();
+              renderStage();
+              return;
+            }
+            if (e.target.closest('[data-ext-go-pool], [data-act="ext-go-pool"]')) {
+              close();
+              ctx.navigate('pool', { section: 'pool-accounts-section' });
+              return;
+            }
+            const saveExtBtn = e.target.closest('[data-ext-save-extended]');
+            if (saveExtBtn) {
+              const extList = parsedItems.filter((it) => !it.isCore && linkStatus(it.status).cls !== 'danger');
+              if (!extList.length) {
+                toast('暂无可归集的非失效扩展盘链接', '', 'warn', 2400);
+                return;
+              }
+              await busy(saveExtBtn, async () => {
+                try {
+                  const impRes = await post('/library/import', {
+                    items: extList.map((it) => ({
+                      title: it.title,
+                      category: it.category || '',
+                      tags: it.tags || [],
+                      aliases: it.aliases || [],
+                      summary: it.summary || '',
+                      meta: it.meta || {},
+                      links: [{ shareUrl: it.url, passcode: it.passcode, provider: it.apiProvider, status: it.status }],
+                    })),
+                  }, { timeout: 60000 });
+                  toast(
+                    '扩展盘归集入库完成',
+                    `新增 ${impRes.added ?? impRes.importedCount ?? 0} 条 · 合并 ${impRes.merged ?? impRes.mergedCount ?? 0} 条 · 跳过 ${impRes.skipped ?? 0} 条`,
+                    'ok',
+                    3800
+                  );
+                } catch (err) {
+                  toastError(err, '扩展盘归集失败');
+                }
+              });
+              return;
+            }
+            const copyBtn = e.target.closest('[data-ext-copy]');
+            if (copyBtn) {
+              const it = parsedItems.find((x) => x.id === copyBtn.dataset.extCopy);
+              if (it) {
+                await copyText(it.passcode ? `${it.title}\n${it.url}\n提取码：${it.passcode}` : `${it.title}\n${it.url}`);
+                toast('已复制链接', panInfo(it.provider).name, 'ok', 1600);
+              }
+              return;
+            }
+            const rmBtn = e.target.closest('[data-ext-rm]');
+            if (rmBtn) {
+              const id = rmBtn.dataset.extRm;
+              parsedItems = parsedItems.filter((x) => x.id !== id);
+              selectedIds.delete(id);
+              renderStage();
+            }
+          });
+
+          stageEl.addEventListener('change', (e) => {
+            const t = e.target;
+            if (t.matches('[data-ext-pick]')) {
+              const id = t.dataset.extPick;
+              t.checked ? selectedIds.add(id) : selectedIds.delete(id);
+              renderStage();
+            } else if (t.name === 'ext-relay-target') {
+              localTargets = readChecks(stageEl, 'ext-relay-target');
+              renderStage();
+            } else if (t.matches('[data-ext-cold]')) {
+              localCold = Boolean(ready.googleGroup && t.checked);
+              renderStage();
+            } else if (t.matches('[data-ext-acc]')) {
+              localAccMap[t.dataset.extAcc] = t.value;
+            } else if (t.matches('[data-ext-brand-kit]')) {
+              localAttachBk = t.checked;
+            }
+          });
+
+          checkBtn.addEventListener('click', () => busy(checkBtn, async () => {
+            if (!parsedItems.length) return;
+            parsedItems.forEach((it) => { it.status = 'checking'; });
+            renderStage();
+            ctx.pulse({ kind: 'check', strength: 3 });
+            try {
+              const res = await post('/discover/check-links', {
+                links: parsedItems.map((it) => ({ url: it.url, shareUrl: it.url, passcode: it.passcode })),
+                concurrency: 5,
+              }, { timeout: 180000 });
+              const list = asList(res, 'results', 'items', 'checks');
+              let aliveCount = 0;
+              let aliveCoreCount = 0;
+              let deadCount = 0;
+              parsedItems.forEach((it, idx) => {
+                const hit = list[idx] || list.find((x) => (x.url || x.shareUrl) === it.url);
+                if (hit) {
+                  it.status = pick(hit, 'status', 'checkStatus') ?? (hit.alive === true ? 'alive' : hit.alive === false ? 'dead' : 'unknown');
+                  const sb = Number(pick(hit, 'sizeBytes', 'bytes') ?? 0);
+                  if (Number.isFinite(sb) && sb > 0) it.sizeBytes = sb;
+                  const st = sanitizeText(pick(hit, 'sizeText', 'size_text') || '', 40);
+                  if (st) it.sizeText = st;
+                  else if (it.sizeBytes > 0) it.sizeText = fmtBytes(it.sizeBytes);
+                  const fc = Number(pick(hit, 'fileCount', 'rootItemsCount') ?? 0);
+                  if (Number.isFinite(fc) && fc > 0) it.fileCount = fc;
+                  const dt = pick(hit, 'updatedAt', 'publishedAt');
+                  if (dt) it.updatedAt = sanitizeText(String(dt), 48);
+                } else {
+                  it.status = 'unknown';
+                }
+                if (isAliveStatus(it.status)) {
+                  aliveCount += 1;
+                  if (it.isCore) aliveCoreCount += 1;
+                } else if (linkStatus(it.status).cls === 'danger') {
+                  deadCount += 1;
+                }
+              });
+              // 测活完成后智能自动勾选所有存活核心盘，自动剔除死链
+              selectedIds.clear();
+              parsedItems.filter((it) => it.isCore && isAliveStatus(it.status)).forEach((it) => selectedIds.add(it.id));
+              renderStage();
+              toast(
+                '批量测活完成',
+                `共 ${parsedItems.length} 条：存活 ${aliveCount} 条（已自动勾选 ${aliveCoreCount} 条存活核心盘），失效 ${deadCount} 条`,
+                deadCount > 0 && aliveCount === 0 ? 'warn' : 'ok',
+                4200
+              );
+            } catch (err) {
+              parsedItems.forEach((it) => { if (it.status === 'checking') it.status = 'error'; });
+              renderStage();
+              toastError(err, '批量测活失败');
+            }
+          }));
+
+          relayBtn.addEventListener('click', () => busy(relayBtn, async () => {
+            const picked = getSelectedCoreItems().filter((it) => linkStatus(it.status).cls !== 'danger');
+            if (!picked.length) {
+              toast('请至少勾选 1 条非失效的核心 6 盘链接', '扩展盘仅支持免登录测活，不能直接走号池转存换链', 'warn', 3400);
+              return;
+            }
+            const plan = analyzeDualTrack(picked, localTargets, Boolean(ready.googleGroup && localCold));
+            if (!plan.valid) {
+              toast('请先勾选至少 1 个在线目标号池网盘', '', 'warn');
+              return;
+            }
+            mem.targets = [...localTargets];
+            mem.targetsTouched = true;
+            mem.cold = localCold;
+            mem.targetAccountIds = { ...localAccMap };
+            const targetProviders = localTargets.map(apiPanId);
+            const effectiveTargets = [...targetProviders, ...(ready.googleGroup && localCold ? ['google_drive'] : [])];
+            const selAll = [...localTargets, ...(ready.googleGroup && localCold ? ['google'] : [])];
+            const targetAccountIds = buildTargetAccountIds(selAll, localAccMap, ready.allGroups);
+            const reqBody = {
+              items: picked.map((it) => ({
+                title: it.title,
+                shareUrl: it.url,
+                passcode: it.passcode,
+                provider: it.apiProvider || apiPanId(it.provider),
+                category: it.category || '',
+                tags: it.tags || [],
+                aliases: it.aliases || [],
+                summary: it.summary || '',
+                meta: it.meta || {},
+              })),
+              targetProviders,
+              targets: effectiveTargets,
+              coldBackupGoogle: Boolean(ready.googleGroup && localCold),
+              coldBackup: Boolean(ready.googleGroup && localCold),
+              crossDiskBridge: true,
+              attachBrandKit: Boolean(localAttachBk),
+              saveToLibrary: true,
+              cleanAds: true,
+              async: true,
+            };
+            if (targetAccountIds && Object.keys(targetAccountIds).length) {
+              reqBody.targetAccountIds = targetAccountIds;
+            }
+            try {
+              const res = await post('/discover/relay', reqBody, { timeout: 60000, allowFail: true });
+              close();
+              showRelayResult(res, picked, plan);
+              ctx.refreshTasks();
+            } catch (err) {
+              toastError(err, '提交批量转存换链失败');
+            }
+          }));
+
+          renderStage();
+        },
+      });
+    }
+
     /* ---------- 事件 ---------- */
     el.querySelector('[data-form="search"]').addEventListener('submit', (e) => { e.preventDefault(); doSearch(); });
     el.querySelector('[data-auto-check]').addEventListener('change', (e) => { mem.autoCheck = e.target.checked; });
     el.querySelector('[data-prioritize-lib]').addEventListener('change', (e) => { mem.prioritizeLibrary = e.target.checked; });
 
     const off = delegate(el, {
+      'import-external': openExternalImportModal,
       sources: () => openSourcesModal({ onChange: loadSources }),
       'go-pool': () => ctx.navigate('pool'),
       'go-demo': () => ctx.navigate('settings', { drawer: 'engine', toastTitle: '已打开演示数据与引擎设置' }),

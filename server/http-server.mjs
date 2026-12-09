@@ -20,7 +20,12 @@ import { fileURLToPath } from 'node:url';
 
 import { PanDatabase, nowIso } from './db/database.mjs';
 import { CredentialVault, buildCredentialHint } from './cloud/vault.mjs';
-import { batchProbeShareLinks, inspectShareContents } from './cloud/link-checker.mjs';
+import {
+  batchProbeShareLinks,
+  canonicalizeShareUrl,
+  detectNetdiskProvider,
+  inspectShareContents,
+} from './cloud/link-checker.mjs';
 import { detectRcloneBinary, GoogleOAuthManager, GoogleRcloneAuthManager } from './cloud/google-drive.mjs';
 import { BrowserLoginManager } from './cloud/browser-login.mjs';
 import { CloudFileManager } from './cloud/file-manager.mjs';
@@ -1062,26 +1067,80 @@ export function createPanWorkbenchRuntime(options = {}) {
     });
 
     if (res.ok && payload.saveToLibrary !== false) {
+      const normalizeTextList = (val) => {
+        if (Array.isArray(val)) return [...new Set(val.map((x) => String(x || '').trim()).filter(Boolean))];
+        if (typeof val === 'string' && val.trim()) {
+          return [...new Set(val.split(/[,，;\n]+/).map((x) => x.trim()).filter(Boolean))];
+        }
+        return [];
+      };
+      const incomingTags = normalizeTextList(it.tags ?? payload.tags);
+      const incomingAliases = normalizeTextList(it.aliases ?? payload.aliases);
+      const incomingSummary = String(it.summary ?? payload.summary ?? '').trim();
+      const mergedMeta = {
+        ...(payload.meta && typeof payload.meta === 'object' && !Array.isArray(payload.meta) ? payload.meta : {}),
+        ...(it.meta && typeof it.meta === 'object' && !Array.isArray(it.meta) ? it.meta : {}),
+      };
+      const canonicalSrcUrl = shareUrl ? canonicalizeShareUrl(shareUrl) : '';
+      const srcProvider = String(
+        it.sourceProvider || it.provider || payload.provider || (shareUrl ? detectNetdiskProvider(shareUrl) : '') || ''
+      ).trim().toLowerCase();
+      const srcLabel = String(it.source || payload.source || it.sourceName || payload.sourceName || '').trim();
+      const srcId = String(it.sourceId || payload.sourceId || '').trim();
+      if (canonicalSrcUrl && !mergedMeta.sourceShareUrl) mergedMeta.sourceShareUrl = canonicalSrcUrl;
+      if (srcProvider && srcProvider !== 'unknown' && !mergedMeta.sourceProvider) mergedMeta.sourceProvider = srcProvider;
+      if (srcLabel && !mergedMeta.source) mergedMeta.source = srcLabel;
+      if (srcId && !mergedMeta.sourceId) mergedMeta.sourceId = srcId;
+      if (canonicalSrcUrl) {
+        const prevSrcUrls = Array.isArray(mergedMeta.sourceShareUrls) ? mergedMeta.sourceShareUrls : [];
+        mergedMeta.sourceShareUrls = [
+          ...new Set([...prevSrcUrls.map((u) => canonicalizeShareUrl(u)).filter(Boolean), canonicalSrcUrl]),
+        ];
+      }
+
+      const resultLinks = Array.isArray(res.links) ? res.links : [];
       const mergeTargetId = String(it.mergeIntoLibraryItemId || payload.mergeIntoLibraryItemId || '').trim();
+      const dedupeCandidates = [
+        canonicalSrcUrl,
+        ...resultLinks.map((l) => String(l?.shareUrl || l?.share_url || l?.url || '').trim()),
+      ].filter(Boolean);
+      const resolvedTargetId = mergeTargetId || library.findItemIdByShareUrls(dedupeCandidates) || '';
+
       let item = null;
-      if (mergeTargetId) {
-        item = library.mergeLinksToItem(mergeTargetId, {
-          links: Array.isArray(res.links) ? res.links : [],
+      if (resolvedTargetId) {
+        const merged = library.mergeIntoExistingItem(resolvedTargetId, {
+          tags: incomingTags,
+          aliases: incomingAliases,
+          summary: incomingSummary,
+          meta: mergedMeta,
+          sizeBytes: Number(res.sizeBytes || 0),
+          fileCount: Number(res.fileCount || 0),
           googleBackupStatus: res.googleBackupStatus || 'none',
           googleBackupPath: res.googleBackupPath || '',
+          links: resultLinks,
         });
+        if (merged?.item) {
+          item = merged.item;
+          res.libraryAction = 'merged';
+          eventBus.emit('library.update', { action: 'merged', itemId: item.id, mode: res.mode });
+        }
       }
       if (!item) {
         item = library.createItem({
           title: it.title || payload.title || res.title || '跨盘同步资料',
           category: it.category || payload.category || '',
+          tags: incomingTags,
+          aliases: incomingAliases,
+          summary: incomingSummary,
+          meta: mergedMeta,
           sourceType: res.mode === 'same_disk_relay' ? 'relay' : 'cross_disk_bridge',
           sizeBytes: Number(res.sizeBytes || 0),
           fileCount: Number(res.fileCount || 0),
           googleBackupStatus: res.googleBackupStatus || 'none',
           googleBackupPath: res.googleBackupPath || '',
-          links: Array.isArray(res.links) ? res.links : [],
+          links: resultLinks,
         });
+        res.libraryAction = 'created';
         eventBus.emit('library.update', { action: 'created', itemId: item.id, mode: res.mode });
       }
       res.libraryItem = item;
@@ -2011,6 +2070,12 @@ export function createPanWorkbenchRuntime(options = {}) {
             provider: payload.provider || '',
             title: payload.title || '',
             category: payload.category || '',
+            tags: payload.tags,
+            aliases: payload.aliases,
+            summary: payload.summary,
+            meta: payload.meta,
+            source: payload.source || payload.sourceName || '',
+            sourceId: payload.sourceId || '',
           },
           singlePayload
         );

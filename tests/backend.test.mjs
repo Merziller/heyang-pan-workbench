@@ -28,7 +28,14 @@ import {
   truncateNameByUtf8Bytes,
 } from '../server/cloud/base.mjs';
 import { CredentialVault, maskSecret, redactSensitiveObject } from '../server/cloud/vault.mjs';
-import { detectNetdiskProvider, extractLinksFromText, probeShareLinkMultiDisk } from '../server/cloud/link-checker.mjs';
+import {
+  buildShareDedupeKeys,
+  canonicalizeShareUrl,
+  detectNetdiskProvider,
+  extractLinksFromText,
+  parseShareUrlMultiDisk,
+  probeShareLinkMultiDisk,
+} from '../server/cloud/link-checker.mjs';
 import { PROVIDER_MATRIX } from '../server/cloud/registry.mjs';
 import { QUARK_ALT_CLIENT_DOWNLOAD_UA, QUARK_CLIENT_DOWNLOAD_UA, QuarkPanHttpProvider } from '../server/cloud/quark.mjs';
 import { BAIDU_DLINK_OFFICIAL_UA, BaiduPanHttpProvider, BAIDU_NETDISK_DOWNLOAD_UA } from '../server/cloud/baidu.mjs';
@@ -9535,6 +9542,427 @@ test('48. 自动依赖自举器 bootstrap-deps（随包 bin/ 优先探测 + 环�
       if (v === undefined) delete process.env[k];
       else process.env[k] = v;
     }
+    try {
+      fs.rmSync(tmp, { recursive: true, force: true, maxRetries: 8, retryDelay: 50 });
+    } catch {}
+  }
+});
+
+test('49. M3 五处协同补强：扩展网盘域名识别 + 转存元数据透传与去重合并 + 资料库全局去重与CSV防误退 + 01外部导入解析 + MCP check_links/relay_to_pool 契约修复', async () => {
+  // === 1. 扩展网盘域名与子域识别 + Base62 大小写敏感 + 移动 #/ 路由保留 ===
+  assert.equal(detectNetdiskProvider('https://yun.baidu.com/s/1AbCdEf12?pwd=xy89'), 'baidu');
+  assert.equal(detectNetdiskProvider('https://pan.baidu.com/share/link?shareid=123456&uk=987654'), 'baidu');
+  assert.equal(detectNetdiskProvider('https://pan.baidu.com/share/link?surl=XyZ987Ab&pwd=ab12'), 'baidu');
+  assert.equal(detectNetdiskProvider('https://fast.uc.cn/s/UcAbCd1234?pwd=u123'), 'uc');
+  assert.equal(detectNetdiskProvider('https://fast.uc.cn/t/shortdemo'), 'uc');
+  assert.equal(detectNetdiskProvider('https://v2.mshare.123pan.cn/s/AbC-1234'), '123pan');
+  assert.equal(detectNetdiskProvider('https://www.123592.com/s/XyZ-5678'), '123pan');
+  assert.equal(detectNetdiskProvider('https://www.ilanzou.com/s/LzAbCd12'), 'lanzou');
+  assert.equal(detectNetdiskProvider('https://www.feijipan.com/s/FjAbCd12'), 'feijipan');
+
+  const parsedYunBaidu = parseShareUrlMultiDisk('https://yun.baidu.com/s/1AbCdEf12?pwd=xy89');
+  assert.equal(parsedYunBaidu.provider, 'baidu');
+  assert.equal(parsedYunBaidu.ok, true);
+  assert.equal(parsedYunBaidu.surl, 'AbCdEf12');
+  assert.equal(parsedYunBaidu.passcode, 'xy89');
+
+  const parsedFastUc = parseShareUrlMultiDisk('https://fast.uc.cn/s/UcAbCd1234?pwd=u123');
+  assert.equal(parsedFastUc.provider, 'uc');
+  assert.equal(parsedFastUc.ok, true);
+  assert.equal(parsedFastUc.pwdId, 'UcAbCd1234');
+  assert.equal(parsedFastUc.passcode, 'u123');
+
+  // 确认 feijipan 已归入扩展测活矩阵，并支持免登测活；fast.uc.cn / pan.baidu.com/share/link 测活不误杀
+  const fjMeta = PROVIDER_MATRIX.find((p) => p.id === 'feijipan');
+  assert.ok(fjMeta, 'PROVIDER_MATRIX 应包含 feijipan 扩展盘定义');
+  assert.equal(fjMeta.group, 'extended_probe');
+  assert.deepEqual(fjMeta.capabilities, ['link_check_only']);
+
+  const fjProbe = await probeShareLinkMultiDisk('https://www.feijipan.com/s/FjAbCd12', {
+    httpClient: async () => mockJsonRes('<html><title>小飞机分享文件</title></html>', 200),
+  });
+  assert.equal(fjProbe.provider, 'feijipan');
+  assert.equal(fjProbe.status, 'alive');
+
+  const ucFastProbe = await probeShareLinkMultiDisk('https://fast.uc.cn/s/UcAbCd1234', {
+    httpClient: async () => mockJsonRes({ code: 0, data: { stoken: 'uc_tok_ok', title: 'UC快链测试' } }, 200),
+  });
+  assert.equal(ucFastProbe.provider, 'uc');
+  assert.equal(ucFastProbe.status, 'alive');
+
+  const ucFastShortProbe = await probeShareLinkMultiDisk('https://fast.uc.cn/t/shortdemo', {
+    httpClient: async () => mockJsonRes('<html><title>UC分享</title></html>', 200),
+  });
+  assert.equal(ucFastShortProbe.provider, 'uc');
+  assert.equal(ucFastShortProbe.status, 'alive');
+
+  const bdLinkProbe = await probeShareLinkMultiDisk('https://pan.baidu.com/share/link?shareid=123456&uk=987654', {
+    httpClient: async () => mockJsonRes('<html><title>百度网盘分享</title></html>', 200),
+  });
+  assert.equal(bdLinkProbe.provider, 'baidu');
+  assert.equal(bdLinkProbe.status, 'alive');
+
+  // 规范化 URL：仅小写 scheme/host，严保 Base62 大小写 + 移动 #/ 路由
+  assert.equal(
+    canonicalizeShareUrl('https://PAN.QUARK.CN/s/AbCdEf12/?pwd=1234#提取码:1234'),
+    'https://pan.quark.cn/s/AbCdEf12?pwd=1234'
+  );
+  assert.equal(
+    canonicalizeShareUrl('https://YUN.139.COM/shareweb/#/w/i/2i5AbCdE#密码:8899'),
+    'https://yun.139.com/shareweb/#/w/i/2i5AbCdE'
+  );
+  const keysUpper = new Set(buildShareDedupeKeys('https://pan.quark.cn/s/AbCdEf12'));
+  const keysLower = new Set(buildShareDedupeKeys('https://pan.quark.cn/s/abcdef12'));
+  assert.equal([...keysUpper].some((k) => keysLower.has(k)), false, 'Base62 大小写不同严禁误判重复');
+  const keysYunBd = new Set(buildShareDedupeKeys('https://yun.baidu.com/s/1AbCdEf12?pwd=xy89'));
+  const keysInitBd = new Set(buildShareDedupeKeys('https://pan.baidu.com/share/init?surl=AbCdEf12'));
+  assert.equal([...keysYunBd].some((k) => keysInitBd.has(k)), true, '同百度分享码应生成一致去重键');
+
+  // === 2 & 3 & 5. 启动隔离服务，端到端校验转存去重合并、资料库批量去重与 CSV 修复、MCP 工具修复 ===
+  const tmp = makeTempDir('heyang-t49-m3-');
+  const prevPanPort = process.env.PAN_PORT;
+  const prevPanHost = process.env.PAN_HOST;
+  const prevPanToken = process.env.PAN_ACCESS_TOKEN;
+  const probeCalls = [];
+  let quarkShareSeq = 0;
+  let baiduShareSeq = 0;
+
+  const mockHttpClient = async (reqUrl, opts = {}) => {
+    const u = String(reqUrl || '');
+    probeCalls.push({ url: u, method: opts.method || 'GET', body: opts.body || '' });
+    if (u.includes('drive-pc.quark.cn/1/clouddrive/share/sharepage/token')) {
+      return mockJsonRes({ code: 0, data: { stoken: 'qk_stoken_49', title: 'M3测活资源' } }, 200);
+    }
+    if (u.includes('drive-pc.quark.cn/1/clouddrive/share/sharepage/detail')) {
+      return mockJsonRes({ code: 0, data: { share: { status: 1, title: 'M3测活资源', size: 1024 * 1024 }, list: [{ fid: 'f1', file_name: 'demo.pdf', size: 1024 * 1024 }] } }, 200);
+    }
+    if (u.includes('pan.baidu.com/share/list')) {
+      return mockJsonRes({ errno: 0, title: 'M3百度测活资源', list: [{ server_filename: 'doc.zip', size: 2048 }] }, 200);
+    }
+    return mockJsonRes('<html><title>OK</title></html>', 200);
+  };
+
+  const srv = createPanWorkbenchServer({
+    host: '127.0.0.1',
+    port: 0,
+    dataDir: tmp,
+    seedOfficialSource: false,
+    httpClient: mockHttpClient,
+    providerFactory: ({ account }) => {
+      if (account.provider === 'quark') {
+        return {
+          async checkAuthAndQuota() {
+            return { ok: true, total_capacity: 6e12, use_capacity: 1e12, free_capacity: 5e12 };
+          },
+          async ensureDir({ dirName }) {
+            return { ok: true, fid: `dir_${dirName.replace(/\W+/g, '_')}`, file_name: dirName };
+          },
+          async transferShareUrl({ shareUrl }) {
+            return { ok: true, share_title: '转存测试资料', saved_fids: ['qf_49_1'], source_fids: ['qf_src_49'], shareUrl };
+          },
+          async listSavedFiles() {
+            return {
+              ok: true,
+              files: [{ fid: 'qf_49_1', file_name: 'handbook.pdf', relPath: 'handbook.pdf', size: 512 }],
+              totalBytes: 512,
+            };
+          },
+          async downloadFileToLocal(fid, localPath) {
+            fs.mkdirSync(path.dirname(localPath), { recursive: true });
+            fs.writeFileSync(localPath, 'heyang m3 bridge test payload');
+            return { ok: true, localPath, size: 29 };
+          },
+          async createShareLink({ title }) {
+            quarkShareSeq += 1;
+            return { ok: true, share_url: `https://pan.quark.cn/s/MyRelayQk49_${quarkShareSeq}`, passcode: 'qk49', title };
+          },
+          async deleteFiles({ fids }) {
+            return { ok: true, deleted_fids: fids || [] };
+          },
+        };
+      }
+      if (account.provider === 'baidu') {
+        return {
+          async checkAuthAndQuota() {
+            return { ok: true, total: 5e12, used: 1e12, free: 4e12 };
+          },
+          async uploadLocalFile({ localPath }) {
+            return { ok: true, verified: true, fs_id: 'bd_49_1', fid: 'bd_49_1', file_name: path.basename(localPath), size: 29 };
+          },
+          async createShareLink() {
+            baiduShareSeq += 1;
+            return { ok: true, share_url: `https://pan.baidu.com/s/1MyRelayBd49_${baiduShareSeq}`, passcode: 'bd49' };
+          },
+        };
+      }
+      return null;
+    },
+  });
+
+  try {
+    const { url, port } = await srv.listen(0, '127.0.0.1');
+    srv.runtime.pool.createAccount({ provider: 'quark', name: '夸克M3号', credential: 'demo_quark_cookie=fake_m3' });
+    srv.runtime.pool.createAccount({ provider: 'baidu', name: '百度M3号', credential: 'BDUSS=demo_fake_bduss_m3' });
+
+    // --- 2A. 批量转存透传 tags / aliases / summary / meta（含来源信息） ---
+    const relay1 = await (
+      await fetch(`${url}/api/discover/relay`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          saveToLibrary: true,
+          targetProviders: ['quark'],
+          items: [
+            {
+              title: '情报局精选自动化工具箱',
+              shareUrl: 'https://PAN.QUARK.CN/s/SrcRelayCaseA',
+              provider: 'quark',
+              tags: ['AI工具', '高转化'],
+              aliases: ['智能效率箱'],
+              summary: '来源情报局自动化工具合集',
+              source: '情报局金库',
+              meta: { origin: 'intel-bureau', intelLinkId: 'lnk_901' },
+            },
+          ],
+        }),
+      })
+    ).json();
+    assert.equal(relay1.ok, true);
+    const createdLibItem = relay1.results[0].libraryItem;
+    assert.ok(createdLibItem?.id);
+    assert.deepEqual(createdLibItem.tags, ['AI工具', '高转化']);
+    assert.deepEqual(createdLibItem.aliases, ['智能效率箱']);
+    assert.equal(createdLibItem.summary, '来源情报局自动化工具合集');
+    assert.equal(createdLibItem.meta.origin, 'intel-bureau');
+    assert.equal(createdLibItem.meta.intelLinkId, 'lnk_901');
+    assert.equal(createdLibItem.meta.source, '情报局金库');
+    assert.equal(createdLibItem.meta.sourceShareUrl, 'https://pan.quark.cn/s/SrcRelayCaseA');
+
+    // --- 2B. 单条同规范化源链再次转存到百度，必须复用原条目合并链接与元数据，绝不重复建脏条目 ---
+    const relay2 = await (
+      await fetch(`${url}/api/discover/relay`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          saveToLibrary: true,
+          title: '情报局精选自动化工具箱',
+          shareUrl: 'https://pan.quark.cn/s/SrcRelayCaseA?pwd=9988',
+          provider: 'quark',
+          targetProviders: ['baidu'],
+          tags: ['补链新增'],
+          aliases: ['双盘工具箱'],
+          meta: { batchNo: 2 },
+        }),
+      })
+    ).json();
+    assert.equal(relay2.ok, true);
+    assert.equal(relay2.libraryAction, 'merged');
+    assert.equal(relay2.libraryItem.id, createdLibItem.id, '同规范化源链二次转存必须复用原资料库条目');
+    assert.deepEqual(relay2.libraryItem.providers.sort(), ['baidu', 'quark']);
+    assert.ok(relay2.libraryItem.tags.includes('AI工具') && relay2.libraryItem.tags.includes('补链新增'));
+    assert.ok(relay2.libraryItem.aliases.includes('智能效率箱') && relay2.libraryItem.aliases.includes('双盘工具箱'));
+    assert.equal(relay2.libraryItem.meta.intelLinkId, 'lnk_901');
+    assert.equal(relay2.libraryItem.meta.batchNo, 2);
+
+    // --- 2C. Base62 大小写不同的源链必须独立建新条目，绝不误合并 ---
+    const relay3 = await (
+      await fetch(`${url}/api/discover/relay`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          saveToLibrary: true,
+          title: '小写分享码独立资源',
+          shareUrl: 'https://pan.quark.cn/s/srcrelaycasea',
+          provider: 'quark',
+          targetProviders: ['quark'],
+        }),
+      })
+    ).json();
+    assert.equal(relay3.ok, true);
+    assert.notEqual(relay3.libraryItem.id, createdLibItem.id);
+    assert.equal(srv.runtime.library.listItems({ limit: 50 }).total, 2);
+
+    // --- 3A. CSV 自动识别修复：首行标准表头时，summary 含「链接：」绝不误退回纯文本 ---
+    const csvWithColon = [
+      'title,share_url,passcode,provider,category,tags,aliases,summary,source_group,license_grade,discovered_at',
+      '"AI 实战手册","https://PAN.QUARK.CN/s/CsvCase01","c123","quark","ai_tools","教程|AI","手册别名","群聊整理链接：完整无删减版，含源码","开源实战群","green","2026-12-09T10:00:00+08:00"',
+    ].join('\n');
+    const csvImp = srv.runtime.library.importBatch({ format: 'auto', content: csvWithColon });
+    assert.equal(csvImp.ok, true);
+    assert.equal(csvImp.added, 1);
+    assert.equal(csvImp.merged, 0);
+    assert.equal(csvImp.skipped, 0);
+    assert.equal(csvImp.items[0].title, 'AI 实战手册');
+    assert.equal(csvImp.items[0].summary, '群聊整理链接：完整无删减版，含源码');
+    assert.deepEqual(csvImp.items[0].tags, ['教程', 'AI']);
+    assert.equal(csvImp.items[0].meta.sourceGroup, '开源实战群');
+    assert.equal(csvImp.items[0].meta.licenseGrade, 'green');
+    assert.equal(csvImp.items[0].links[0].shareUrl, 'https://pan.quark.cn/s/CsvCase01');
+    assert.equal(csvImp.items[0].links[0].passcode, 'c123');
+
+    // --- 3B. importBatch 全局去重合并 + Base62 大小写敏感 + 移动 #/ 保留 + 精确 { added, merged, skipped } ---
+    const batch1 = srv.runtime.library.importBatch({
+      items: [
+        {
+          title: '合并主条目',
+          links: [{ shareUrl: 'https://PAN.QUARK.CN/s/MixCase99' }],
+        },
+        {
+          title: '移动 SPA 路由条目',
+          links: [{ shareUrl: 'https://YUN.139.COM/shareweb/#/w/i/2i5MixCase' }],
+        },
+      ],
+    });
+    assert.equal(batch1.added, 2);
+    assert.equal(batch1.merged, 0);
+    assert.equal(batch1.skipped, 0);
+    const mergeBaseId = batch1.items[0].id;
+
+    const batch2 = srv.runtime.library.importBatch({
+      items: [
+        {
+          // 同规范化 URL（仅 host 大小写差异），补全 passcode、summary、合并 tags/aliases 与新增百度链 -> merged
+          title: '合并主条目(重复)',
+          tags: ['新增标签'],
+          aliases: ['主条目别名'],
+          summary: '补全后的简介',
+          links: [
+            { shareUrl: 'https://pan.quark.cn/s/MixCase99?pwd=m999' },
+            { shareUrl: 'https://yun.baidu.com/s/1BdBackup99?pwd=b888' },
+          ],
+        },
+        {
+          // 移动云盘完全相同无任何新增字段 -> skipped
+          title: '移动 SPA 路由条目',
+          links: [{ shareUrl: 'https://yun.139.com/shareweb/#/w/i/2i5MixCase' }],
+        },
+        {
+          // 夸克 Base62 大小写不同 -> added
+          title: '夸克小写独立条目',
+          links: [{ shareUrl: 'https://pan.quark.cn/s/mixcase99' }],
+        },
+        {
+          // 移动 #/ 路由 Base62 大小写不同 -> added
+          title: '移动小写独立条目',
+          links: [{ shareUrl: 'https://yun.139.com/shareweb/#/w/i/2i5mixcase' }],
+        },
+      ],
+    });
+    assert.equal(batch2.added, 2, 'Base62 大小写不同的两条应作为新条目 added');
+    assert.equal(batch2.merged, 1, '带增量元数据的重复链接应计入 merged');
+    assert.equal(batch2.skipped, 1, '完全无增量的重复链接应计入 skipped');
+
+    const mergedDoc = srv.runtime.library.getItem(mergeBaseId);
+    assert.equal(mergedDoc.summary, '补全后的简介');
+    assert.deepEqual(mergedDoc.tags, ['新增标签']);
+    assert.deepEqual(mergedDoc.aliases, ['主条目别名']);
+    assert.equal(mergedDoc.links.length, 2);
+    const qkLink = mergedDoc.links.find((l) => l.provider === 'quark');
+    assert.equal(qkLink.passcode, 'm999', '重复链接合并时应自动补全缺失的提取码');
+
+    // --- 4. 前端外部网盘链解析器 (web/js/external-import.js) + 01 视图入口校验 ---
+    const { parseExternalLinksInput } = await import('../web/js/external-import.js');
+    const manifestJson = JSON.stringify({
+      schema: 'intel-bureau-netdisk-manifest/v1',
+      items: [
+        { title: '百度云老域', shareUrl: 'https://yun.baidu.com/s/1AbCdEf12', passcode: 'bd12', tags: ['开发'], sourceGroup: '开源技术群', licenseGrade: 'green', mentionCount: 5, discoveredAt: '2026-12-09T10:00:00+08:00' },
+        { title: 'UC 快链', share_url: 'https://fast.uc.cn/s/UcAbCd1234', passcode: 'uc12' },
+        { title: '移动 SPA', share_url: 'https://YUN.139.COM/shareweb/#/w/i/2i5AbCdE' },
+        { title: '移动小写不同链', share_url: 'https://yun.139.com/shareweb/#/w/i/2i5abcde' },
+        { title: '123镜像子域', share_url: 'https://v2.mshare.123pan.cn/s/AbC-1234' },
+        { title: '123新域', share_url: 'https://www.123592.com/s/XyZ-5678' },
+        { title: '蓝奏新域', share_url: 'https://www.ilanzou.com/s/LzAbCd12' },
+        { title: '小飞机扩展', share_url: 'https://www.feijipan.com/s/FjAbCd12' },
+      ],
+    });
+    const parsedManifest = parseExternalLinksInput(manifestJson, 'auto');
+    assert.equal(parsedManifest.ok, true);
+    assert.equal(parsedManifest.manifestSchema, 'intel-bureau-netdisk-manifest/v1');
+    assert.equal(parsedManifest.items.length, 8);
+    assert.equal(parsedManifest.coreCount, 4, '百度/UC/2条移动应标注为核心盘可转存');
+    assert.equal(parsedManifest.extendedCount, 4, '123×2/蓝奏/小飞机应标注为扩展盘仅测活');
+    assert.equal(parsedManifest.items[0].source, '开源技术群');
+    assert.equal(parsedManifest.items[0].meta.licenseGrade, 'green');
+    assert.equal(parsedManifest.items[0].meta.mentionCount, 5);
+    assert.equal(parsedManifest.items.find((x) => x.title === '移动 SPA').url, 'https://yun.139.com/shareweb/#/w/i/2i5AbCdE');
+
+    const parsedCsvFront = parseExternalLinksInput(csvWithColon, 'auto');
+    assert.equal(parsedCsvFront.ok, true);
+    assert.equal(parsedCsvFront.detectedFormat, 'csv');
+    assert.equal(parsedCsvFront.items[0].title, 'AI 实战手册');
+    assert.equal(parsedCsvFront.items[0].source, '开源实战群');
+    assert.equal(parsedCsvFront.items[0].meta.licenseGrade, 'green');
+    assert.equal(parsedCsvFront.items[0].summary, '群聊整理链接：完整无删减版，含源码');
+
+    const discoverSrc = fs.readFileSync(path.resolve(process.cwd(), 'web/js/views/discover.js'), 'utf8');
+    assert.ok(discoverSrc.includes('import-external'), '01 工作舱应暴露批量导入外部网盘链入口');
+    assert.ok(discoverSrc.includes("post('/discover/check-links'") && discoverSrc.includes("post('/discover/relay'"));
+
+    // --- 5. MCP check_links（字符串 + {url, passcode} 混排无 [object Object]）与 relay_to_pool（async 透传） ---
+    process.env.PAN_HOST = '127.0.0.1';
+    process.env.PAN_PORT = String(port);
+    delete process.env.PAN_ACCESS_TOKEN;
+
+    const mcpTools = buildMcpTools();
+    const checkTool = mcpTools.find((t) => t.name === 'check_links');
+    const relayTool = mcpTools.find((t) => t.name === 'relay_to_pool');
+    assert.ok(checkTool && relayTool);
+
+    probeCalls.length = 0;
+    const mcpCheckRes = await checkTool.execute({
+      links: [
+        'https://pan.quark.cn/s/McpStr01',
+        { url: 'https://pan.baidu.com/s/1McpObj02', passcode: 'bd99' },
+      ],
+    });
+    const checkList = mcpCheckRes.structuredContent?.results || [];
+    assert.equal(checkList.length, 2);
+    assert.equal(checkList.some((r) => String(r.url).includes('[object Object]')), false, '严禁将对象 .map(String) 成 [object Object]');
+    assert.equal(checkList[0].url, 'https://pan.quark.cn/s/McpStr01');
+    assert.equal(checkList[0].status, 'alive');
+    assert.equal(checkList[1].url, 'https://pan.baidu.com/s/1McpObj02');
+    assert.equal(checkList[1].passcode, 'bd99');
+    assert.equal(checkList[1].status, 'alive');
+
+    // 5B. relay_to_pool 多条批量默认 async=true 返回 taskId
+    const mcpBatchRelay = await relayTool.execute({
+      targetProviders: ['quark'],
+      items: [
+        { title: 'MCP批量1', shareUrl: 'https://pan.quark.cn/s/McpBatch01' },
+        { title: 'MCP批量2', shareUrl: 'https://pan.quark.cn/s/McpBatch02' },
+      ],
+    });
+    assert.equal(mcpBatchRelay.structuredContent.ok, true);
+    assert.equal(mcpBatchRelay.structuredContent.queued, true, 'items.length > 1 默认走异步队列');
+    assert.ok(mcpBatchRelay.structuredContent.taskId, '异步返回应带 taskId');
+
+    // 5C. relay_to_pool 单条显式传 async=true 走异步队列返回 taskId
+    const mcpSingleAsync = await relayTool.execute({
+      shareUrl: 'https://pan.quark.cn/s/McpSingleAsync01',
+      title: 'MCP单条异步',
+      targetProviders: ['quark'],
+      async: true,
+    });
+    assert.equal(mcpSingleAsync.structuredContent.ok, true);
+    assert.equal(mcpSingleAsync.structuredContent.queued, true);
+    assert.ok(mcpSingleAsync.structuredContent.taskId);
+
+    // 5D. relay_to_pool 单条默认同步兼容
+    const mcpSingleSync = await relayTool.execute({
+      shareUrl: 'https://pan.quark.cn/s/McpSingleSync01',
+      title: 'MCP单条同步',
+      targetProviders: ['quark'],
+    });
+    assert.equal(mcpSingleSync.structuredContent.ok, true);
+    assert.notEqual(mcpSingleSync.structuredContent.queued, true, '单条未传 async 时应保持同步兼容');
+  } finally {
+    if (prevPanPort === undefined) delete process.env.PAN_PORT;
+    else process.env.PAN_PORT = prevPanPort;
+    if (prevPanHost === undefined) delete process.env.PAN_HOST;
+    else process.env.PAN_HOST = prevPanHost;
+    if (prevPanToken === undefined) delete process.env.PAN_ACCESS_TOKEN;
+    else process.env.PAN_ACCESS_TOKEN = prevPanToken;
+    await srv.close();
     try {
       fs.rmSync(tmp, { recursive: true, force: true, maxRetries: 8, retryDelay: 50 });
     } catch {}

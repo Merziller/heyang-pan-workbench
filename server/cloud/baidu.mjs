@@ -36,11 +36,11 @@ const execFileAsync = promisify(execFile);
 export const BAIDU_DEFAULT_BASE_URL = 'https://pan.baidu.com';
 export const BAIDU_DEFAULT_PCS_BASE_URL = 'https://d.pcs.baidu.com';
 
-/** 解析百度分享链接，提取 surl 与内嵌提取码 */
+/** 解析百度分享链接，提取 surl 与内嵌提取码（兼容 pan.baidu.com / yun.baidu.com 及 /share/init、/share/link） */
 export function parseBaiduShareUrl(shareUrl) {
   const raw = String(shareUrl || '').trim();
   const pwdMatch = /[?&]pwd=([A-Za-z0-9]{4,8})/i.exec(raw);
-  const pathMatch = /pan\.baidu\.com\/s\/([A-Za-z0-9_-]{6,64})/i.exec(raw);
+  const pathMatch = /(?:pan|yun)\.baidu\.com\/s\/([A-Za-z0-9_-]{6,64})/i.exec(raw);
   if (pathMatch) {
     const shortId = pathMatch[1];
     const surl = shortId.startsWith('1') && shortId.length > 1 ? shortId.slice(1) : shortId;

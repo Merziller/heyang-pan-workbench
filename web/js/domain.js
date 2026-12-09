@@ -16,20 +16,28 @@ export const PANS = [
   { id: 'lanzou', name: '蓝奏云', short: '蓝奏', mark: 'L', color: '#3AAE7A', kind: 'check' },
   { id: 'tianyi', name: '天翼云盘', short: '天翼', mark: 'T', color: '#E0473A', kind: 'check' },
   { id: 'pan115', api: '115', name: '115 网盘', short: '115', mark: '5', color: '#3271E8', kind: 'check' },
+  { id: 'guangya', name: '光鸭云盘', short: '光鸭', mark: 'Y', color: '#E89B2D', kind: 'check' },
+  { id: 'wukong', name: '悟空网盘', short: '悟空', mark: 'W', color: '#EA6B35', kind: 'check' },
+  { id: 'pikpak', name: 'PikPak', short: 'PikPak', mark: 'P', color: '#3988FF', kind: 'check' },
+  { id: 'feijipan', name: '小飞机网盘', short: '小飞机', mark: 'F', color: '#27A599', kind: 'check' },
 ];
 
 const ALIAS = {
   quark: 'quark', kuake: 'quark', '夸克': 'quark',
   baidu: 'baidu', bdpan: 'baidu', baidupan: 'baidu', '百度': 'baidu',
-  uc: 'uc', ucpan: 'uc', ucdrive: 'uc',
+  uc: 'uc', ucpan: 'uc', ucdrive: 'uc', fastuc: 'uc',
   xunlei: 'xunlei', thunder: 'xunlei', '迅雷': 'xunlei',
   aliyun: 'aliyun', alipan: 'aliyun', aliyundrive: 'aliyun', ali: 'aliyun', '阿里': 'aliyun',
   caiyun: 'caiyun', mobile: 'caiyun', '139': 'caiyun', yun139: 'caiyun', cmcc: 'caiyun', '移动': 'caiyun',
   google: 'google', gdrive: 'google', google_drive: 'google', googledrive: 'google', 'google-drive': 'google',
-  pan123: 'pan123', '123': 'pan123', '123pan': 'pan123', yun123: 'pan123',
-  lanzou: 'lanzou', lanzoui: 'lanzou', lanzoux: 'lanzou', '蓝奏': 'lanzou',
-  tianyi: 'tianyi', cloud189: 'tianyi', '189': 'tianyi', ctyun: 'tianyi',
-  pan115: 'pan115', '115': 'pan115',
+  pan123: 'pan123', '123': 'pan123', '123pan': 'pan123', yun123: 'pan123', '123592': 'pan123',
+  lanzou: 'lanzou', lanzoui: 'lanzou', lanzoux: 'lanzou', ilanzou: 'lanzou', '蓝奏': 'lanzou',
+  tianyi: 'tianyi', cloud189: 'tianyi', '189': 'tianyi', ctyun: 'tianyi', '天翼': 'tianyi',
+  pan115: 'pan115', '115': 'pan115', anxia: 'pan115',
+  guangya: 'guangya', guangyapan: 'guangya', '光鸭': 'guangya',
+  wukong: 'wukong', wukongwp: 'wukong', wukongpan: 'wukong', '悟空': 'wukong',
+  pikpak: 'pikpak', mypikpak: 'pikpak',
+  feijipan: 'feijipan', feiji: 'feijipan', '小飞机': 'feijipan', '飞极': 'feijipan',
 };
 
 export function panId(raw) {
@@ -51,6 +59,10 @@ export function apiPanId(raw) {
 
 /** 主力六盘（纯 HTTP 直传 + 转存） */
 export const RELAY_PANS = PANS.filter((p) => p.kind === 'relay');
+export const CORE_RELAY_PAN_IDS = new Set(RELAY_PANS.map((p) => p.id));
+export function isCoreRelayPan(raw) {
+  return CORE_RELAY_PAN_IDS.has(panId(raw));
+}
 /** 搜索筛选网盘 */
 export const FILTER_PANS = PANS.filter((p) => ['quark', 'baidu', 'uc', 'xunlei', 'aliyun', 'caiyun', 'pan123', 'lanzou'].includes(p.id));
 
@@ -398,16 +410,20 @@ export function normResult(r, i) {
 
 export function guessPanFromUrl(url) {
   const u = String(url || '').toLowerCase();
-  if (u.includes('quark.cn')) return 'quark';
-  if (u.includes('baidu.com')) return 'baidu';
-  if (u.includes('uc.cn') || u.includes('ucdrive')) return 'uc';
+  if (u.includes('pan.quark.cn/s/') || u.includes('quark.cn')) return 'quark';
+  if (u.includes('pan.baidu.com/') || u.includes('yun.baidu.com/') || u.includes('baidu.com')) return 'baidu';
+  if (u.includes('drive.uc.cn/') || /(?:^|\/\/)fast\.uc\.cn(?:\/|$)/i.test(u) || u.includes('uc.cn') || u.includes('ucdrive')) return 'uc';
   if (u.includes('xunlei.com')) return 'xunlei';
   if (u.includes('alipan.com') || u.includes('aliyundrive.com')) return 'aliyun';
-  if (u.includes('139.com') || u.includes('caiyun')) return 'caiyun';
-  if (u.includes('123pan') || u.includes('123684') || u.includes('123912') || u.includes('123865')) return 'pan123';
-  if (u.includes('lanzou') || u.includes('lanzn') || u.includes('ilanzou')) return 'lanzou';
+  if (u.includes('yun.139.com') || u.includes('caiyun.139.com') || u.includes('139.com')) return 'caiyun';
+  if (u.includes('123pan') || u.includes('123684') || u.includes('123912') || u.includes('123865') || u.includes('123592')) return 'pan123';
+  if (/(?:^|\/\/|\.)(?:i?lanzou[a-z0-9]*|lanzn)\.com\//i.test(u) || u.includes('lanzou') || u.includes('lanzn')) return 'lanzou';
   if (u.includes('cloud.189.cn')) return 'tianyi';
-  if (u.includes('115.com') || u.includes('115cdn')) return 'pan115';
+  if (u.includes('115.com') || u.includes('115cdn.com') || u.includes('anxia.com')) return 'pan115';
+  if (u.includes('guangyapan.com') || u.includes('pan.guangya.') || u.includes('guangya.cn')) return 'guangya';
+  if (u.includes('wukongwp.com') || u.includes('pan.wkbrowser.com') || u.includes('wukongpan.com')) return 'wukong';
+  if (u.includes('mypikpak.com')) return 'pikpak';
+  if (/(?:^|\/\/|\.)feijipan\.com\//i.test(u)) return 'feijipan';
   if (u.includes('drive.google.com')) return 'google';
   return '';
 }
