@@ -7,14 +7,34 @@ import { esc, delegate, toast, toastError, busy, panTag, empty, switchEl, readyT
 import { PANS, catInfo, CAT_COLORS, fmtBytes, fmtSpeed, fmtRel, pick, taskStatus, isTaskActive, apiPanId, panId, panInfo, CROSS_DISK_STAGES, resolveCrossDiskStage, formatStageText, getReadyTargetGroups, buildTargetAccountIds, transferModeInfo } from '../domain.js';
 import { persist } from '../store.js';
 import { getBrandKitSummary } from '../brand-kit.js';
+import { ensureXunleiPublishReady } from '../monetize.js';
 import { openFsPicker } from '../fs-picker.js';
+
+const VIP_THRESHOLD_800MB = 800 * 1024 * 1024;
+const HIGH_CONVERT_10GB = 10 * 1024 * 1024 * 1024;
 
 const mem = {
   paths: persist.get('heyang-pan.ingestPaths', ''),
   scan: null,
   scanPath: '',
   scanReceipt: null, // { kind: 'reclaimed' | 'missing', path, reclaimedBytes, message }
-  opts: { cleanAds: true, attachBrandKit: null, zip: false, merge: false, mergeMode: 'copy', hotFolder: false },
+  opts: {
+    cleanAds: true,
+    attachBrandKit: null,
+    attachGeiliTokenDir: null,
+    zip: false,
+    merge: false,
+    mergeMode: 'copy',
+    hotFolder: false,
+    repackageEnabled: false,
+    repackageFormat: 'zip',
+    repackagePassword: '',
+    repackageDoublePassword: '',
+    repackageSplitMb: 0,
+    repackageReadme: true,
+    repackageDisguiseMkv: false,
+    repackageConfirmMkvRisk: false,
+  },
   hotPath: '',
   targets: [],
   targetsTouched: false,
@@ -1136,7 +1156,48 @@ export default {
                 ${switchEl({ name: 'attachBrandKit', title: '附带品牌配套件（二维码 / 海报 / 说明卡）', desc: '清洗垃圾后自动混入已启用品牌件（默认跟随全局策略，单次可覆盖）', checked: mem.opts.attachBrandKit !== null ? mem.opts.attachBrandKit : getBrandKitSummary(state.brandKit).ingestDefault })}
               </div>
               <div class="ingest-opt-item">
-                ${switchEl({ name: 'zip', title: '打包为 ZIP（默认关闭）', desc: '默认在网盘建同名目录并保留结构逐文件上传；仅需单压缩包时开启', checked: mem.opts.zip })}
+                ${switchEl({ name: 'attachGeiliTokenDir', title: '夹带「给梨加速器」右豹 PC 口令空目录', desc: '适合游戏合集 / 软件大包：在顶层自动建口令空目录顺带赚 ¥3.5/单 PC 拉新', checked: mem.opts.attachGeiliTokenDir !== null ? mem.opts.attachGeiliTokenDir : Boolean(getBrandKitSummary(state.brandKit).geiliTokenDirEnabled) })}
+              </div>
+              <div class="ingest-opt-item">
+                ${switchEl({ name: 'repackageEnabled', title: '防吞链本地重打包器（加密 / 双层密 / 分卷 / 使用说明）', desc: '针对易被网盘云端扫描吞链的资源：本地带密压缩并自动生成《初次下载使用说明.txt》', checked: mem.opts.repackageEnabled })}
+                <div class="stack mt-s" data-repack-box ${mem.opts.repackageEnabled ? '' : 'hidden'} style="gap:8px;padding:10px;border:1px solid var(--line);border-radius:var(--radius)">
+                  <div class="grid grid-2">
+                    <label class="field">
+                      <span>归档格式</span>
+                      <select class="select sm" name="repackageFormat">
+                        <option value="zip" ${mem.opts.repackageFormat !== '7z' ? 'selected' : ''}>加密 ZIP（内置零依赖）</option>
+                        <option value="7z" ${mem.opts.repackageFormat === '7z' ? 'selected' : ''}>7-Zip 连文件名加密（未装7z自动退回ZIP）</option>
+                      </select>
+                    </label>
+                    <label class="field">
+                      <span>大包分卷阈值（MB，0=不分卷）</span>
+                      <input class="input sm mono" type="number" name="repackageSplitMb" min="0" step="100" value="${esc(mem.opts.repackageSplitMb || 0)}" placeholder="例如：1900" />
+                    </label>
+                  </div>
+                  <div class="grid grid-2">
+                    <label class="field">
+                      <span>外层解压密码（可选，建议英文+数字）</span>
+                      <input class="input sm mono" name="repackagePassword" value="${esc(mem.opts.repackagePassword)}" placeholder="例如：heyang888" />
+                    </label>
+                    <label class="field">
+                      <span>内层双层嵌套密码（防扫核心包，可选）</span>
+                      <input class="input sm mono" name="repackageDoublePassword" value="${esc(mem.opts.repackageDoublePassword)}" placeholder="例如：core2026（填后自动套两层）" />
+                    </label>
+                  </div>
+                  <div class="tiny muted">兼容性提示：ZIP 密码建议使用英文与数字组合（ASCII），避免部分旧版 Windows 解压工具因系统字符编码差异报错；超 1.8 GB 大合集将自动优先调用 7-Zip 流式分卷。</div>
+                  ${switchEl({ name: 'repackageReadme', title: '自动生成《初次下载使用说明.txt》', desc: '引导用户先下载到本地再解压（严禁网盘内在线解压防和谐），自动写明分卷与内层密码提示', checked: mem.opts.repackageReadme })}
+                  <details class="guide-box">
+                    <summary>${icon('alert', 'sm')}<span>高危对抗选项：伪装为 .mkv 后缀（默认关闭 · 母号禁用）</span></summary>
+                    <div class="guide-box-body stack" style="gap:6px">
+                      <div class="notice danger">${icon('shieldOff')}<div><b>母号封禁风险警示：</b>将压缩包改名为 <code class="mono">.mkv</code> 极易被网盘视频抽帧转码识破并直接连坐封禁分享母号！严禁在主力结算母号或个人号上开启！</div></div>
+                      <label class="row" style="gap:8px;cursor:pointer"><input type="checkbox" name="repackageDisguiseMkv" ${mem.opts.repackageDisguiseMkv ? 'checked' : ''}/><span class="small">启用 .mkv 后缀伪装</span></label>
+                      <label class="row" style="gap:8px;cursor:pointer"><input type="checkbox" name="repackageConfirmMkvRisk" ${mem.opts.repackageConfirmMkvRisk ? 'checked' : ''}/><span class="small"><b>我已知晓母号封禁高风险，确认本次仅使用测试小号</b></span></label>
+                    </div>
+                  </details>
+                </div>
+              </div>
+              <div class="ingest-opt-item">
+                ${switchEl({ name: 'zip', title: '普通无密打包为 ZIP（默认关闭）', desc: '默认在网盘建同名目录并保留结构逐文件上传；仅需单压缩包时开启', checked: mem.opts.zip })}
               </div>
               <div class="ingest-opt-item">
                 ${switchEl({ name: 'merge', title: '多集视频一键 FFmpeg 合成', desc: '自动识别分集顺序，合成为单个大视频（+faststart）', checked: mem.opts.merge })}
@@ -1307,10 +1368,20 @@ export default {
       const totalBytes = Number(pick(s, 'totalSizeBytes', 'totalBytes', 'bytes') || dist.reduce((a, b) => a + b.bytes, 0));
       const ads = asList(s, 'adCandidates', 'adFiles', 'junkFiles', 'cleanupCandidates');
       const series = asList(s, 'videoSeriesGroups', 'videoSeries', 'series', 'mergeGroups');
+      const below800Mb = Boolean(s.below800MbWarning ?? (totalBytes > 0 && totalBytes < VIP_THRESHOLD_800MB));
+      const is10GbPlus = totalBytes >= HIGH_CONVERT_10GB;
+      const volumeBadgeHtml = below800Mb
+        ? badge('< 800MB · 建议拼包扩容提分成', 'warn')
+        : is10GbPlus
+          ? badge('≥ 10GB 黄金分成大合集', 'ok')
+          : totalBytes >= VIP_THRESHOLD_800MB
+            ? badge('> 800MB 已达会员分成线', 'ok plain')
+            : '';
       scanEl.innerHTML = `
         <div class="panel">
-          <div class="panel-head"><h3>${icon('layers')}扫描结果</h3><span class="panel-sub">${totalCount} 个文件 · ${fmtBytes(totalBytes)}</span></div>
+          <div class="panel-head"><h3>${icon('layers')}扫描结果</h3><span class="panel-sub">${totalCount} 个文件 · ${fmtBytes(totalBytes)}</span><div class="panel-actions">${volumeBadgeHtml}</div></div>
           <div class="panel-body">
+            ${below800Mb ? `<div class="notice warn" style="margin-bottom:12px">${icon('coins')}<div><b>会员分成门槛提醒（< 800MB）：</b>当前资源总大小仅 <b>${fmtBytes(totalBytes)}</b>，不足 800MB 时用户无需开网盘会员即可满速下载转存，难以触发 <b>30%–35% 会员开通分成</b>。建议搭配同类精品资料拼包凑满 <b>> 800MB</b>（冲刺 <b>≥ 10GB</b> 合集转化率最佳）！</div></div>` : ''}
             ${dist.length ? `<div class="dist">${dist.map((d) => `<i style="width:${(d.count / Math.max(1, totalCount)) * 100}%;background:${CAT_COLORS[d.id] || 'var(--text-3)'}" title="${esc(catInfo(d.id).name)} ${d.count}"></i>`).join('')}</div>
             <div class="legend">${dist.map((d) => `<span><i style="background:${CAT_COLORS[d.id] || 'var(--text-3)'}"></i>${esc(catInfo(d.id).name)} <b class="mono">${d.count}</b>${d.bytes ? ` <span class="muted">${fmtBytes(d.bytes)}</span>` : ''}</span>`).join('')}</div>` : '<div class="muted small">未识别到可加工文件</div>'}
 
@@ -1448,7 +1519,18 @@ export default {
           const targetProviders = [...mem.targets.map(apiPanId), ...(effectiveCold ? ['google_drive'] : [])];
           const selectedAllIds = [...mem.targets, ...(effectiveCold ? ['google'] : [])];
           const targetAccountIds = buildTargetAccountIds(selectedAllIds, mem.targetAccountIds, ready.allGroups);
-          const attachBk = mem.opts.attachBrandKit !== null ? Boolean(mem.opts.attachBrandKit) : getBrandKitSummary(state.brandKit).ingestDefault;
+          if (mem.opts.repackageEnabled && mem.opts.repackageDisguiseMkv && !mem.opts.repackageConfirmMkvRisk) {
+            toast('高风险拦截：未确认 .mkv 母号封禁风险', '请取消勾选 .mkv 伪装，或勾选风险确认框并确保使用测试小号', 'error', 5200);
+            return;
+          }
+          const xlGuard = await ensureXunleiPublishReady({
+            targets: targetProviders,
+            targetAccountIds: targetAccountIds || {},
+          });
+          if (!xlGuard.proceed) return;
+          const bkSummary = getBrandKitSummary(state.brandKit);
+          const attachBk = mem.opts.attachBrandKit !== null ? Boolean(mem.opts.attachBrandKit) : bkSummary.ingestDefault;
+          const attachGeili = mem.opts.attachGeiliTokenDir !== null ? Boolean(mem.opts.attachGeiliTokenDir) : Boolean(bkSummary.geiliTokenDirEnabled);
           let created = 0;
           let lastTaskId = '';
           for (const p of paths) {
@@ -1457,6 +1539,9 @@ export default {
               targetProviders,
               cleanAds: mem.opts.cleanAds,
               attachBrandKit: attachBk,
+              attachGeiliTokenDir: attachGeili,
+              enforceXunleiKeywordDir: true,
+              allowUnconfiguredXunleiKeyword: Boolean(xlGuard.allowUnconfiguredXunleiKeyword),
               keepFiles: keep,
               packZip: mem.opts.zip,
               mergeVideos: mem.opts.merge,
@@ -1466,6 +1551,18 @@ export default {
               cleanupEmptyDirs: mem.cleanupEmptyDirs,
               saveToLibrary: true,
             };
+            if (mem.opts.repackageEnabled) {
+              reqBody.repackage = {
+                enabled: true,
+                format: mem.opts.repackageFormat || 'zip',
+                password: String(mem.opts.repackagePassword || '').trim(),
+                doubleLayerPassword: String(mem.opts.repackageDoublePassword || '').trim(),
+                splitVolumeBytes: Math.max(0, Number(mem.opts.repackageSplitMb || 0)) * 1024 * 1024,
+                generateReadme: mem.opts.repackageReadme !== false,
+                disguiseMkv: Boolean(mem.opts.repackageDisguiseMkv),
+                confirmMkvRisk: Boolean(mem.opts.repackageConfirmMkvRisk),
+              };
+            }
             if (targetAccountIds && Object.keys(targetAccountIds).length) reqBody.targetAccountIds = targetAccountIds;
             const r = await post('/ingest/upload', reqBody, { timeout: 60000 });
             if (r?.task?.id || r?.taskId || r?.id) lastTaskId = String(r?.task?.id || r?.taskId || r?.id);
@@ -1624,10 +1721,25 @@ export default {
       }
     });
 
+    el.addEventListener('input', (e) => {
+      const t = e.target;
+      if (t.closest('[data-repack-box]') && t.name) {
+        if (t.name === 'repackageSplitMb') mem.opts.repackageSplitMb = Math.max(0, Number(t.value || 0));
+        else if (t.type !== 'checkbox') mem.opts[t.name] = t.value;
+      }
+    });
+
     el.addEventListener('change', async (e) => {
       const t = e.target;
+      if (t.closest('[data-repack-box]') && t.name && t.type !== 'checkbox') {
+        mem.opts[t.name] = t.value;
+      }
       if (t.closest('[data-opts]') && t.type === 'checkbox' && t.name) {
         mem.opts[t.name] = t.checked;
+        if (t.name === 'repackageEnabled') {
+          const rb = el.querySelector('[data-repack-box]');
+          if (rb) rb.hidden = !t.checked;
+        }
         if (t.name === 'merge') el.querySelector('[data-merge-mode]').hidden = !t.checked;
         if (t.name === 'hotFolder') {
           el.querySelector('[data-hot-row]').hidden = !t.checked;
@@ -1756,9 +1868,14 @@ export default {
     });
     const offPool = ctx.bus.on('pool', renderTargets);
     const offBk = ctx.bus.on('brandkit', (bk) => {
+      const sum = getBrandKitSummary(bk);
       if (mem.opts.attachBrandKit === null) {
         const cb = el.querySelector('[data-opts] input[name=attachBrandKit]');
-        if (cb) cb.checked = getBrandKitSummary(bk).ingestDefault;
+        if (cb) cb.checked = sum.ingestDefault;
+      }
+      if (mem.opts.attachGeiliTokenDir === null) {
+        const gcb = el.querySelector('[data-opts] input[name=attachGeiliTokenDir]');
+        if (gcb) gcb.checked = Boolean(sum.geiliTokenDirEnabled);
       }
       renderHotSummary();
     });

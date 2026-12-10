@@ -11,12 +11,28 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { createId, nowIso, safeJsonParse } from '../db/database.mjs';
-import { isCloudAdFileName } from '../cloud/base.mjs';
+import {
+  BRIDGE_TMP_CLOUD_ROOT,
+  PUBLISHED_CLOUD_ROOT,
+  buildPublishedCloudDir,
+  isCloudAdFileName,
+  isPublishedCloudPath,
+  sanitizeXunleiKeywordDir,
+  shouldExpireCloudTempEntry,
+  truncateNameByUtf8Bytes,
+} from '../cloud/base.mjs';
 import { buildCredentialHint } from '../cloud/vault.mjs';
 import { PROVIDER_MATRIX, createProviderClient, getProviderMeta } from '../cloud/registry.mjs';
 import { detectNetdiskProvider } from '../cloud/link-checker.mjs';
-import { GoogleDriveColdBackupProvider } from '../cloud/google-drive.mjs';
+import { GoogleDriveColdBackupProvider, isBenignRcloneNoticeOnly } from '../cloud/google-drive.mjs';
 import { isIncompleteDownloadFile } from '../media/processor.mjs';
+
+export const POOL_ROLES = Object.freeze(['publish_share', 'bridge_only']);
+
+export function normalizePoolRole(rawRole = '') {
+  const clean = String(rawRole || '').trim().toLowerCase();
+  return clean === 'bridge_only' ? 'bridge_only' : 'publish_share';
+}
 
 export const DEFAULT_MIN_FREE_BYTES = 5 * 1024 * 1024 * 1024; // 5 GiB（大容量盘默认警戒阈值）
 export const SMALL_DRIVE_THRESHOLD_BYTES = 25 * 1024 * 1024 * 1024; // 25 GiB 以下视为小容量免费盘
@@ -63,7 +79,30 @@ export class AccountPoolManager {
     this.providerFactory = providerFactory;
     this.brandKit = brandKit;
     this._swrrWeights = new Map();
+    this._activeBridgeJobIds = new Set();
     this._normalizeLegacySmallDriveThresholds();
+  }
+
+  /** 登记正在运行中的跨盘过桥 jobId，防止并发低空间 cleanupTempSpace({ forceBridgeTmp: true }) 误删在途目录 */
+  registerActiveBridgeJob(jobId) {
+    const clean = String(jobId || '').trim();
+    if (clean) this._activeBridgeJobIds.add(clean);
+  }
+
+  /** 注销已结束的跨盘过桥 jobId */
+  unregisterActiveBridgeJob(jobId) {
+    const clean = String(jobId || '').trim();
+    if (clean) this._activeBridgeJobIds.delete(clean);
+  }
+
+  /** 判断云端临时区条目或路径是否属于正在并发执行的活跃跨盘任务 */
+  isBridgeJobActive(entryNameOrPath) {
+    if (!this._activeBridgeJobIds || this._activeBridgeJobIds.size === 0) return false;
+    const raw = String(entryNameOrPath || '').replace(/\\/g, '/').trim();
+    if (!raw) return false;
+    if (this._activeBridgeJobIds.has(raw)) return true;
+    const segs = raw.split('/').map((s) => s.trim()).filter(Boolean);
+    return segs.some((seg) => this._activeBridgeJobIds.has(seg));
   }
 
   /**
@@ -96,6 +135,38 @@ export class AccountPoolManager {
              AND credential_enc != ''`
         )
         .run(ts);
+
+      // P1-9：自动解除历史上仅因 rclone 良性 NOTICE（共享 Google Drive client_id 提示）被误标红 error 的 Google Drive 账号
+      const gdErrRows = this.db.db
+        .prepare(
+          `SELECT id, last_error, extra_json
+           FROM pool_accounts
+           WHERE provider = 'google_drive'
+             AND status = 'error'
+             AND enabled = 1
+             AND credential_enc != ''`
+        )
+        .all();
+      for (const gd of gdErrRows) {
+        if (isBenignRcloneNoticeOnly(gd.last_error)) {
+          const nextExtra = {
+            ...safeJsonParse(gd.extra_json, {}),
+            rcloneNotice: String(gd.last_error || '').slice(0, 300),
+          };
+          this.db.db
+            .prepare(
+              `UPDATE pool_accounts
+               SET status = 'active',
+                   circuit_open_until = NULL,
+                   fail_count = 0,
+                   last_error = '',
+                   extra_json = ?,
+                   updated_at = ?
+               WHERE id = ?`
+            )
+            .run(JSON.stringify(nextExtra), ts, gd.id);
+        }
+      }
     } catch {
       // 表尚未初始化或只读连接时静默跳过
     }
@@ -135,12 +206,16 @@ export class AccountPoolManager {
       !AUTH_OR_ERROR_STATUSES.has(String(normalizedStatus || '').toLowerCase());
 
     const extra = safeJsonParse(row.extra_json, {});
+    const poolRole = normalizePoolRole(row.pool_role || extra?.poolRole);
+    const xunleiKeywordDir = sanitizeXunleiKeywordDir(row.xunlei_keyword_dir || extra?.xunleiKeywordDir || '');
     return {
       id: row.id,
       provider: row.provider,
       providerName: getProviderMeta(row.provider)?.name || row.provider,
       name: row.name,
       role: row.role,
+      poolRole,
+      xunleiKeywordDir,
       tier: Number(row.tier || 1),
       weight: Number(row.weight || 10),
       enabled: Boolean(row.enabled),
@@ -156,7 +231,7 @@ export class AccountPoolManager {
       quotaFreeBytes: free,
       usagePercent,
       minFreeBytes,
-      tempDir: row.temp_dir || '/HeyangPan_Temp',
+      tempDir: row.temp_dir || `/${BRIDGE_TMP_CLOUD_ROOT}`,
       tempTtlHours: Number(row.temp_ttl_hours || 24),
       circuitOpen,
       circuitOpenUntil: circuitOpen ? (row.circuit_open_until || null) : null,
@@ -165,6 +240,7 @@ export class AccountPoolManager {
       lastProbedAt: row.last_probed_at || null,
       quotaFallback: Boolean(extra?.quotaFallback),
       writeWarning: String(extra?.writeWarning || ''),
+      rcloneNotice: String(extra?.rcloneNotice || ''),
       extra,
       isDemo: Boolean(row.is_demo),
       createdAt: row.created_at,
@@ -208,20 +284,31 @@ export class AccountPoolManager {
     const credHint = credential ? buildCredentialHint(credential) : '';
     const explicitMinFree = input.minFreeBytes ?? input.min_free_bytes;
     const minFree = resolveAdaptiveMinFreeBytes(input.quotaTotalBytes || 0, explicitMinFree);
+    const poolRole = normalizePoolRole(input.poolRole ?? input.pool_role ?? input.extra?.poolRole);
+    const xunleiKeywordDir = sanitizeXunleiKeywordDir(
+      input.xunleiKeywordDir ?? input.xunlei_keyword_dir ?? input.extra?.xunleiKeywordDir ?? ''
+    );
+    const extraObj = {
+      ...(input.extra && typeof input.extra === 'object' ? input.extra : {}),
+      poolRole,
+      ...(xunleiKeywordDir ? { xunleiKeywordDir } : {}),
+    };
 
     this.db.db
       .prepare(
         `INSERT INTO pool_accounts (
-          id, provider, name, role, tier, weight, current_weight, enabled, status,
+          id, provider, name, role, pool_role, xunlei_keyword_dir, tier, weight, current_weight, enabled, status,
           credential_enc, credential_hint, quota_total_bytes, quota_used_bytes, quota_free_bytes,
           min_free_bytes, temp_dir, temp_ttl_hours, extra_json, is_demo, created_at, updated_at
-        ) VALUES (?, ?, ?, ?, ?, ?, 0, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
       )
       .run(
         id,
         provider,
         name,
         String(input.role || 'promo').trim(),
+        poolRole,
+        xunleiKeywordDir,
         Math.max(1, Number(input.tier || 1)),
         Math.max(1, Number(input.weight || 10)),
         input.enabled === false ? 0 : 1,
@@ -232,15 +319,15 @@ export class AccountPoolManager {
         Number(input.quotaUsedBytes || 0),
         Number(input.quotaFreeBytes || 0),
         minFree,
-        String(input.tempDir || input.temp_dir || '/HeyangPan_Temp').trim(),
+        String(input.tempDir || input.temp_dir || `/${BRIDGE_TMP_CLOUD_ROOT}`).trim(),
         Math.max(1, Number(input.tempTtlHours ?? input.temp_ttl_hours ?? 24)),
-        JSON.stringify(input.extra || {}),
+        JSON.stringify(extraObj),
         input.isDemo ? 1 : 0,
         ts,
         ts
       );
 
-    this.db.logAudit({ actor: 'user', action: 'pool.account.create', target: id, detail: { provider, name } });
+    this.db.logAudit({ actor: 'user', action: 'pool.account.create', target: id, detail: { provider, name, poolRole, xunleiKeywordDir } });
     return this.getAccount(id);
   }
 
@@ -258,10 +345,22 @@ export class AccountPoolManager {
     const nextTempDir = patch.tempDir !== undefined ? String(patch.tempDir).trim() : existing.temp_dir;
     const nextTempTtl =
       patch.tempTtlHours !== undefined ? Math.max(1, Number(patch.tempTtlHours)) : existing.temp_ttl_hours;
-    const nextExtra =
-      patch.extra !== undefined
-        ? JSON.stringify({ ...safeJsonParse(existing.extra_json, {}), ...(patch.extra || {}) })
-        : existing.extra_json;
+    const prevExtraObj = safeJsonParse(existing.extra_json, {});
+    const nextPoolRole =
+      patch.poolRole !== undefined || patch.pool_role !== undefined
+        ? normalizePoolRole(patch.poolRole ?? patch.pool_role)
+        : normalizePoolRole(existing.pool_role || prevExtraObj?.poolRole);
+    const nextXlKeywordDir =
+      patch.xunleiKeywordDir !== undefined || patch.xunlei_keyword_dir !== undefined
+        ? sanitizeXunleiKeywordDir(patch.xunleiKeywordDir ?? patch.xunlei_keyword_dir)
+        : sanitizeXunleiKeywordDir(existing.xunlei_keyword_dir || prevExtraObj?.xunleiKeywordDir || '');
+    const mergedExtraObj = {
+      ...prevExtraObj,
+      ...(patch.extra && typeof patch.extra === 'object' ? patch.extra : {}),
+      poolRole: nextPoolRole,
+      xunleiKeywordDir: nextXlKeywordDir,
+    };
+    const nextExtra = JSON.stringify(mergedExtraObj);
 
     let credEnc = existing.credential_enc;
     let credHint = existing.credential_hint;
@@ -287,7 +386,7 @@ export class AccountPoolManager {
     this.db.db
       .prepare(
         `UPDATE pool_accounts
-         SET name = ?, role = ?, tier = ?, weight = ?, enabled = ?, status = ?,
+         SET name = ?, role = ?, pool_role = ?, xunlei_keyword_dir = ?, tier = ?, weight = ?, enabled = ?, status = ?,
              credential_enc = ?, credential_hint = ?, min_free_bytes = ?,
              temp_dir = ?, temp_ttl_hours = ?, circuit_open_until = ?, fail_count = ?,
              extra_json = ?, updated_at = ?
@@ -296,6 +395,8 @@ export class AccountPoolManager {
       .run(
         nextName,
         nextRole,
+        nextPoolRole,
+        nextXlKeywordDir,
         nextTier,
         nextWeight,
         nextEnabled,
@@ -312,7 +413,7 @@ export class AccountPoolManager {
         id
       );
 
-    this.db.logAudit({ actor: 'user', action: 'pool.account.update', target: id, detail: { provider: existing.provider } });
+    this.db.logAudit({ actor: 'user', action: 'pool.account.update', target: id, detail: { provider: existing.provider, poolRole: nextPoolRole, xunleiKeywordDir: nextXlKeywordDir } });
     return this.getAccount(id);
   }
 
@@ -381,6 +482,7 @@ export class AccountPoolManager {
         ...prevExtra,
         quotaFallback: Boolean(res.quotaFallback),
         writeWarning: String(res.writeWarning || ''),
+        rcloneNotice: String(res.rcloneNotice || ''),
       };
 
       this.db.db
@@ -409,6 +511,28 @@ export class AccountPoolManager {
         writeWarning: String(res.writeWarning || ''),
       });
       return { ok: true, account: updated, probe: res };
+    }
+
+    // P1-9：Google Drive rclone 若仅输出良性 NOTICE（无真实鉴权错误），绝不误标红 error
+    if (
+      row.provider === 'google_drive' &&
+      (res.code === 'RCLONE_NOTICE_ONLY' || isBenignRcloneNoticeOnly(res.rcloneNotice || res.message || ''))
+    ) {
+      const prevExtra = safeJsonParse(row.extra_json, {});
+      const nextExtra = {
+        ...prevExtra,
+        quotaFallback: true,
+        rcloneNotice: String(res.rcloneNotice || res.message || '').slice(0, 300),
+      };
+      this.db.db
+        .prepare(
+          `UPDATE pool_accounts
+           SET status = 'active', circuit_open_until = NULL, fail_count = 0, last_error = '',
+               last_probed_at = ?, extra_json = ?, updated_at = ?
+           WHERE id = ?`
+        )
+        .run(ts, JSON.stringify(nextExtra), ts, row.id);
+      return { ok: true, account: this.getAccount(row.id), probe: { ...res, ok: true, noticeOnly: true } };
     }
 
     const isCircuitErr = res.code === 'AUTH_EXPIRED' || res.code === 'RATE_LIMITED';
@@ -454,13 +578,102 @@ export class AccountPoolManager {
     return bestRow;
   }
 
+  /** 解析指定迅雷账号生效的右豹 4 字专属关键词目录（优先账号专属配置，其次全局设置偏好） */
+  resolveEffectiveXunleiKeywordDir(rowOrAccount = null) {
+    if (rowOrAccount && typeof rowOrAccount === 'object') {
+      const extra = rowOrAccount.extra || safeJsonParse(rowOrAccount.extra_json, {});
+      const accKw = sanitizeXunleiKeywordDir(
+        rowOrAccount.xunleiKeywordDir || rowOrAccount.xunlei_keyword_dir || extra?.xunleiKeywordDir || ''
+      );
+      if (accKw) return accKw;
+    }
+    const globalKw = sanitizeXunleiKeywordDir(this.db?.getPreference?.('xunleiKeywordDir') || '');
+    return globalKw;
+  }
+
   /**
-   * 分层平滑加权轮询 (Tiered SWRR) 选出下一个可用账号（智能两阶段空间选号）：
-   * 1. 支持可选 preferredAccountId：若用户显式指定了同网盘在线且装得下当前文件的账号，优先精确选中；
-   * 2. 第一阶段优先从空间充裕（剩余 >= max(自适应 minFreeBytes, requiredBytes)）的在线账号中按 Tiered SWRR 选号；
-   * 3. 第二阶段若同网盘暂无更充裕账号，但存在未爆盘（>= 20 MiB）且装得下 requiredBytes 的低空间在线账号，照常放行，绝不一刀切拒绝小资料转存。
+   * P1-5 迅雷右豹拉新前置预检：
+   * - 校验是否已配置 4 字专属关键词目录（enforceKeywordDir=true 且未传 allowUnconfiguredXunleiKeyword=true 时硬拦截防 0 计费）；
+   * - 汇总 1GB 日上传限额提醒与 X-Captcha-Token 过期提醒。
    */
-  selectNextAccount(provider, { requiredBytes = 0, excludeIds = [], ignoreSpaceCheck = false, preferredAccountId = '' } = {}) {
+  validateXunleiPublishPreflight({
+    accountRow = null,
+    accountId = '',
+    provider = 'xunlei',
+    requiredBytes = 0,
+    privateOnly = false,
+    createShare = true,
+    enforceKeywordDir = true,
+    allowUnconfiguredXunleiKeyword = false,
+  } = {}) {
+    const pid = String(provider || accountRow?.provider || '').trim().toLowerCase();
+    if (pid !== 'xunlei' || privateOnly || createShare === false) {
+      return { ok: true, keywordDir: '', xunleiKeywordDirVerified: false, warnings: [] };
+    }
+    const row =
+      accountRow ||
+      (accountId ? this.getAccountRow(accountId) : null) ||
+      this.selectNextAccount('xunlei', { purpose: 'publish_share', ignoreSpaceCheck: true });
+    const keywordDir = this.resolveEffectiveXunleiKeywordDir(row);
+    const warnings = [];
+
+    if (Number(requiredBytes || 0) > 1024 * 1024 * 1024) {
+      warnings.push({
+        code: 'XUNLEI_1GB_DAILY_UPLOAD_WARNING',
+        message: '待上传资源超过 1 GB：迅雷网页/API 通道有每日 1 GB 上传限额，大体积资源建议优先走迅雷同盘转存',
+      });
+    }
+    const extra = row ? safeJsonParse(row.extra_json, {}) : {};
+    if (extra?.writeWarning) {
+      warnings.push({
+        code: 'XUNLEI_CAPTCHA_SESSION_WARNING',
+        message: String(extra.writeWarning),
+      });
+    }
+
+    if (!keywordDir && enforceKeywordDir !== false && !allowUnconfiguredXunleiKeyword) {
+      return {
+        ok: false,
+        code: 'XUNLEI_KEYWORD_DIR_REQUIRED',
+        provider: 'xunlei',
+        accountId: row?.id || '',
+        accountName: row?.name || '',
+        keywordDir: '',
+        xunleiKeywordDirVerified: false,
+        warnings,
+        message:
+          '迅雷右豹拉新尚未配置「4 字专属关键词目录」，直接发链会导致转存 0 计费！请先在号池或设置页填写 4 字目录名，或显式勾选「本次确认为非右豹测试，仍继续」。',
+      };
+    }
+
+    return {
+      ok: true,
+      provider: 'xunlei',
+      accountId: row?.id || '',
+      accountName: row?.name || '',
+      keywordDir,
+      xunleiKeywordDirVerified: Boolean(keywordDir),
+      bypassedWithoutKeyword: !keywordDir && Boolean(allowUnconfiguredXunleiKeyword),
+      warnings,
+    };
+  }
+
+  /**
+   * 分层平滑加权轮询 (Tiered SWRR) 选出下一个可用账号（含 P0-1 三层号池角色隔离 + 智能两阶段空间选号）：
+   * - purpose='publish_share'（默认，对外建链发布）：严格排除 pool_role='bridge_only' 的跨盘过桥洗包专用号；
+   * - purpose='source_bridge'（跨盘源端过桥拉取）：优先挑 pool_role='bridge_only' 的过桥号，若无则自动回退 publish_share 号；
+   * - purpose='any'（管理/探活）：不按 pool_role 过滤。
+   */
+  selectNextAccount(
+    provider,
+    {
+      requiredBytes = 0,
+      excludeIds = [],
+      ignoreSpaceCheck = false,
+      preferredAccountId = '',
+      purpose = 'publish_share',
+    } = {}
+  ) {
     const pid = String(provider || '').trim().toLowerCase();
     const exclude = new Set(excludeIds);
     const nowMs = Date.now();
@@ -473,7 +686,7 @@ export class AccountPoolManager {
       )
       .all(pid);
 
-    const onlineRows = rows.filter((r) => {
+    const rawOnlineRows = rows.filter((r) => {
       if (exclude.has(r.id)) return false;
       const st = String(r.status || '').trim().toLowerCase();
       if (AUTH_OR_ERROR_STATUSES.has(st)) return false;
@@ -482,7 +695,18 @@ export class AccountPoolManager {
       return true;
     });
 
-    if (onlineRows.length === 0) return null;
+    if (rawOnlineRows.length === 0) return null;
+
+    let onlineRows = rawOnlineRows;
+    if (purpose === 'publish_share') {
+      onlineRows = rawOnlineRows.filter((r) => normalizePoolRole(r.pool_role) !== 'bridge_only');
+      if (onlineRows.length === 0) return null;
+    } else if (purpose === 'source_bridge') {
+      const bridgeDedicated = rawOnlineRows.filter((r) => normalizePoolRole(r.pool_role) === 'bridge_only');
+      if (bridgeDedicated.length > 0) {
+        onlineRows = bridgeDedicated;
+      }
+    }
 
     const cleanPreferred = String(preferredAccountId || '').trim();
     if (ignoreSpaceCheck) {
@@ -539,7 +763,7 @@ export class AccountPoolManager {
   /**
    * 跨盘桥接前置容量预检：检查目标网盘是否存在可用账号，以及最大可用剩余容量是否装得下待同步资源。
    */
-  inspectTargetQuotaCapacity(provider, { requiredBytes = 0, preferredAccountId = '', excludeIds = [] } = {}) {
+  inspectTargetQuotaCapacity(provider, { requiredBytes = 0, preferredAccountId = '', excludeIds = [], purpose = 'publish_share' } = {}) {
     const pid = String(provider || '').trim().toLowerCase();
     const exclude = new Set(Array.isArray(excludeIds) ? excludeIds.map(String) : []);
     const nowMs = Date.now();
@@ -553,6 +777,7 @@ export class AccountPoolManager {
 
     const healthy = rows.filter((r) => {
       if (exclude.has(String(r.id))) return false;
+      if (purpose === 'publish_share' && normalizePoolRole(r.pool_role) === 'bridge_only') return false;
       const st = String(r.status || '').trim().toLowerCase();
       if (AUTH_OR_ERROR_STATUSES.has(st) || st === 'circuit_open') return false;
       const isLegacySpaceStatus = LEGACY_LOW_SPACE_STATUSES.has(st);
@@ -649,8 +874,13 @@ export class AccountPoolManager {
     };
   }
 
-  /** 清理指定账号或全部活跃账号临时转存目录（支持 provider 与 TTL 过滤） */
-  async cleanupTempSpace({ accountId = '', provider = '', forceAll = false } = {}) {
+  /**
+   * 清理指定账号或全部活跃账号的临时过桥转存目录（P0-2 三道防误删安全铁闸）：
+   * 1. 硬禁扫描发布区（/HeyangPan_Published、右豹 4 字关键词目录、/HeyangPan_Archive、根目录 /）；
+   * 2. 删除前反查 library_links 活跃引用（remote_path 相等或父子包含的一律跳过保护）；
+   * 3. 统一走 parseCloudFileTimeMs + shouldExpireCloudTempEntry：时间戳缺失/NaN 一律 Fail-Closed 返回 false（除非 forceBridgeTmp=true 且严格处于 /HeyangPan_Bridge_Tmp 内）！
+   */
+  async cleanupTempSpace({ accountId = '', provider = '', forceAll = false, forceBridgeTmp = false } = {}) {
     let rows;
     if (accountId) {
       rows = [this.getAccountRow(accountId)].filter(Boolean);
@@ -662,6 +892,40 @@ export class AccountPoolManager {
       rows = this.db.db.prepare("SELECT * FROM pool_accounts WHERE enabled = 1 AND credential_enc != ''").all();
     }
 
+    // 汇总全部迅雷右豹关键词目录与 library_links 活跃引用路径，构建防误删白名单
+    const allXlRows = this.db.db.prepare("SELECT xunlei_keyword_dir, extra_json FROM pool_accounts WHERE provider = 'xunlei'").all();
+    const xunleiKeywordDirs = [];
+    const globalXlKw = sanitizeXunleiKeywordDir(this.db?.getPreference?.('xunleiKeywordDir') || '');
+    if (globalXlKw) xunleiKeywordDirs.push(globalXlKw);
+    for (const r of allXlRows) {
+      const kw = sanitizeXunleiKeywordDir(r.xunlei_keyword_dir || safeJsonParse(r.extra_json, {})?.xunleiKeywordDir || '');
+      if (kw) xunleiKeywordDirs.push(kw);
+    }
+
+    let activeLinkRows = [];
+    try {
+      activeLinkRows = this.db.db
+        .prepare("SELECT account_id, provider, remote_path FROM library_links WHERE remote_path != '' AND status != 'dead' AND is_void = 0")
+        .all();
+    } catch {
+      activeLinkRows = [];
+    }
+
+    const isReferencedByActiveLink = (accRow, candidatePath) => {
+      const normCand = `/${String(candidatePath || '').replace(/\\/g, '/').replace(/^\/+|\/+$/g, '')}`.toLowerCase();
+      if (!normCand || normCand === '/') return true;
+      for (const lr of activeLinkRows) {
+        if (lr.account_id && lr.account_id !== accRow.id) continue;
+        if (lr.provider && String(lr.provider).toLowerCase() !== String(accRow.provider).toLowerCase()) continue;
+        const normActive = `/${String(lr.remote_path || '').replace(/\\/g, '/').replace(/^\/+|\/+$/g, '')}`.toLowerCase();
+        if (!normActive || normActive === '/') continue;
+        if (normActive === normCand || normActive.startsWith(`${normCand}/`) || normCand.startsWith(`${normActive}/`)) {
+          return true;
+        }
+      }
+      return false;
+    };
+
     const summary = [];
     for (const row of rows) {
       const client = this._createClientForRow(row);
@@ -669,7 +933,27 @@ export class AccountPoolManager {
         summary.push({ accountId: row.id, provider: row.provider, skipped: true, reason: '不支持云端清理接口' });
         continue;
       }
-      const tempDirName = String(row.temp_dir || '/HeyangPan_Temp').replace(/^\/+|\/+$/g, '') || 'HeyangPan_Temp';
+
+      const configuredTemp = String(row.temp_dir || `/${BRIDGE_TMP_CLOUD_ROOT}`).replace(/\\/g, '/').replace(/^\/+|\/+$/g, '');
+      // 铁闸 1：若 temp_dir 被误设为发布区或根目录，拒绝扫描该路径，自动收敛至安全过桥临时区 HeyangPan_Bridge_Tmp
+      if (!configuredTemp || isPublishedCloudPath(`/${configuredTemp}`, { xunleiKeywordDirs })) {
+        summary.push({
+          accountId: row.id,
+          provider: row.provider,
+          ok: true,
+          skipped: true,
+          deletedCount: 0,
+          protectedPublishedZone: true,
+          reason: `已拦截扫描受保护发布区 /${configuredTemp}`,
+        });
+        continue;
+      }
+
+      const tempDirName = configuredTemp;
+      const tempSegs = tempDirName.split('/').map((s) => s.trim()).filter(Boolean);
+      const isDedicatedBridgeTmp =
+        tempSegs.length > 0 && tempSegs[0].toLowerCase() === BRIDGE_TMP_CLOUD_ROOT.toLowerCase();
+      const allowForceWithoutTimestamp = Boolean((forceBridgeTmp || forceAll) && isDedicatedBridgeTmp);
       const ttlMs = Math.max(1, Number(row.temp_ttl_hours || 24)) * 3600 * 1000;
       const cutoffMs = Date.now() - ttlMs;
 
@@ -678,18 +962,52 @@ export class AccountPoolManager {
         if (row.provider === 'baidu') {
           listed = await client.listDir({ dir: `/${tempDirName}` });
         } else {
-          const dirRes = typeof client.ensureDir === 'function' ? await client.ensureDir({ dirName: tempDirName }) : null;
-          if (!dirRes?.ok) {
-            summary.push({ accountId: row.id, provider: row.provider, ok: false, message: dirRes?.message || '定位临时目录失败' });
+          // 优先通过只读 listDir 逐级向下定位临时目录（支持多级 temp_dir 路径），避免无故新建空目录；任一层级不存在则说明无临时残留
+          const listByDirId = async (parentIdVal, isRoot = false) => {
+            if (row.provider === 'xunlei') {
+              return client.listDir({ parentId: isRoot ? '' : parentIdVal, limit: 200 });
+            }
+            if (row.provider === 'aliyun') {
+              return client.listDir({ parentFileId: isRoot ? 'root' : parentIdVal, limit: 200 });
+            }
+            if (row.provider === 'caiyun') {
+              return client.listDir({ parentFileId: isRoot ? '/' : parentIdVal, pageSize: 200 });
+            }
+            return client.listDir({ pdirFid: isRoot ? '0' : parentIdVal, page: 1, size: 200 });
+          };
+
+          let curDirId = '';
+          let missingSegment = false;
+          let walkErrMsg = '';
+          for (let si = 0; si < tempSegs.length; si += 1) {
+            const seg = tempSegs[si];
+            const stepListed = await listByDirId(curDirId, si === 0);
+            if (!stepListed?.ok) {
+              walkErrMsg = stepListed?.message || (si === 0 ? '列根目录失败' : `列目录 /${tempSegs.slice(0, si).join('/')} 失败`);
+              break;
+            }
+            const foundDir = (stepListed.files || []).find(
+              (f) => Boolean(f.dir) && String(f.file_name || f.name || '').trim().toLowerCase() === seg.toLowerCase()
+            );
+            if (!foundDir) {
+              missingSegment = true;
+              break;
+            }
+            curDirId = String(foundDir.fid || foundDir.file_id || foundDir.id || '').trim();
+            if (!curDirId) {
+              missingSegment = true;
+              break;
+            }
+          }
+          if (walkErrMsg) {
+            summary.push({ accountId: row.id, provider: row.provider, ok: false, message: walkErrMsg });
             continue;
           }
-          const dirId = dirRes.fid || dirRes.file_id || dirRes.id || '0';
-          listed =
-            row.provider === 'xunlei'
-              ? await client.listDir({ parentId: dirId })
-              : row.provider === 'aliyun' || row.provider === 'caiyun'
-                ? await client.listDir({ parentFileId: dirId })
-                : await client.listDir({ pdirFid: dirId });
+          if (missingSegment || !curDirId) {
+            summary.push({ accountId: row.id, provider: row.provider, ok: true, deletedCount: 0, message: '临时区不存在或已清空' });
+            continue;
+          }
+          listed = await listByDirId(curDirId, false);
         }
 
         if (!listed?.ok) {
@@ -697,16 +1015,39 @@ export class AccountPoolManager {
           continue;
         }
 
+        let protectedActiveCount = 0;
+        let protectedMissingTimeCount = 0;
         const targets = (listed.files || []).filter((f) => {
-          if (forceAll) return true;
-          const updatedMs = Number(f.updated_at || 0);
-          if (!updatedMs) return true;
-          const normalizedMs = updatedMs < 1e12 ? updatedMs * 1000 : updatedMs;
-          return normalizedMs <= cutoffMs;
+          const entryName = String(f.file_name || f.server_filename || f.name || '').trim();
+          const candidatePath = String(f.path || `/${tempDirName}/${entryName}`);
+          if (isPublishedCloudPath(candidatePath, { xunleiKeywordDirs })) {
+            return false;
+          }
+          if (this.isBridgeJobActive(entryName) || this.isBridgeJobActive(candidatePath)) {
+            protectedActiveCount += 1;
+            return false;
+          }
+          if (isReferencedByActiveLink(row, candidatePath)) {
+            protectedActiveCount += 1;
+            return false;
+          }
+          const expired = shouldExpireCloudTempEntry(f, cutoffMs, { forceBridgeTmp: allowForceWithoutTimestamp });
+          if (!expired) {
+            protectedMissingTimeCount += 1;
+          }
+          return expired;
         });
 
         if (targets.length === 0) {
-          summary.push({ accountId: row.id, provider: row.provider, ok: true, deletedCount: 0, message: '临时区无过期文件' });
+          summary.push({
+            accountId: row.id,
+            provider: row.provider,
+            ok: true,
+            deletedCount: 0,
+            protectedActiveCount,
+            protectedOrUnexpiredCount: protectedMissingTimeCount,
+            message: '临时区无符合过期条件的未引用文件',
+          });
           continue;
         }
 
@@ -717,7 +1058,13 @@ export class AccountPoolManager {
 
         if (delRes.ok) {
           await this.probeAccount(row.id).catch(() => {});
-          summary.push({ accountId: row.id, provider: row.provider, ok: true, deletedCount: targets.length });
+          summary.push({
+            accountId: row.id,
+            provider: row.provider,
+            ok: true,
+            deletedCount: targets.length,
+            protectedActiveCount,
+          });
         } else {
           summary.push({ accountId: row.id, provider: row.provider, ok: false, message: delRes.message || '删除失败' });
         }
@@ -745,8 +1092,13 @@ export class AccountPoolManager {
     attachBrandKit = undefined,
     brandKitAssetIds = null,
     brandKitPlacement = '',
+    attachGeiliTokenDir = undefined,
+    geiliTokenDirName = '',
     privateOnly = false,
     selectedFids = [],
+    enforceXunleiKeywordDir = true,
+    allowUnconfiguredXunleiKeyword = false,
+    jobId = '',
   } = {}) {
     const targetProvider = String(provider || detectNetdiskProvider(shareUrl)).trim().toLowerCase();
     const meta = getProviderMeta(targetProvider);
@@ -760,24 +1112,44 @@ export class AccountPoolManager {
     }
 
     const preferredAccountId = String(accountId || '').trim();
+    if (targetProvider === 'xunlei' && !privateOnly) {
+      const xlPre = this.validateXunleiPublishPreflight({
+        accountId: preferredAccountId,
+        provider: 'xunlei',
+        requiredBytes,
+        privateOnly,
+        createShare: true,
+        enforceKeywordDir: enforceXunleiKeywordDir !== false,
+        allowUnconfiguredXunleiKeyword,
+      });
+      if (!xlPre.ok) return xlPre;
+    }
+
     const triedIds = [];
     const attempts = [];
+    const relayJobId = String(jobId || createId('pub')).replace(/[^A-Za-z0-9_-]/g, '');
 
     const hardNeed = Math.max(SPACE_EXHAUSTED_BYTES, Math.max(0, Number(requiredBytes || 0)));
 
     for (let round = 0; round < 6; round++) {
-      let row = this.selectNextAccount(targetProvider, { requiredBytes, excludeIds: triedIds, preferredAccountId });
-      // 如果因真正爆盘 (< 20 MiB) 或装不下 requiredBytes 没有直接候选，尝试清理临时区回收空间再检
+      let row = this.selectNextAccount(targetProvider, {
+        requiredBytes,
+        excludeIds: triedIds,
+        preferredAccountId,
+        purpose: 'publish_share',
+      });
+      // 如果因真正爆盘 (< 20 MiB) 或装不下 requiredBytes 没有直接候选，尝试清理临时过桥区回收空间再检
       if (!row) {
         const exhaustedCandidate = this.selectNextAccount(targetProvider, {
           requiredBytes,
           excludeIds: triedIds,
           ignoreSpaceCheck: true,
           preferredAccountId,
+          purpose: 'publish_share',
         });
         if (!exhaustedCandidate) break;
         if (Number(exhaustedCandidate.quota_total_bytes || 0) > 0 && Number(exhaustedCandidate.quota_free_bytes || 0) < hardNeed) {
-          await this.cleanupTempSpace({ accountId: exhaustedCandidate.id, forceAll: true });
+          await this.cleanupTempSpace({ accountId: exhaustedCandidate.id, forceBridgeTmp: true });
           const refreshed = this.getAccountRow(exhaustedCandidate.id);
           if (refreshed && Number(refreshed.quota_free_bytes || 0) < hardNeed) {
             triedIds.push(refreshed.id);
@@ -802,7 +1174,6 @@ export class AccountPoolManager {
       const client = this._createClientForRow(row);
       if (!client) continue;
 
-      // 爆盘/单文件容量兜底校验：仅当真正不足 20 MiB 或装不下当前文件时跳过，不再一刀切按警戒线熔断踢出在线盘
       if (Number(row.quota_total_bytes || 0) > 0 && Number(row.quota_free_bytes || 0) < hardNeed) {
         attempts.push({
           accountId: row.id,
@@ -812,11 +1183,19 @@ export class AccountPoolManager {
         continue;
       }
 
-      const tempDirName = String(row.temp_dir || '/HeyangPan_Temp').replace(/^\/+|\/+$/g, '') || 'HeyangPan_Temp';
+      // P0-2 + P1-5：对外建链资产一律落 /HeyangPan_Published/<YYYY-MM>/<slug_or_jobId>（迅雷右豹号落 /<4字右豹目录>/<slug_or_jobId>）
+      const effXlKwDir = row.provider === 'xunlei' ? this.resolveEffectiveXunleiKeywordDir(row) : '';
+      const publishCloudDir = buildPublishedCloudDir({
+        provider: row.provider,
+        xunleiKeywordDir: effXlKwDir,
+        jobId: relayJobId,
+        slug: title ? `${truncateNameByUtf8Bytes(title, 60, { preserveExt: false, fallback: '' })}_${relayJobId.slice(-6)}` : relayJobId,
+      });
+      const publishDirRel = publishCloudDir.replace(/^\/+|\/+$/g, '');
       const dirRes =
         typeof client.ensureDir === 'function'
-          ? await client.ensureDir(row.provider === 'baidu' ? { dir: `/${tempDirName}` } : { dirName: tempDirName })
-          : { ok: true, fid: '0', dir: `/${tempDirName}` };
+          ? await client.ensureDir(row.provider === 'baidu' ? { dir: publishCloudDir } : { dirName: publishDirRel })
+          : { ok: true, fid: '0', dir: publishCloudDir };
 
       if (!dirRes.ok) {
         if (dirRes.code === 'AUTH_EXPIRED' || dirRes.code === 'RATE_LIMITED') {
@@ -828,9 +1207,13 @@ export class AccountPoolManager {
         continue;
       }
 
+      const resolvedDirId = String(dirRes.fid || dirRes.file_id || dirRes.id || '0');
+      const resolvedDirPath = String(dirRes.dir || dirRes.path || publishCloudDir);
+
+      // P1-3：百度同盘转存同步传入 cleanAds
       const transferArg =
         row.provider === 'baidu'
-          ? { shareUrl, passcode, toDir: dirRes.dir || `/${tempDirName}`, selectedFids }
+          ? { shareUrl, passcode, toDir: resolvedDirPath, cleanAds, selectedFids }
           : row.provider === 'xunlei'
             ? { shareUrl, passcode, toParentId: dirRes.id || dirRes.fid || '', cleanAds, selectedFids }
             : row.provider === 'aliyun' || row.provider === 'caiyun'
@@ -848,9 +1231,9 @@ export class AccountPoolManager {
         continue;
       }
 
-      // 时机 2（Tab 1 同盘转存换链）：转存完成后、调用 createShareLink 生成新分享链前，自动上传启用品牌配套件至目标目录
       let brandKitAttached = [];
       let brandKitWarnings = [];
+      const brandKitUploadedFids = [];
       const baseSavedFids = Array.isArray(trRes.saved_fids) ? trRes.saved_fids : Array.isArray(trRes.saved_fs_ids) ? trRes.saved_fs_ids : [];
       const baseSavedFsIds = Array.isArray(trRes.saved_fs_ids) ? trRes.saved_fs_ids : baseSavedFids;
       let shareFids = [...baseSavedFids];
@@ -869,16 +1252,18 @@ export class AccountPoolManager {
           const bkRes = await this.brandKit.uploadPlanToRemoteDir({
             client,
             provider: targetProvider,
-            dirId: String(dirRes.fid || dirRes.file_id || dirRes.id || '0'),
-            dirPath: String(dirRes.dir || `/${tempDirName}`),
+            dirId: resolvedDirId,
+            dirPath: resolvedDirPath,
             plan: brandPlan,
           });
           brandKitAttached = bkRes.attached || [];
           brandKitWarnings = bkRes.warnings || [];
           if (brandPlan.placement === 'subfolder' && bkRes.subfolderFid) {
+            brandKitUploadedFids.push(String(bkRes.subfolderFid));
             shareFids = [bkRes.subfolderFid, ...shareFids];
             shareFsIds = [bkRes.subfolderFid, ...shareFsIds];
           } else if (bkRes.uploadedFids.length > 0 || bkRes.uploadedFsIds.length > 0) {
+            brandKitUploadedFids.push(...bkRes.uploadedFids.map(String));
             if (bkRes.uploadedFids.length > 0) {
               shareFids = [...bkRes.uploadedFids, ...shareFids];
             }
@@ -889,8 +1274,36 @@ export class AccountPoolManager {
             }
           }
         }
+
+        // 利器 ④：给梨加速器右豹 PC 口令空目录一键夹带
+        if (typeof this.brandKit.ensureGeiliTokenDirInRemote === 'function') {
+          const geiliRes = await this.brandKit.ensureGeiliTokenDirInRemote({
+            client,
+            provider: targetProvider,
+            dirId: resolvedDirId,
+            dirPath: resolvedDirPath,
+            override: attachGeiliTokenDir,
+            customDirName: geiliTokenDirName,
+            privateOnly,
+          });
+          if (geiliRes?.created && geiliRes.dirId) {
+            brandKitUploadedFids.push(String(geiliRes.dirId));
+            shareFids = [geiliRes.dirId, ...shareFids];
+            shareFsIds = [geiliRes.fsId || geiliRes.dirId, ...shareFsIds];
+            brandKitAttached.push({
+              kind: 'geili_token_dir',
+              displayName: geiliRes.dirName,
+              fileName: geiliRes.dirName,
+              fid: geiliRes.dirId,
+              remotePath: geiliRes.dirPath,
+            });
+          } else if (geiliRes?.warning) {
+            brandKitWarnings.push(geiliRes.warning);
+          }
+        }
       }
 
+      // 迅雷右豹：若配置了 4 字关键词目录且拿到专属父目录 ID，优先分享专属目录或其中文件（确保右豹归因路径处于 4 字关键词目录下）
       const shareRes = await client.createShareLink({
         fids: shareFids,
         fsIds: shareFsIds,
@@ -898,9 +1311,9 @@ export class AccountPoolManager {
         title: title || trRes.share_title || '禾杨云盘工坊资料',
       });
       if (!shareRes.ok) {
-        // 若云端转存已成功，仅因网盘账号未实名认证（如 UC_REAL_NAME_REQUIRED / CAIYUN_REAL_NAME_REQUIRED）
-        // 或阿里云盘官方禁分享文件后缀（ALIYUN_SHARE_EXT_FORBIDDEN）无法创建公开分享链，
-        // 保留已存盘事实返回 savedNoShare，让资料库与任务芯片优雅展示已存盘状态而非标红失败！
+        const isDailyLimit =
+          shareRes.code === 'ALIYUN_SHARE_DAILY_LIMIT' ||
+          /share_link\s*create\s*daily\s*limit\s*exceeded|DailyLimitExceeded|daily[\s_.-]*limit/i.test(String(shareRes.message || ''));
         const isExtForbidden =
           shareRes.code === 'ALIYUN_SHARE_EXT_FORBIDDEN' ||
           /with extension .* share not allowed|FileExtensionNotSupported|ShareLinkForbidden/i.test(String(shareRes.message || ''));
@@ -908,26 +1321,57 @@ export class AccountPoolManager {
           shareRes.code === 'UC_REAL_NAME_REQUIRED' ||
           shareRes.code === 'CAIYUN_REAL_NAME_REQUIRED' ||
           /未实名|实名认证/.test(String(shareRes.message || ''));
-        if (isExtForbidden || isRealNameReq) {
+
+        // P1-9：阿里云盘触发每日分享建链上限时，自动 tripCircuit 冷却 6 小时以便后续任务自动切备用号，同时保留本次已存盘状态！
+        if (isDailyLimit) {
+          this.tripCircuit(row.id, {
+            reason: shareRes.message || '阿里云盘触发每日公开分享建链上限，已自动冷却切换备用号',
+            cooldownMinutes: 360,
+          });
+        }
+
+        if (isDailyLimit || isExtForbidden || isRealNameReq) {
+          const outCode = isDailyLimit
+            ? 'ALIYUN_SHARE_DAILY_LIMIT'
+            : isExtForbidden
+              ? 'ALIYUN_SHARE_EXT_FORBIDDEN'
+              : (shareRes.code || 'UC_REAL_NAME_REQUIRED');
           return {
             ok: true,
             savedNoShare: true,
             needRealName: isRealNameReq,
+            dailyLimitExceeded: isDailyLimit,
             status: 'saved_no_share',
             provider: targetProvider,
             accountId: row.id,
             accountName: row.name,
             shareUrl: '',
             passcode: '',
-            remotePath: String(dirRes.dir || `/${tempDirName}`),
+            clipboardToken: '',
+            remotePath: resolvedDirPath,
+            savedDirId: resolvedDirId,
+            savedDirPath: resolvedDirPath,
+            baseSavedFids,
+            savedFids: baseSavedFids,
+            savedPaths: trRes.saved_paths || [],
+            brandKitUploadedFids,
+            xunleiKeywordDirVerified: targetProvider === 'xunlei' ? Boolean(effXlKwDir) : false,
             title: title || trRes.share_title || '',
-            code: isExtForbidden ? 'ALIYUN_SHARE_EXT_FORBIDDEN' : (shareRes.code || 'UC_REAL_NAME_REQUIRED'),
-            message: isExtForbidden ? '已存盘（阿里禁分享此后缀）' : '已存盘（待实名建链）',
+            code: outCode,
+            message: isDailyLimit
+              ? '已存盘（今日建链达上限，该号已自动冷却）'
+              : isExtForbidden
+                ? '已存盘（阿里禁分享此后缀）'
+                : '已存盘（待实名建链）',
             shareError: {
-              code: isExtForbidden ? 'ALIYUN_SHARE_EXT_FORBIDDEN' : (shareRes.code || 'UC_REAL_NAME_REQUIRED'),
+              code: outCode,
               message: shareRes.message || '',
             },
-            cleanedAdCount: Array.isArray(trRes.cleaned_ad_fids) ? trRes.cleaned_ad_fids.length : 0,
+            cleanedAdCount: Array.isArray(trRes.cleaned_ad_fids)
+              ? trRes.cleaned_ad_fids.length
+              : Array.isArray(trRes.cleaned_ad_paths)
+                ? trRes.cleaned_ad_paths.length
+                : 0,
             brandKitAttached,
             brandKitWarnings,
             attempts,
@@ -940,6 +1384,7 @@ export class AccountPoolManager {
         continue;
       }
 
+      const clipboardToken = String(shareRes.clipboard_token || '').trim();
       this._emit('topology.pulse', {
         type: 'relay_success',
         provider: targetProvider,
@@ -955,8 +1400,21 @@ export class AccountPoolManager {
         accountName: row.name,
         shareUrl: shareRes.share_url,
         passcode: shareRes.passcode || '',
+        clipboardToken,
+        remotePath: resolvedDirPath,
+        savedDirId: resolvedDirId,
+        savedDirPath: resolvedDirPath,
+        baseSavedFids,
+        savedFids: baseSavedFids,
+        savedPaths: trRes.saved_paths || [],
+        brandKitUploadedFids,
+        xunleiKeywordDirVerified: targetProvider === 'xunlei' ? Boolean(effXlKwDir) : false,
         title: title || trRes.share_title || shareRes.title || '',
-        cleanedAdCount: Array.isArray(trRes.cleaned_ad_fids) ? trRes.cleaned_ad_fids.length : 0,
+        cleanedAdCount: Array.isArray(trRes.cleaned_ad_fids)
+          ? trRes.cleaned_ad_fids.length
+          : Array.isArray(trRes.cleaned_ad_paths)
+            ? trRes.cleaned_ad_paths.length
+            : 0,
         brandKitAttached,
         brandKitWarnings,
         attempts,
@@ -986,8 +1444,29 @@ export class AccountPoolManager {
     fileName = '',
     onProgress = null,
     brandKitPlan = null,
+    attachGeiliTokenDir = undefined,
+    geiliTokenDirName = '',
+    enforceXunleiKeywordDir = true,
+    allowUnconfiguredXunleiKeyword = false,
   } = {}) {
     const pid = String(provider || '').trim().toLowerCase();
+    if (pid === 'xunlei' && createShare && enforceXunleiKeywordDir !== false) {
+      let fileBytes = 0;
+      try {
+        if (localPath && fs.existsSync(localPath)) fileBytes = fs.statSync(localPath).size;
+      } catch {
+        fileBytes = 0;
+      }
+      const xlPre = this.validateXunleiPublishPreflight({
+        accountId: String(accountId || '').trim(),
+        provider: 'xunlei',
+        requiredBytes: fileBytes,
+        createShare: true,
+        enforceKeywordDir: true,
+        allowUnconfiguredXunleiKeyword,
+      });
+      if (!xlPre.ok) return xlPre;
+    }
     const meta = getProviderMeta(pid);
     if (!meta || !meta.capabilities.includes('direct_upload')) {
       return {
@@ -998,7 +1477,10 @@ export class AccountPoolManager {
       };
     }
 
-    const row = this.selectNextAccount(pid, { preferredAccountId: String(accountId || '').trim() });
+    const row = this.selectNextAccount(pid, {
+      preferredAccountId: String(accountId || '').trim(),
+      purpose: createShare ? 'publish_share' : 'any',
+    });
     if (!row) {
       return {
         ok: false,
@@ -1012,7 +1494,18 @@ export class AccountPoolManager {
       return { ok: false, code: 'CAPABILITY_UNSUPPORTED', provider: pid, message: `${meta.name} 驱动未提供本地直传实现` };
     }
 
-    const cleanDirName = String(remoteDir || '/HeyangPan_Archive').replace(/^\/+|\/+$/g, '') || 'HeyangPan_Archive';
+    const effXlKwDir = pid === 'xunlei' && createShare ? this.resolveEffectiveXunleiKeywordDir(row) : '';
+    const defaultPublishDir =
+      pid === 'google_drive'
+        ? 'HeyangPan_ColdBackup'
+        : effXlKwDir
+          ? `/${effXlKwDir}`
+          : `/${PUBLISHED_CLOUD_ROOT}/${new Date().getFullYear()}-${String(new Date().getMonth() + 1).padStart(2, '0')}`;
+    const rawRemoteDir =
+      !remoteDir || remoteDir === '/HeyangPan_Archive'
+        ? defaultPublishDir
+        : remoteDir;
+    const cleanDirName = String(rawRemoteDir).replace(/^\/+|\/+$/g, '') || PUBLISHED_CLOUD_ROOT;
     // 若传入本地文件夹且驱动非 Google Drive 原生目录直传（或需按结构逐文件同步），自动转交 uploadLocalDirectory 递归保原目录结构上传
     if (localPath && fs.existsSync(localPath) && fs.statSync(localPath).isDirectory() && pid !== 'google_drive') {
       return this.uploadLocalDirectory({
@@ -1023,6 +1516,10 @@ export class AccountPoolManager {
         createShare,
         title,
         brandKitPlan,
+        attachGeiliTokenDir,
+        geiliTokenDirName,
+        enforceXunleiKeywordDir,
+        allowUnconfiguredXunleiKeyword,
         onProgress,
       });
     }
@@ -1093,6 +1590,38 @@ export class AccountPoolManager {
       }
     }
 
+    if (
+      this.brandKit &&
+      createShare &&
+      pid !== 'google_drive' &&
+      typeof this.brandKit.ensureGeiliTokenDirInRemote === 'function'
+    ) {
+      const geiliRes = await this.brandKit.ensureGeiliTokenDirInRemote({
+        client,
+        provider: pid,
+        dirId: resolvedDirId,
+        dirPath: resolvedDirPath,
+        override: attachGeiliTokenDir,
+        customDirName: geiliTokenDirName,
+        privateOnly: !createShare,
+      });
+      if (geiliRes?.created && (geiliRes.dirId || geiliRes.fsId)) {
+        const gFid = String(geiliRes.dirId || geiliRes.fsId);
+        const gFsId = geiliRes.fsId || geiliRes.dirId;
+        shareFids = [gFid, ...shareFids];
+        shareFsIds = [gFsId, ...shareFsIds];
+        brandKitAttached.push({
+          kind: 'geili_token_dir',
+          displayName: geiliRes.dirName,
+          fileName: geiliRes.dirName,
+          fid: gFid,
+          remotePath: geiliRes.dirPath,
+        });
+      } else if (geiliRes?.warning) {
+        brandKitWarnings.push(geiliRes.warning);
+      }
+    }
+
     let share = null;
     let shareError = null;
     if (createShare && meta.capabilities.includes('share_link') && shareFids.length > 0) {
@@ -1104,8 +1633,15 @@ export class AccountPoolManager {
         isDir: false,
       });
       if (shareRes?.ok && shareRes.share_url) {
-        share = { shareUrl: shareRes.share_url, passcode: shareRes.passcode || '' };
+        share = {
+          shareUrl: shareRes.share_url,
+          passcode: shareRes.passcode || '',
+          clipboardToken: String(shareRes.clipboard_token || '').trim(),
+        };
       } else if (shareRes) {
+        if (shareRes.code === 'ALIYUN_SHARE_DAILY_LIMIT') {
+          this.tripCircuit(row.id, { reason: shareRes.message || '阿里云盘触发每日公开分享建链上限', cooldownMinutes: 360 });
+        }
         shareError = { code: shareRes.code || 'SHARE_FAILED', message: shareRes.message || '' };
       }
     }
@@ -1134,6 +1670,8 @@ export class AccountPoolManager {
       upload: { ...uploadRes, verified },
       share,
       shareError,
+      clipboardToken: String(share?.clipboardToken || ''),
+      xunleiKeywordDirVerified: Boolean(effXlKwDir),
       brandKitAttached,
       brandKitWarnings,
     };
@@ -1155,10 +1693,24 @@ export class AccountPoolManager {
     title = '',
     cleanAds = true,
     brandKitPlan = null,
+    attachGeiliTokenDir = undefined,
+    geiliTokenDirName = '',
+    enforceXunleiKeywordDir = true,
+    allowUnconfiguredXunleiKeyword = false,
     onProgress = null,
     isCancelled = () => false,
   } = {}) {
     const pid = String(provider || '').trim().toLowerCase();
+    if (pid === 'xunlei' && createShare && enforceXunleiKeywordDir !== false) {
+      const xlPre = this.validateXunleiPublishPreflight({
+        accountId: String(accountId || '').trim(),
+        provider: 'xunlei',
+        createShare: true,
+        enforceKeywordDir: true,
+        allowUnconfiguredXunleiKeyword,
+      });
+      if (!xlPre.ok) return xlPre;
+    }
     const meta = getProviderMeta(pid);
     if (!meta || !meta.capabilities.includes('direct_upload')) {
       return { ok: false, code: 'CAPABILITY_UNSUPPORTED', provider: pid, message: `${meta?.name || pid} 暂不支持本地目录直传` };
@@ -1168,7 +1720,10 @@ export class AccountPoolManager {
       return { ok: false, code: 'DIR_NOT_FOUND', provider: pid, message: `待上传本地目录不存在: ${targetDir}` };
     }
 
-    const row = this.selectNextAccount(pid, { preferredAccountId: String(accountId || '').trim() });
+    const row = this.selectNextAccount(pid, {
+      preferredAccountId: String(accountId || '').trim(),
+      purpose: createShare ? 'publish_share' : 'any',
+    });
     if (!row) {
       return {
         ok: false,
@@ -1185,7 +1740,15 @@ export class AccountPoolManager {
     const topFolderName = String(folderName || path.basename(targetDir))
       .replace(/[<>:"/\\|?*\x00-\x1f]/g, '_')
       .trim() || 'HeyangArchive';
-    const baseClean = String(remoteDir || (pid === 'google_drive' ? 'HeyangPan_ColdBackup' : '/HeyangPan_Archive')).replace(/^\/+|\/+$/g, '');
+    const effXlKwDir = pid === 'xunlei' && createShare ? this.resolveEffectiveXunleiKeywordDir(row) : '';
+    const defaultBaseDir =
+      pid === 'google_drive'
+        ? 'HeyangPan_ColdBackup'
+        : effXlKwDir
+          ? `/${effXlKwDir}`
+          : `/${PUBLISHED_CLOUD_ROOT}/${new Date().getFullYear()}-${String(new Date().getMonth() + 1).padStart(2, '0')}`;
+    const effRemoteDir = !remoteDir || remoteDir === '/HeyangPan_Archive' ? defaultBaseDir : remoteDir;
+    const baseClean = String(effRemoteDir).replace(/^\/+|\/+$/g, '');
     const remoteRootRel = baseClean ? `${baseClean}/${topFolderName}` : topFolderName;
     const remoteRootPath = pid === 'google_drive' ? remoteRootRel : `/${remoteRootRel}`;
 
@@ -1394,6 +1957,28 @@ export class AccountPoolManager {
       brandKitAttached = bkRes.attached || [];
       brandKitWarnings = bkRes.warnings || [];
     }
+    if (this.brandKit && createShare && pid !== 'google_drive' && typeof this.brandKit.ensureGeiliTokenDirInRemote === 'function') {
+      const geiliRes = await this.brandKit.ensureGeiliTokenDirInRemote({
+        client,
+        provider: pid,
+        dirId: rootDirId,
+        dirPath: rootDirPath,
+        override: attachGeiliTokenDir,
+        customDirName: geiliTokenDirName,
+        privateOnly: !createShare,
+      });
+      if (geiliRes?.created && geiliRes.dirId) {
+        brandKitAttached.push({
+          kind: 'geili_token_dir',
+          displayName: geiliRes.dirName,
+          fileName: geiliRes.dirName,
+          fid: geiliRes.dirId,
+          remotePath: geiliRes.dirPath,
+        });
+      } else if (geiliRes?.warning) {
+        brandKitWarnings.push(geiliRes.warning);
+      }
+    }
 
     // 4. 对整个云端剧集顶层目录统一建链（若 mock 无目录 ID 则回退分享全部已传文件+品牌件）
     let share = null;
@@ -1414,8 +1999,15 @@ export class AccountPoolManager {
         isDir: Boolean(rootDirId && !['0', '/', 'root', ''].includes(rootDirId)),
       });
       if (shareRes?.ok && shareRes.share_url) {
-        share = { shareUrl: shareRes.share_url, passcode: shareRes.passcode || '' };
+        share = {
+          shareUrl: shareRes.share_url,
+          passcode: shareRes.passcode || '',
+          clipboardToken: String(shareRes.clipboard_token || '').trim(),
+        };
       } else if (shareRes) {
+        if (shareRes.code === 'ALIYUN_SHARE_DAILY_LIMIT') {
+          this.tripCircuit(row.id, { reason: shareRes.message || '阿里云盘触发每日公开分享建链上限', cooldownMinutes: 360 });
+        }
         shareError = { code: shareRes.code || 'SHARE_FAILED', message: shareRes.message || '' };
       }
     }
@@ -1461,6 +2053,7 @@ export class AccountPoolManager {
       },
       share,
       shareError,
+      xunleiKeywordDirVerified: Boolean(effXlKwDir),
       brandKitAttached,
       brandKitWarnings,
     };

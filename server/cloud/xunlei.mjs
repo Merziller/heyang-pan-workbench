@@ -13,6 +13,7 @@ import {
   DEFAULT_BROWSER_UA,
   computeFileHashes,
   delay,
+  doesCloudEntryMatchSourceNames,
   guessMimeType,
   isCloudAdFileName,
   readFileSlice,
@@ -618,15 +619,21 @@ export class XunleiPanHttpProvider extends BaseNetdiskProvider {
         };
       }
       if (!parsed.ok || (payload && payload.error)) {
+        const rawErrMsg = String(payload?.error_description || payload?.message || payload?.error || `迅雷接口异常 HTTP ${parsed.status}`);
+        const isDaily1GbLimit = /daily.*limit|upload.*limit|quota.*exceed|1\s*g(?:b|ib)|上传.*限额|今日.*上传.*上限/i.test(
+          `${errStr} ${rawErrMsg}`
+        );
         return {
           ok: false,
-          code: 'XUNLEI_API_ERROR',
+          code: isDaily1GbLimit ? 'XUNLEI_DAILY_UPLOAD_LIMIT_1GB' : 'XUNLEI_API_ERROR',
           mode: 'live_http',
           provider: 'xunlei',
           http_status: parsed.status,
           upstream_error: payload?.error || '',
           upstream_error_code: payload?.error_code ?? null,
-          message: sanitizeDiagnosticMessage(payload?.error_description || payload?.message || payload?.error || `迅雷接口异常 HTTP ${parsed.status}`),
+          message: isDaily1GbLimit
+            ? `迅雷网页/API 通道触发每日 1GB 上传限额（${sanitizeDiagnosticMessage(rawErrMsg)}），大体积合集建议优先走迅雷同盘转存或次日再传`
+            : sanitizeDiagnosticMessage(rawErrMsg),
         };
       }
       return { ok: true, code: 'OK', mode: 'live_http', provider: 'xunlei', http_status: parsed.status, data: payload ?? {} };
@@ -733,6 +740,10 @@ export class XunleiPanHttpProvider extends BaseNetdiskProvider {
         size: Number(f.size || 0),
         phase: String(f.phase || ''),
         hash: String(f.hash || ''),
+        created_time: String(f.created_time || ''),
+        modified_time: String(f.modified_time || ''),
+        mod_time: String(f.modified_time || f.created_time || ''),
+        updated_at: String(f.modified_time || f.created_time || ''),
         folder_type: String(f.folder_type || ''),
         writable: f.writable !== false,
         system: Boolean(f.system),
@@ -821,26 +832,92 @@ export class XunleiPanHttpProvider extends BaseNetdiskProvider {
     return { ok: false, code: 'TASK_TIMEOUT', mode: 'live_http', provider: 'xunlei', task_id: tid, message: '迅雷任务超时' };
   }
 
-  async transferShareUrl({ shareUrl, passcode = '', toParentId = '', cleanAds = true, selectedFids = [] } = {}) {
+  async transferShareUrl({
+    shareUrl,
+    passcode = '',
+    toParentId = '',
+    cleanAds = true,
+    selectedFids = [],
+    pollDelaysMs = [400, 900, 1600],
+  } = {}) {
     if (!this.hasCredential()) return unconfiguredResult('xunlei');
     const parsed = parseXunleiShareUrl(shareUrl);
     if (!parsed.ok) return { ok: false, code: 'INVALID_SHARE_URL', mode: 'live_http', provider: 'xunlei', message: '无效的迅雷分享链接' };
     const effectivePass = String(passcode || parsed.passcode || '').trim();
     const selList = Array.isArray(selectedFids) ? selectedFids.filter(Boolean) : [];
     let fileIds = [];
+    let shareTitle = '';
+    const expectedSourceNames = [];
     if (selList.length > 0) {
-      fileIds = selList.map((s) => (typeof s === 'object' ? String(s.fid || s.id || s.fileId || '').trim() : String(s || '').trim())).filter(Boolean);
+      let needFetchNames = false;
+      for (const s of selList) {
+        const fid = typeof s === 'object' ? String(s.fid || s.id || s.fileId || '').trim() : String(s || '').trim();
+        if (!fid) continue;
+        fileIds.push(fid);
+        const sName = typeof s === 'object' ? String(s.name || s.file_name || s.fileName || '').trim() : '';
+        if (sName) expectedSourceNames.push(sName);
+        else needFetchNames = true;
+      }
+      if (needFetchNames && fileIds.length > 0) {
+        try {
+          const detailRes = await this._requestJson('GET', '/drive/v1/share', { query: { share_id: parsed.shareId, pass_code: effectivePass, limit: 100 } });
+          if (detailRes?.ok) {
+            shareTitle = String(detailRes.data?.title || '');
+            const allFiles = Array.isArray(detailRes.data?.files) ? detailRes.data.files : [];
+            const nameById = new Map(allFiles.map((f) => [String(f.id || ''), String(f.name || '').trim()]));
+            for (const fid of fileIds) {
+              const mapped = nameById.get(fid);
+              if (mapped && !expectedSourceNames.includes(mapped)) expectedSourceNames.push(mapped);
+            }
+          }
+        } catch {
+          // 忽略可选源文件名补查失败（无源文件名时差集回退保持 Fail-Closed）
+        }
+      }
     } else {
       const detailRes = await this._requestJson('GET', '/drive/v1/share', { query: { share_id: parsed.shareId, pass_code: effectivePass, limit: 100 } });
       if (!detailRes.ok) return detailRes;
+      shareTitle = String(detailRes.data?.title || '');
       const allFiles = Array.isArray(detailRes.data?.files) ? detailRes.data.files : [];
       const targetFiles = cleanAds ? allFiles.filter((f) => !isCloudAdFileName(f.name)) : allFiles;
       fileIds = targetFiles.map((f) => String(f.id || '')).filter(Boolean);
+      for (const f of targetFiles) {
+        const srcName = String(f.name || '').trim();
+        if (srcName) expectedSourceNames.push(srcName);
+      }
+      if (!shareTitle && targetFiles[0]?.name) shareTitle = String(targetFiles[0].name);
     }
     if (fileIds.length === 0) return { ok: false, code: 'EMPTY_SHARE', mode: 'live_http', provider: 'xunlei', message: '迅雷分享文件列表为空或已失效' };
 
+    const targetParentId = String(toParentId || '');
+    const sourceIdSet = new Set(fileIds.map(String));
+    const snapshotTargetDir = async (maxSnapPages = 5) => {
+      const collected = [];
+      let pageToken = '';
+      for (let p = 1; p <= maxSnapPages; p += 1) {
+        const res = await this.listDir({ parentId: targetParentId, limit: 200, pageToken });
+        if (!res?.ok || !Array.isArray(res.files)) return p === 1 ? null : collected;
+        collected.push(...res.files);
+        pageToken = String(res.next_page_token || '').trim();
+        if (!pageToken || res.files.length < 200) break;
+      }
+      return collected;
+    };
+
+    const beforeIdSet = new Set();
+    try {
+      const preFiles = await snapshotTargetDir(5);
+      if (Array.isArray(preFiles)) {
+        for (const f of preFiles) {
+          if (f.id) beforeIdSet.add(String(f.id));
+        }
+      }
+    } catch {
+      // ignore pre-snapshot failure
+    }
+
     const restoreRes = await this._requestJson('POST', '/drive/v1/share/restore', {
-      body: { share_id: parsed.shareId, pass_code: effectivePass, file_ids: fileIds, parent_id: String(toParentId || ''), ancestor_ids: [] },
+      body: { share_id: parsed.shareId, pass_code: effectivePass, file_ids: fileIds, parent_id: targetParentId, ancestor_ids: [] },
     });
     if (!restoreRes.ok) return restoreRes;
 
@@ -852,15 +929,101 @@ export class XunleiPanHttpProvider extends BaseNetdiskProvider {
       taskData = polled.data || taskData;
     }
 
-    const savedIds = Array.isArray(taskData?.file_ids)
+    const rawCandidateIds = Array.isArray(taskData?.file_ids)
       ? taskData.file_ids.map(String)
-      : Array.isArray(restoreRes.data?.file_ids)
-        ? restoreRes.data.file_ids.map(String)
-        : taskData?.file_id
-          ? [String(taskData.file_id)]
-          : fileIds;
+      : Array.isArray(taskData?.params?.file_ids)
+        ? taskData.params.file_ids.map(String)
+        : Array.isArray(restoreRes.data?.file_ids)
+          ? restoreRes.data.file_ids.map(String)
+          : taskData?.file_id
+            ? [String(taskData.file_id)]
+            : [];
 
-    return { ok: true, code: 'OK', mode: 'live_http', provider: 'xunlei', share_id: parsed.shareId, to_parent_id: String(toParentId || ''), source_file_ids: fileIds, saved_fids: savedIds, task_id: taskId };
+    // 过滤掉与源分享他人 fileIds 完全重复的回显 ID
+    let savedIds = rawCandidateIds.filter((id) => id && !sourceIdSet.has(id));
+    let landedTopEntries = [];
+
+    if (savedIds.length === 0 || cleanAds) {
+      const delays = Array.isArray(pollDelaysMs) ? pollDelaysMs : [400, 900, 1600];
+      const savedIdSet = new Set(savedIds);
+      for (let attempt = 0; attempt <= delays.length; attempt += 1) {
+        const postFiles = await snapshotTargetDir(5);
+        if (Array.isArray(postFiles) && postFiles.length > 0) {
+          const fresh = postFiles.filter((f) => {
+            const fid = String(f.id || f.fid || '');
+            if (!fid || sourceIdSet.has(fid)) return false;
+            if (savedIdSet.size > 0) return savedIdSet.has(fid);
+            if (beforeIdSet.has(fid)) return false;
+            return doesCloudEntryMatchSourceNames(f.file_name || f.name, expectedSourceNames);
+          });
+          if (fresh.length > 0) {
+            landedTopEntries = fresh;
+            if (savedIds.length === 0) {
+              savedIds = fresh.map((f) => String(f.id || f.fid)).filter(Boolean);
+            }
+            break;
+          }
+        }
+        if (savedIds.length > 0) break;
+        if (attempt < delays.length && delays[attempt] > 0) {
+          await delay(delays[attempt]);
+        }
+      }
+    }
+
+    // P1-2：严禁回退拿源盘他人 fileIds 调用 createShareLink
+    if (savedIds.length === 0) {
+      return {
+        ok: false,
+        code: 'XUNLEI_RESTORE_ID_UNRESOLVED',
+        mode: 'live_http',
+        provider: 'xunlei',
+        share_id: parsed.shareId,
+        to_parent_id: targetParentId,
+        message: '迅雷异步转存尚未返回我方盘内新文件 ID，已拒绝拿他人源 fileIds 建链',
+      };
+    }
+
+    // 递归清理已转存文件夹内的深层引流广告
+    const cleanedAdFids = [];
+    if (cleanAds && landedTopEntries.some((f) => f.dir)) {
+      const adIds = new Set();
+      const scanXlSubtree = async (dirId, depth) => {
+        if (!dirId || depth > 4) return;
+        const sub = await this.listDir({ parentId: dirId, limit: 200 });
+        if (!sub?.ok || !Array.isArray(sub.files)) return;
+        for (const it of sub.files) {
+          const id = String(it.id || it.fid || '');
+          if (!id) continue;
+          if (!it.dir && isCloudAdFileName(it.file_name)) {
+            adIds.add(id);
+          } else if (it.dir && depth < 4) {
+            await scanXlSubtree(id, depth + 1);
+          }
+        }
+      };
+      for (const top of landedTopEntries) {
+        if (top.dir) await scanXlSubtree(String(top.id || top.fid), 1);
+      }
+      if (adIds.size > 0) {
+        const delRes = await this.deleteFiles({ fileIds: [...adIds] });
+        if (delRes?.ok) cleanedAdFids.push(...adIds);
+      }
+    }
+
+    return {
+      ok: true,
+      code: 'OK',
+      mode: 'live_http',
+      provider: 'xunlei',
+      share_id: parsed.shareId,
+      share_title: shareTitle,
+      to_parent_id: targetParentId,
+      source_file_ids: fileIds,
+      saved_fids: savedIds,
+      cleaned_ad_fids: cleanedAdFids,
+      task_id: taskId,
+    };
   }
 
   async createShareLink({ fileIds = [], fids = [], title = '', passcode = '', expirationDays = -1 } = {}) {
@@ -868,13 +1031,40 @@ export class XunleiPanHttpProvider extends BaseNetdiskProvider {
     const rawList = Array.isArray(fileIds) && fileIds.length > 0 ? fileIds : fids;
     const list = (Array.isArray(rawList) ? rawList : [rawList]).map((x) => String(x || '').trim()).filter(Boolean);
     if (list.length === 0) return { ok: false, code: 'BAD_REQUEST', mode: 'live_http', provider: 'xunlei', message: 'fileIds 不能为空' };
+    // P1-4：去掉硬写 WithPassCodeInLink:'true'，提取并持久化迅雷中文剪贴板口令
     const res = await this._requestJson('POST', '/drive/v1/share', {
-      body: { file_ids: list, share_to: 'copy', params: { subscribe_push: 'false', WithPassCodeInLink: 'true' }, title: String(title || '').trim(), restore_limit: '-1', expiration_days: String(expirationDays), ...(passcode ? { pass_code: String(passcode).trim() } : {}) },
+      body: {
+        file_ids: list,
+        share_to: 'copy',
+        params: { subscribe_push: 'false' },
+        title: String(title || '').trim(),
+        restore_limit: '-1',
+        expiration_days: String(expirationDays),
+        ...(passcode ? { pass_code: String(passcode).trim() } : {}),
+      },
     });
     if (!res.ok) return res;
-    const shareUrl = String(res.data?.share_url || (res.data?.share_id ? `https://pan.xunlei.com/s/${res.data.share_id}` : '')).trim();
+    const d = res.data || {};
+    const shareUrl = String(d.share_url || (d.share_id ? `https://pan.xunlei.com/s/${d.share_id}` : '')).trim();
     if (!shareUrl) return { ok: false, code: 'XUNLEI_SHARE_URL_MISSING', mode: 'live_http', provider: 'xunlei', message: '迅雷未返回有效 share_url' };
-    return { ok: true, code: 'OK', mode: 'live_http', provider: 'xunlei', share_id: String(res.data?.share_id || ''), share_url: shareUrl, passcode: String(res.data?.pass_code || passcode || '') };
+    let clipboardToken = '';
+    for (const k of ['clipboard_token', 'share_text', 'pass_code_token', 'kouling', 'command', 'copy_text', '口令']) {
+      const val = String(d[k] || '').trim();
+      if (val) {
+        clipboardToken = val;
+        break;
+      }
+    }
+    return {
+      ok: true,
+      code: 'OK',
+      mode: 'live_http',
+      provider: 'xunlei',
+      share_id: String(d.share_id || ''),
+      share_url: shareUrl,
+      passcode: String(d.pass_code || passcode || ''),
+      clipboard_token: clipboardToken,
+    };
   }
 
   async deleteFiles({ fileIds = [], fids = [], permanent = false } = {}) {

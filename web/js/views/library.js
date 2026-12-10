@@ -10,6 +10,7 @@ import { openPromoStudioModal, mountAutopostPane } from '../promo-studio.js';
 import { triggerExternalPush } from '../push-targets.js';
 
 const TEN_GB_BYTES = 10 * 1024 ** 3;
+const EIGHT_HUNDRED_MB_BYTES = 800 * 1024 ** 2;
 
 const mem = {
   subtab: 'library',
@@ -44,6 +45,7 @@ function normLink(l) {
     url: pick(l, 'shareUrl', 'url', 'link') || '',
     remotePath,
     passcode: pick(l, 'passcode', 'password', 'pwd') || '',
+    clipboardToken: String(pick(l, 'clipboardToken', 'clipboard_token') || ''),
     status,
     reason,
     savedNoShare,
@@ -66,7 +68,15 @@ function normItem(x) {
   if (links.some((l) => l.provider === 'google')) coldState = 'done';
   const deadLinks = links.filter((l) => !l.savedNoShare && linkStatus(l.status).cls === 'danger');
   const savedNoShareLinks = links.filter((l) => l.savedNoShare);
+  const needsPwdLinks = links.filter(
+    (l) => !l.savedNoShare && ['needs_pwd', 'locked', 'need_pwd'].includes(String(l.status || '').toLowerCase())
+  );
+  const aliveLinks = links.filter(
+    (l) => !l.savedNoShare && String(l.status || '').toLowerCase() !== 'needs_pwd' && linkStatus(l.status).cls === 'ok'
+  );
   const dead = deadLinks.length;
+  const needsPwdCount = Number(pick(x, 'needsPwdLinkCount', 'needs_pwd_count') ?? needsPwdLinks.length);
+  const aliveCount = Number(pick(x, 'aliveLinkCount', 'alive_count') ?? aliveLinks.length);
   const sourceDeletedLinks = deadLinks.filter((l) => l.sourceDeleted);
   const allLinksDead = links.length > 0 && savedNoShareLinks.length === 0 && dead === links.length;
   const aliasesRaw = pick(x, 'aliases', 'alias');
@@ -92,11 +102,14 @@ function normItem(x) {
     sizeBytes,
     sizeText,
     isHighConvertCollection: sizeBytes >= TEN_GB_BYTES,
+    below800MbWarning: Boolean(x.below800MbWarning ?? (sizeBytes > 0 && sizeBytes < EIGHT_HUNDRED_MB_BYTES)),
     matchedSubItem,
     isCollectionMatch,
     tags: Array.isArray(x.tags) ? x.tags : [],
     links,
     dead,
+    needsPwdCount,
+    aliveCount,
     savedNoShareCount: savedNoShareLinks.length,
     sourceDeletedCount: sourceDeletedLinks.length,
     allLinksDead,
@@ -131,7 +144,7 @@ export default {
         <div>
           <div class="eyebrow">${icon('library', 'sm')}Bay 03 · Library &amp; Distribution</div>
           <h1 class="view-title">多盘资料库 · 宣发与群推</h1>
-          <p class="view-desc">每份资料聚合多网盘分享链，实时死链预警与 Google Drive 冷备状态一目了然；内置 7 大平台高定排版模板工坊与合规群机器人定时推送队列。</p>
+          <p class="view-desc">每份资料聚合多网盘分享链，实时死链预警与 Google Drive 冷备状态一目了然；内置 9 大平台高定排版模板工坊与合规群机器人定时推送队列。</p>
         </div>
         <div class="view-actions">
           <div class="seg" data-lib-subtab role="tablist" aria-label="资料库子板块">
@@ -274,6 +287,9 @@ export default {
         return `<span class="badge danger" title="${esc(it.deadSummary || '原文件已从网盘删除或分享为空')}">${icon('alert', 'sm')}原文件已删${it.sourceDeletedCount > 1 ? ` ${it.sourceDeletedCount}` : ''}</span>`;
       }
       if (it.dead > 0) return badge(`死链 ${it.dead}`, 'danger');
+      if (it.needsPwdCount > 0) {
+        return badge(`需提取码${it.needsPwdCount > 1 ? ` ${it.needsPwdCount}` : ''}`, 'warn');
+      }
       return badge('链路健康', 'ok');
     }
 
@@ -301,6 +317,7 @@ export default {
         ${hasMatch ? `<span class="badge accent plain lib-sub-match-badge" data-col-match="${esc(it.id)}"></span>` : ''}
         ${hasSub ? `<button type="button" class="badge accent plain" data-act="toggle-subitems" data-iid="${esc(it.id)}" aria-expanded="${expanded}" style="cursor:pointer" title="不限体积、全层深度递归索引所有子目录与作品名；点击展开或收起清单">${icon('layers', 'sm')}<span>内层索引 ${it.subItems.length} 项${hasSize ? ` · ${esc(it.sizeText)}` : ''}</span></button>` : (hasSize ? `<span class="badge muted plain">${esc(it.sizeText)}</span>` : '')}
         ${it.isHighConvertCollection ? `<span class="badge ok plain" title="单包容量达到或超过 10GB，更利于网盘拉新与会员转化">≥10GB 高转化合集</span>` : ''}
+        ${it.below800MbWarning ? `<span class="badge warn plain" title="体积低于 800MB 会员分成门槛，建议拼包扩容至 >800MB 吃满 30%~35% 会员分成">&lt;800MB 建议拼包提分成</span>` : ''}
       </div>
       ${hasSub && expanded ? `<div data-subitems-drawer="${esc(it.id)}" style="margin-top:8px;padding:10px 12px;border:1px solid var(--line);border-radius:var(--radius);background:var(--surface-2,var(--bg-2,transparent))"></div>` : ''}`;
     }
@@ -577,8 +594,8 @@ export default {
             const sm = l.savedNoShare ? savedNoShareMeta(l, info) : null;
             return `<div class="list-row" style="padding:9px 12px">
             ${panTag(l.provider, { cold: l.provider === 'google', savedNoShare: l.savedNoShare })}
-            <div style="min-width:0"><div class="mono small ellipsis" title="${esc(l.url || l.remotePath)}">${esc(l.url || (l.savedNoShare ? `已存盘目录：${l.remotePath || '/HeyangPan_Archive'}` : '（私有冷备，无公开链接）'))}</div><div class="row-meta">${l.passcode ? `<span class="mono">提取码 ${esc(l.passcode)}</span>` : ''}${sm ? `<span>${esc(sm.desc)}</span>` : ''}${l.sourceDeleted ? `<span style="color:var(--danger);font-weight:600">原文件已从网盘删除或分享为空</span>` : ''}${l.checkedAt ? `<span>${esc(fmtRel(l.checkedAt))}测活</span>` : ''}</div></div>
-            <div class="row-side">${l.sourceDeleted ? badge('原文件已删', 'danger') : sm ? badge(sm.badgeText, 'muted plain') : badge(linkStatus(l.status).text, linkStatus(l.status).cls)}${l.url ? `<button class="icon-btn sm bare" data-copy="${esc(l.url + (l.passcode ? ` 提取码：${l.passcode}` : ''))}" title="复制" aria-label="复制">${icon('copy', 'sm')}</button>` : ''}</div>
+            <div style="min-width:0"><div class="mono small ellipsis" title="${esc(l.url || l.remotePath)}">${esc(l.url || (l.savedNoShare ? `已存盘目录：${l.remotePath || '/HeyangPan_Published'}` : '（私有冷备，无公开链接）'))}</div><div class="row-meta">${l.passcode ? `<span class="mono">提取码 ${esc(l.passcode)}</span>` : ''}${l.clipboardToken ? `<span class="mono" title="${esc(l.clipboardToken)}">中文口令已提取</span>` : ''}${sm ? `<span>${esc(sm.desc)}</span>` : ''}${l.sourceDeleted ? `<span style="color:var(--danger);font-weight:600">原文件已从网盘删除或分享为空</span>` : ''}${l.checkedAt ? `<span>${esc(fmtRel(l.checkedAt))}测活</span>` : ''}</div></div>
+            <div class="row-side">${l.sourceDeleted ? badge('原文件已删', 'danger') : sm ? badge(sm.badgeText, 'muted plain') : badge(linkStatus(l.status).text, linkStatus(l.status).cls)}${l.clipboardToken ? `<button class="btn xs ghost" data-copy="${esc(l.clipboardToken)}" title="复制中文剪贴板口令（抖音/小红书直接发）">${icon('copy', 'sm')}复制口令</button>` : ''}${l.url ? `<button class="icon-btn sm bare" data-copy="${esc(l.url + (l.passcode ? ` 提取码：${l.passcode}` : ''))}" title="复制分享链接" aria-label="复制分享链接">${icon('copy', 'sm')}</button>` : ''}</div>
           </div>`;
           }).join('')}</div>` : '<div class="muted small">尚未铺设任何链接</div>'}`,
         foot: `<button type="button" class="btn danger" data-del>${icon('trash', 'sm')}删除</button><button type="button" class="btn ghost" data-refresh-idx title="重新扫描源目录或免登录钻取分享树刷新合集内层作品清单">${icon('refresh', 'sm')}刷新内层索引</button><button type="button" class="btn ghost" data-handoff title="推送外部站点（支持自定义 Webhook / 聚合搜盘站 / 禾杨 OPC）">${icon('send', 'sm')}推送至聚合站</button><span class="spacer"></span>${it.dead ? `<button type="button" class="btn warn" data-heal>${icon('heal', 'sm')}一键补链</button>` : ''}<button type="button" class="btn ghost" data-close>关闭</button><button type="button" class="btn primary" data-save>${icon('check', 'sm')}保存</button>`,
@@ -623,7 +640,13 @@ export default {
           const res = await post(`/library/${encodeURIComponent(it.id)}/heal`, {}, { timeout: 180000, allowFail: true });
           const n = Number(pick(res, 'healedCount', 'healed', 'count') || 0);
           const fails = asList(res, 'failed');
-          toast(n ? '补链完成' : '补链未成功', n ? `成功补齐 ${n} 条链接` : (pick(res, 'message') || (fails[0] && fails[0].message) || '号池中暂无可用账号或源链接均已失效'), n ? 'ok' : 'warn');
+          const healedArr = asList(res, 'healed');
+          const zeroTrafficCnt = healedArr.filter((h) => h && (h.zeroTraffic || h.via === 'same_disk_cloud_self_heal' || h.scheme === 'same_disk_zero_traffic_self_heal')).length;
+          const pushSynced = Boolean(res?.hubPushReceipt?.ok || res?.autoPush?.ok);
+          const okDetail = zeroTrafficCnt
+            ? `0 流量同盘秒级自愈 ${zeroTrafficCnt} 条（共补齐 ${n} 条）${pushSynced ? ' · 已自动回推聚合搜盘站' : ''}`
+            : `成功补齐 ${n} 条链接${pushSynced ? ' · 已自动回推聚合搜盘站' : ''}`;
+          toast(n ? '吞链自愈 / 补链完成' : '补链未成功', n ? okDetail : (pick(res, 'message') || (fails[0] && fails[0].message) || '号池中暂无可用账号或源链接均已失效'), n ? 'ok' : 'warn');
           load();
           ctx.refreshTasks();
         } catch (err) { toastError(err, '补链失败'); }

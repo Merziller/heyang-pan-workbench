@@ -27,16 +27,97 @@ const PIRACY_PATTERNS = [
   { id: 'piracy_leak', label: '非法泄露内容', re: /(内部泄密|付费专栏搬运破解|会员剧集全套免费看|全网vip电影免费下载)/i },
 ];
 
+/** 利器 ⑤：广电总局通报下架微短剧默认黑名单（支持通过 preferences.complianceFilter.microDramaBlacklist 热更新追加） */
+export const DEFAULT_NRTA_MICRO_DRAMA_BLACKLIST = Object.freeze([
+  '拦婚赴安',
+  '顶级沦陷',
+  '顶级差距',
+]);
+
+/** 闲鱼渠道严禁上架的影视/微短剧/院线视听版权特征正则 */
+const XIANYU_FILM_TV_COPYRIGHT_RE =
+  /(电视剧|院线电影|微短剧|短剧全集|短剧合集|热门短剧|爽剧|全\d{2,3}集|第[一二三四五六七八九十\d]+季|未删减版|蓝光原盘|高清剧集|动漫全集|番剧全集|韩剧|美剧|日剧|泰剧|Netflix|爱奇艺独播|腾讯视频独播|优酷独播|芒果TV)/i;
+
+const EDUCATIONAL_COURSE_ALLOW_RE =
+  /(教程|课件|讲义|实战课|训练营|公开课|PPT模板|源码|编程|Python|Excel|思维导图|设计素材|办公自动化)/i;
+
+const ZERO_WIDTH_AND_INVISIBLE_RE =
+  /[\u00ad\u034f\u061c\u115f\u1160\u17b4\u17b5\u180b-\u180e\u200b-\u200f\u202a-\u202e\u2060-\u206f\ufeff\ufe00-\ufe0f]/g;
+
+/**
+ * 剥离零宽字符、全角变体（NFKC）与夹在中文/关键字之间的拆分混淆标点（防 `微\u200b信` / `微·信` / `拦*婚*赴*安` 绕过）。
+ */
+export function stripComplianceObfuscation(raw = '') {
+  const nfkc = String(raw || '').normalize('NFKC').replace(ZERO_WIDTH_AND_INVISIBLE_RE, '');
+  const deobfuscated = nfkc
+    .replace(/([\u4e00-\u9fff])[\s*·•._\-~|/\\+➕]+(?=[\u4e00-\u9fffA-Za-z])/g, '$1')
+    .replace(/([A-Za-z])[*·•._\-~|/\\+➕]+(?=[\u4e00-\u9fff])/g, '$1');
+  return { clean: nfkc, deobfuscated };
+}
+
+function normalizeDramaTitleToken(raw = '') {
+  return stripComplianceObfuscation(raw)
+    .deobfuscated.replace(/[《》〈〉【】\[\]()（）"'‘’“”\s*·•._\-~|/\\+]+/g, '')
+    .trim()
+    .toLowerCase();
+}
+
 export function normalizeComplianceConfig(raw = {}) {
   const customKeywords = Array.isArray(raw.customKeywords)
     ? raw.customKeywords.map((s) => String(s || '').trim()).filter(Boolean)
     : [];
+  const rawDramaList = Array.isArray(raw.microDramaBlacklist)
+    ? raw.microDramaBlacklist.map((s) => String(s || '').replace(/[《》]/g, '').trim()).filter(Boolean)
+    : typeof raw.microDramaBlacklist === 'string' && raw.microDramaBlacklist.trim()
+      ? raw.microDramaBlacklist
+          .split(/[\r\n,，;；、]+/)
+          .map((s) => s.replace(/[《》]/g, '').trim())
+          .filter(Boolean)
+      : [];
+  const mergedDramaBlacklist = [
+    ...new Set([
+      ...(raw.replaceDefaultMicroDramaBlacklist === true ? [] : DEFAULT_NRTA_MICRO_DRAMA_BLACKLIST),
+      ...rawDramaList,
+    ]),
+  ];
+  const explicitXianyuFlag =
+    raw.blockXianyuCopyright !== undefined
+      ? Boolean(raw.blockXianyuCopyright)
+      : raw.xianyuCopyrightBlock !== undefined
+        ? Boolean(raw.xianyuCopyrightBlock)
+        : undefined;
+  const isXianyuChannel = String(raw.channel || '').trim().toLowerCase() === 'xianyu';
+  const effectiveXianyuBlock = isXianyuChannel
+    ? explicitXianyuFlag !== undefined
+      ? explicitXianyuFlag
+      : true
+    : Boolean(raw.enforceXianyuInAllChannels && explicitXianyuFlag !== false);
   return {
     enabled: raw.enabled !== false,
+    channel: isXianyuChannel ? 'xianyu' : String(raw.channel || '').trim().toLowerCase(),
     blockAdult: raw.blockAdult !== false,
     blockPiracy: raw.blockPiracy !== false,
+    blockMicroDramaBlacklist: raw.blockMicroDramaBlacklist !== false,
+    blockXianyuCopyright: effectiveXianyuBlock,
+    microDramaBlacklist: mergedDramaBlacklist,
     customKeywords,
   };
+}
+
+/** 评估面向闲鱼渠道的影视/微短剧版权硬拦截（尊重设置页显式关闭 blockXianyuCopyright: false） */
+export function evaluateXianyuCopyrightCompliance(input, rawConfig = {}) {
+  const config = normalizeComplianceConfig({ channel: 'xianyu', ...(rawConfig || {}) });
+  const baseVerdict = evaluateCompliance(input, config);
+  if (!baseVerdict.allowed) {
+    return {
+      allowed: false,
+      code: 'XIANYU_COPYRIGHT_BLOCKED',
+      matchedRules: baseVerdict.matchedRules,
+      reason: baseVerdict.reason,
+      message: `闲鱼版权/合规硬拦截：命中「${baseVerdict.reason}」，闲鱼严禁上架违规短剧或受版权保护的影视资源，强行发布极易触发售假侵权扣分封店！`,
+    };
+  }
+  return { allowed: true, code: 'OK', matchedRules: [], reason: '', message: '' };
 }
 
 /** 评估单条文本或资源条目是否通过商用合规检查 */
@@ -46,7 +127,7 @@ export function evaluateCompliance(input, rawConfig = {}) {
     return { allowed: true, matchedRules: [], reason: '' };
   }
 
-  const text =
+  const rawText =
     typeof input === 'string'
       ? input
       : [
@@ -64,24 +145,50 @@ export function evaluateCompliance(input, rawConfig = {}) {
         ]
           .filter(Boolean)
           .join(' ');
+  const { clean: cleanText, deobfuscated: text } = stripComplianceObfuscation(rawText);
 
   const matchedRules = [];
   if (config.blockAdult) {
     for (const rule of ADULT_OR_ILLEGAL_PATTERNS) {
-      if (rule.re.test(text)) {
+      if (rule.re.test(cleanText) || rule.re.test(text)) {
         matchedRules.push({ id: rule.id, label: rule.label, group: 'adult_or_illegal' });
       }
     }
   }
   if (config.blockPiracy) {
     for (const rule of PIRACY_PATTERNS) {
-      if (rule.re.test(text)) {
+      if (rule.re.test(cleanText) || rule.re.test(text)) {
         matchedRules.push({ id: rule.id, label: rule.label, group: 'piracy' });
       }
     }
   }
+  if (config.blockMicroDramaBlacklist && config.microDramaBlacklist.length > 0) {
+    const normText = normalizeDramaTitleToken(rawText);
+    for (const drama of config.microDramaBlacklist) {
+      const normDrama = normalizeDramaTitleToken(drama);
+      if (normDrama && normText.includes(normDrama)) {
+        matchedRules.push({
+          id: `nrta_drama:${drama}`,
+          label: `广电下架微短剧黑名单(《${drama}》)`,
+          group: 'nrta_micro_drama',
+        });
+      }
+    }
+  }
+  if (config.blockXianyuCopyright) {
+    const itemCategory = typeof input === 'object' && input ? String(input.category || '').toLowerCase() : '';
+    const isEduCourse = EDUCATIONAL_COURSE_ALLOW_RE.test(text) && !/(短剧|电视剧|院线电影|韩剧|美剧)/.test(text);
+    if (!isEduCourse && (itemCategory === 'video_series' || XIANYU_FILM_TV_COPYRIGHT_RE.test(text))) {
+      matchedRules.push({
+        id: 'xianyu_film_tv_copyright',
+        label: '闲鱼影视/微短剧版权硬拦',
+        group: 'xianyu_copyright',
+      });
+    }
+  }
   for (const kw of config.customKeywords) {
-    if (text.toLowerCase().includes(kw.toLowerCase())) {
+    const normKw = stripComplianceObfuscation(kw).deobfuscated.toLowerCase();
+    if (normKw && (cleanText.toLowerCase().includes(normKw) || text.toLowerCase().includes(normKw))) {
       matchedRules.push({ id: `custom:${kw}`, label: `自定义拦截词(${kw})`, group: 'custom' });
     }
   }

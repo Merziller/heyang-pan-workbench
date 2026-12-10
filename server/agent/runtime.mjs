@@ -765,8 +765,8 @@ export class PanAgentRuntime {
           type: 'object',
           properties: {
             itemIds: { type: 'array', items: { type: 'string' }, description: '可选资料 ID 列表，不填则取最近资料' },
-            platform: { type: 'string', description: '目标平台：xiaohongshu | qq_group | wechat | zhihu | bilibili | tieba | weibo' },
-            style: { type: 'string', description: '兼容风格参数：clean | wechat | community | xiaohongshu | zhihu | bilibili | tieba | weibo' },
+            platform: { type: 'string', description: '目标平台：xiaohongshu | qq_group | qq_channel | wechat | zhihu | bilibili | tieba | weibo | douyin | xianyu' },
+            style: { type: 'string', description: '兼容风格参数：clean | wechat | community | xiaohongshu | zhihu | bilibili | tieba | weibo | douyin | xianyu' },
             tone: { type: 'string', description: '可选语气提示（如 干货种草 / 社群公告 / 专业测评）' },
             customPrompt: { type: 'string', description: '可选额外卖点或引流尾注说明' },
           },
@@ -2262,9 +2262,21 @@ export class PanAgentRuntime {
             ? this.library.listItems({ query, category: category === 'all' ? 'all' : category, limit: 10 })
             : { items: [] };
           const privateCandidates = (privateSearch.items || []).filter((it) => (it.links || []).length > 0);
+          const isConfirmedHealthyLink = (l) =>
+            Boolean(
+              l &&
+                l.shareUrl &&
+                !l.isVoid &&
+                l.status !== 'dead' &&
+                l.status !== 'needs_pwd' &&
+                l.status !== 'saved_no_share' &&
+                l.lastReason !== 'wrong_passcode' &&
+                l.lastReason !== 'passcode_incorrect' &&
+                (l.status === 'alive' || l.alive === true || l.status === 'unknown' || l.status === 'unchecked')
+            );
           const bestPrivateItem =
             privateCandidates.find((it) => it.healthStatus === 'healthy' && it.aliveLinkCount > 0) ||
-            privateCandidates.find((it) => (it.links || []).some((l) => l.shareUrl && l.status !== 'dead' && !l.isVoid)) ||
+            privateCandidates.find((it) => (it.links || []).some(isConfirmedHealthyLink)) ||
             null;
 
           let searchRes = { ok: true, items: [], sourceStats: [] };
@@ -2329,9 +2341,9 @@ export class PanAgentRuntime {
             let s = 0;
             if (c.fromLibrary) s += 40;
             if (c.alive === true || c.checkStatus === 'alive') s += 100;
-            else if (c.checkStatus === 'needs_pwd') s += 70;
+            else if (c.checkStatus === 'needs_pwd') s -= (c.passcode || c.pwd ? 25 : 80);
             else if (c.alive === false || c.checkStatus === 'dead') s -= 200;
-            else s += 20;
+            else s += 15;
             if (requestedTargets.includes(p)) s += 15;
             s += providerRank[p] || 0;
             if (Number(c.sizeBytes || 0) > 0) s += 5;
@@ -2349,25 +2361,27 @@ export class PanAgentRuntime {
           let missingTargets = [...requestedTargets];
 
           if (bestPrivateItem) {
-            const healthyLinks = (bestPrivateItem.links || []).filter(
-              (l) => l.shareUrl && l.status !== 'dead' && !l.isVoid
-            );
-            const coveredProviders = new Set(healthyLinks.map((l) => String(l.provider || '').toLowerCase()));
-            const missing = requestedTargets.filter((tp) => !coveredProviders.has(tp));
-            reusedLibraryItem = bestPrivateItem;
-            missingTargets = missing;
-            const anchorLink = healthyLinks[0] || bestPrivateItem.links[0];
-            selectedSource = {
-              title: bestPrivateItem.title,
-              shareUrl: anchorLink?.shareUrl || '',
-              passcode: anchorLink?.passcode || '',
-              provider: anchorLink?.provider || detectNetdiskProvider(anchorLink?.shareUrl || ''),
-              alive: true,
-              fromLibrary: true,
-              libraryItemId: bestPrivateItem.id,
-              coveredProviders: [...coveredProviders],
-            };
-          } else if (aliveOrUsable.length > 0) {
+            const healthyLinks = (bestPrivateItem.links || []).filter(isConfirmedHealthyLink);
+            if (healthyLinks.length > 0) {
+              const coveredProviders = new Set(healthyLinks.map((l) => String(l.provider || '').toLowerCase()));
+              const missing = requestedTargets.filter((tp) => !coveredProviders.has(tp));
+              reusedLibraryItem = bestPrivateItem;
+              missingTargets = missing;
+              const anchorLink =
+                healthyLinks.find((l) => l.status === 'alive' || l.alive === true) || healthyLinks[0];
+              selectedSource = {
+                title: bestPrivateItem.title,
+                shareUrl: anchorLink?.shareUrl || '',
+                passcode: anchorLink?.passcode || '',
+                provider: anchorLink?.provider || detectNetdiskProvider(anchorLink?.shareUrl || ''),
+                alive: Boolean(anchorLink?.alive === true || anchorLink?.status === 'alive') ? true : null,
+                fromLibrary: true,
+                libraryItemId: bestPrivateItem.id,
+                coveredProviders: [...coveredProviders],
+              };
+            }
+          }
+          if (!selectedSource && aliveOrUsable.length > 0) {
             const top = aliveOrUsable[0];
             const url = String(top.shareUrl || top.url || '').trim();
             selectedSource = {
@@ -2707,25 +2721,46 @@ export class PanAgentRuntime {
             weibo: '微博短推文案',
             qq_channel: '腾讯频道文案',
           };
-          const promoTemplatePlatforms = new Set(['qq_group', 'tieba', 'weibo', 'zhihu', 'qq_channel', 'bilibili', 'xiaohongshu']);
+          const promoTemplatePlatforms = new Set([
+            'qq_group',
+            'tieba',
+            'weibo',
+            'zhihu',
+            'qq_channel',
+            'bilibili',
+            'xiaohongshu',
+            'douyin',
+            'xianyu',
+          ]);
           const promos = [];
+          const promoBlockedErrors = [];
           for (const plat of promoPlatforms) {
             let text = '';
+            let wasBlocked = false;
             if (this.promoManager && promoTemplatePlatforms.has(plat)) {
               try {
                 const rendered = this.promoManager.renderPromo({ platform: plat, itemIds: [libraryItem.id] });
-                if (rendered?.ok && rendered.text) text = String(rendered.text).trim();
+                if (rendered?.blocked || rendered?.ok === false) {
+                  wasBlocked = true;
+                  promoBlockedErrors.push({ platform: plat, code: rendered.code, message: rendered.message });
+                } else if (rendered?.ok && rendered.text) {
+                  text = String(rendered.text).trim();
+                }
               } catch {
                 // fallback to library.generatePromoCopy
               }
             }
-            if (!text && this.library) {
+            if (!text && !wasBlocked && this.library) {
               const gen = this.library.generatePromoCopy({
                 itemIds: [libraryItem.id],
                 platform: plat === 'community' ? '' : plat,
                 style: plat,
               });
-              text = String(gen?.text || '').trim();
+              if (gen?.blocked || gen?.ok === false) {
+                promoBlockedErrors.push({ platform: plat, code: gen.code, message: gen.message });
+              } else {
+                text = String(gen?.text || '').trim();
+              }
             }
             if (text) {
               promos.push({
@@ -2739,6 +2774,7 @@ export class PanAgentRuntime {
             status: promos.length > 0 ? 'succeeded' : 'failed',
             platforms: promos.map((p) => p.platform),
             count: promos.length,
+            ...(promoBlockedErrors.length > 0 ? { blocked: promoBlockedErrors } : {}),
           };
 
           // ========== Step 5：完整结构化战报回执 ==========

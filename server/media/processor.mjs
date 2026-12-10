@@ -9,6 +9,7 @@
  * 4. FFmpeg / FFprobe 自动 PATH 探测（绝不硬编码任何个人路径），多集视频无损 +faststart 合并或兼容转码（实时进度+动态超时）；
  * 5. 热文件夹（Hot Folder）监听与定时兜底扫描服务。
  */
+import crypto from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -515,6 +516,98 @@ function crc32Buffer(buf) {
   return (crc ^ 0xffffffff) >>> 0;
 }
 
+/** 高风险 .mkv 伪装母号封禁警示文案 */
+export const MKV_DISGUISE_RISK_WARNING =
+  '【母号封禁高风险警示】将加密压缩包伪装为 .mkv 视频后缀属于高危对抗手段，一旦被夸克/百度/阿里视频转码抽帧识破，极易直接连坐封禁分享母号！默认严禁开启；若确需对极易被吞小号测试使用，请绝勿使用个人主力号或高权重结算母号！';
+
+function createZipCryptoState(password = '') {
+  let k0 = 0x12345678;
+  let k1 = 0x23456789;
+  let k2 = 0x34567890;
+  const updateKeys = (byteVal) => {
+    const b = byteVal & 0xff;
+    k0 = (CRC32_TABLE[(k0 ^ b) & 0xff] ^ (k0 >>> 8)) >>> 0;
+    k1 = (Math.imul((k1 + (k0 & 0xff)) >>> 0, 134775813) + 1) >>> 0;
+    k2 = (CRC32_TABLE[(k2 ^ (k1 >>> 24)) & 0xff] ^ (k2 >>> 8)) >>> 0;
+  };
+  const streamByte = () => {
+    const temp = ((k2 | 2) & 0xffff) >>> 0;
+    return (Math.imul(temp, temp ^ 1) >>> 8) & 0xff;
+  };
+  const pwdBuf = Buffer.from(String(password || ''), 'utf8');
+  for (let i = 0; i < pwdBuf.length; i++) {
+    updateKeys(pwdBuf[i]);
+  }
+  return { updateKeys, streamByte };
+}
+
+/**
+ * 纯原生 PKWARE Traditional ZipCrypto 加密器（兼容 WinRAR / 7-Zip / Bandizip / macOS / Windows，零外部依赖）。
+ * 第 12 字节按 PKWARE APPNOTE 标准写入 (crc32 >>> 24) & 0xff 供解压器校验密码正确性。
+ */
+export function zipCryptoEncryptBuffer(payloadBuf, password, crc32Val, headerRand11 = null) {
+  const state = createZipCryptoState(password);
+  const rand11 =
+    Buffer.isBuffer(headerRand11) && headerRand11.length === 11
+      ? headerRand11
+      : crypto.randomBytes(11);
+  const checkByte = (Number(crc32Val) >>> 24) & 0xff;
+  const out = Buffer.allocUnsafe(12 + payloadBuf.length);
+
+  for (let i = 0; i < 11; i++) {
+    const pt = rand11[i];
+    const k = state.streamByte();
+    out[i] = pt ^ k;
+    state.updateKeys(pt);
+  }
+  {
+    const pt = checkByte;
+    const k = state.streamByte();
+    out[11] = pt ^ k;
+    state.updateKeys(pt);
+  }
+  for (let i = 0; i < payloadBuf.length; i++) {
+    const pt = payloadBuf[i];
+    const k = state.streamByte();
+    out[12 + i] = pt ^ k;
+    state.updateKeys(pt);
+  }
+  return out;
+}
+
+/**
+ * 纯原生 PKWARE Traditional ZipCrypto 解密器（供自检与单元测试闭环校验密码及数据完整性）。
+ */
+export function zipCryptoDecryptBuffer(cipherBuf, password, expectedCrc32 = null) {
+  if (!Buffer.isBuffer(cipherBuf) || cipherBuf.length < 12) {
+    throw new Error('ZipCrypto 数据长度不足 12 字节');
+  }
+  const state = createZipCryptoState(password);
+  const header = Buffer.allocUnsafe(12);
+  for (let i = 0; i < 12; i++) {
+    const k = state.streamByte();
+    const pt = cipherBuf[i] ^ k;
+    state.updateKeys(pt);
+    header[i] = pt;
+  }
+  if (expectedCrc32 !== null && expectedCrc32 !== undefined) {
+    const expectedCheck = (Number(expectedCrc32) >>> 24) & 0xff;
+    if (header[11] !== expectedCheck) {
+      const err = new Error('ZIP 密码错误（CRC 校验字节不匹配）');
+      err.code = 'ZIP_WRONG_PASSWORD';
+      throw err;
+    }
+  }
+  const plainPayload = Buffer.allocUnsafe(cipherBuf.length - 12);
+  for (let i = 12; i < cipherBuf.length; i++) {
+    const k = state.streamByte();
+    const pt = cipherBuf[i] ^ k;
+    state.updateKeys(pt);
+    plainPayload[i - 12] = pt;
+  }
+  return plainPayload;
+}
+
 const CATEGORY_DEFAULT_FOLDER = Object.freeze({
   video_series: '视频合集',
   ppt: 'PPT模板',
@@ -793,19 +886,95 @@ export function cleanLocalAdFiles({ targetPath, files = null, mode = 'quarantine
   return { ok: errors.length === 0, mode, cleanedCount: cleaned.length, cleaned, errors, trashDir: mode === 'quarantine' ? trashDir : '' };
 }
 
-/**
- * 纯原生 Node.js 标准 ZIP 归档器（Deflate + UTF-8 文件名 + CRC32，零外部依赖）。
- */
-export function createZipArchive({ sourcePath, outputZipPath = '', excludeAdFiles = true, extraAdPatterns = [], extraEntries = [] } = {}) {
-  const resolvedSrc = path.resolve(String(sourcePath || '').trim());
-  if (!resolvedSrc || !fs.existsSync(resolvedSrc)) {
-    throw new Error(`打包源路径不存在: ${sourcePath}`);
+/** 内置零依赖 32-bit ZIP 安全体积上限（1.8 GiB），超限自动切换或提示安装 7-Zip，彻底杜绝 2 GiB Buffer 崩溃 */
+export const MAX_NATIVE_ZIP_BYTES = Math.floor(1.8 * 1024 * 1024 * 1024);
+
+/** 将时间戳转换为合法的 MS-DOS 16-bit modTime / modDate（避免 0 值导致 Python zipfile 解析出 1980-00-00 报错） */
+export function toDosDateTime(dateInput = Date.now()) {
+  const dt =
+    dateInput instanceof Date
+      ? dateInput
+      : new Date(Number.isFinite(Number(dateInput)) ? Number(dateInput) : Date.now());
+  const validDt = Number.isNaN(dt.getTime()) ? new Date() : dt;
+  const year = Math.max(1980, Math.min(2107, validDt.getFullYear()));
+  const month = Math.max(1, Math.min(12, validDt.getMonth() + 1));
+  const day = Math.max(1, Math.min(31, validDt.getDate()));
+  const hours = Math.max(0, Math.min(23, validDt.getHours()));
+  const minutes = Math.max(0, Math.min(59, validDt.getMinutes()));
+  const seconds = Math.max(0, Math.min(29, Math.floor(validDt.getSeconds() / 2)));
+  const dosTime = ((hours << 11) | (minutes << 5) | seconds) & 0xffff;
+  const dosDate = (((year - 1980) << 9) | (month << 5) | day) & 0xffff;
+  return { dosTime, dosDate };
+}
+
+function scanCleanSourceEntries(resolvedSrc, { excludeAdFiles = true, extraAdPatterns = [], ignorePath = '' } = {}) {
+  const st = fs.statSync(resolvedSrc);
+  if (st.isFile()) {
+    return {
+      isFile: true,
+      totalBytes: st.size,
+      entries: [{ fullPath: resolvedSrc, relPath: path.basename(resolvedSrc), size: st.size, mtimeMs: st.mtimeMs }],
+    };
   }
-  const srcStat = fs.statSync(resolvedSrc);
+  const entries = [];
+  let totalBytes = 0;
+  const walk = (dir) => {
+    for (const ent of fs.readdirSync(dir, { withFileTypes: true })) {
+      if (ent.name === '.heyang_trash' || ent.isSymbolicLink()) continue;
+      const full = path.join(dir, ent.name);
+      if (ignorePath && full === ignorePath) continue;
+      if (ent.isDirectory()) {
+        walk(full);
+      } else if (ent.isFile()) {
+        if (excludeAdFiles && isCloudAdFileName(ent.name, extraAdPatterns)) continue;
+        const fst = fs.statSync(full);
+        const rel = path.relative(resolvedSrc, full).replace(/\\/g, '/');
+        entries.push({ fullPath: full, relPath: rel, size: fst.size, mtimeMs: fst.mtimeMs });
+        totalBytes += fst.size;
+      }
+    }
+  };
+  walk(resolvedSrc);
+  return { isFile: false, totalBytes, entries };
+}
+
+/**
+ * 纯原生 Node.js 标准 ZIP 归档器（Deflate + UTF-8 文件名 + CRC32 + 合法 DOS 时间戳 + 可选 ZipCrypto 密码加密，零外部依赖）。
+ * - 入口严格判空（杜绝 path.resolve('') 误打包 process.cwd()）；
+ * - 单文件或累计 ≥1.8 GiB 时主动抛 ZIP_SIZE_LIMIT_EXCEEDED，杜绝 >2GiB ERR_FS_FILE_TOO_LARGE 崩溃；
+ * - 流式 fd 写出归档，不将整包拼成超大单 Buffer。
+ */
+export function createZipArchive({
+  sourcePath,
+  outputZipPath = '',
+  excludeAdFiles = true,
+  extraAdPatterns = [],
+  extraEntries = [],
+  password = '',
+  maxZipBytes = MAX_NATIVE_ZIP_BYTES,
+} = {}) {
+  const rawSource = String(sourcePath ?? '').trim();
+  if (!rawSource) {
+    const err = new Error('打包源路径不能为空');
+    err.code = 'SOURCE_REQUIRED';
+    throw err;
+  }
+  const resolvedSrc = path.resolve(rawSource);
+  if (!fs.existsSync(resolvedSrc)) {
+    const err = new Error(`打包源路径不存在: ${sourcePath}`);
+    err.code = 'SOURCE_NOT_FOUND';
+    throw err;
+  }
   const outPath = path.resolve(
     outputZipPath || path.join(path.dirname(resolvedSrc), `${path.basename(resolvedSrc, path.extname(resolvedSrc))}_archive.zip`)
   );
   fs.mkdirSync(path.dirname(outPath), { recursive: true });
+  const zipPassword = String(password || '');
+  const isEncrypted = zipPassword.length > 0;
+  const effectiveMaxBytes =
+    Number.isFinite(Number(maxZipBytes)) && Number(maxZipBytes) > 0
+      ? Math.trunc(Number(maxZipBytes))
+      : MAX_NATIVE_ZIP_BYTES;
 
   const entries = [];
   const usedZipNames = new Set();
@@ -815,108 +984,594 @@ export function createZipArchive({ sourcePath, outputZipPath = '', excludeAdFile
     if (!extra || !extra.fullPath || !extra.zipName) continue;
     const extraFull = path.resolve(String(extra.fullPath));
     const cleanZipName = String(extra.zipName).replace(/\\/g, '/').replace(/^\/+/, '').trim();
-    if (!cleanZipName || !fs.existsSync(extraFull) || !fs.statSync(extraFull).isFile()) continue;
+    if (!cleanZipName || !fs.existsSync(extraFull)) continue;
+    const est = fs.statSync(extraFull);
+    if (!est.isFile()) continue;
     if (usedZipNames.has(cleanZipName.toLowerCase())) continue;
     usedZipNames.add(cleanZipName.toLowerCase());
-    entries.push({ fullPath: extraFull, zipName: cleanZipName });
+    entries.push({ fullPath: extraFull, zipName: cleanZipName, size: est.size, mtimeMs: est.mtimeMs });
   }
 
-  if (srcStat.isFile()) {
-    const baseName = path.basename(resolvedSrc);
-    if (!usedZipNames.has(baseName.toLowerCase())) {
-      usedZipNames.add(baseName.toLowerCase());
-      entries.push({ fullPath: resolvedSrc, zipName: baseName });
+  const scanned = scanCleanSourceEntries(resolvedSrc, { excludeAdFiles, extraAdPatterns, ignorePath: outPath });
+  for (const item of scanned.entries) {
+    if (usedZipNames.has(item.relPath.toLowerCase())) continue;
+    usedZipNames.add(item.relPath.toLowerCase());
+    entries.push({ fullPath: item.fullPath, zipName: item.relPath, size: item.size, mtimeMs: item.mtimeMs });
+  }
+
+  let totalUncompressedBytes = 0;
+  for (const entry of entries) {
+    totalUncompressedBytes += entry.size;
+    if (entry.size >= effectiveMaxBytes || totalUncompressedBytes >= effectiveMaxBytes) {
+      const err = new Error(
+        `内置零依赖 ZIP 归档体积已超过安全上限（${(effectiveMaxBytes / 1024 ** 3).toFixed(2)} GiB），大体积合集请使用 7-Zip (.7z) 模式打包`
+      );
+      err.code = 'ZIP_SIZE_LIMIT_EXCEEDED';
+      throw err;
     }
-  } else {
-    const walk = (dir) => {
-      for (const ent of fs.readdirSync(dir, { withFileTypes: true })) {
-        if (ent.name === '.heyang_trash' || ent.isSymbolicLink()) continue;
-        const full = path.join(dir, ent.name);
-        if (full === outPath) continue;
-        if (ent.isDirectory()) walk(full);
-        else if (ent.isFile()) {
-          if (excludeAdFiles && isCloudAdFileName(ent.name, extraAdPatterns)) continue;
-          const rel = path.relative(resolvedSrc, full).replace(/\\/g, '/');
-          if (usedZipNames.has(rel.toLowerCase())) continue;
-          usedZipNames.add(rel.toLowerCase());
-          entries.push({ fullPath: full, zipName: rel });
-        }
-      }
-    };
-    walk(resolvedSrc);
   }
 
-  const localParts = [];
   const centralParts = [];
   let offset = 0;
+  const gpFlags = isEncrypted ? (0x0800 | 0x0001) : 0x0800;
+  const outFd = fs.openSync(outPath, 'w');
+  let totalWrittenBytes = 0;
 
-  for (const entry of entries) {
-    const rawData = fs.readFileSync(entry.fullPath);
-    const compressed = zlib.deflateRawSync(rawData, { level: 6 });
-    const useDeflate = compressed.length < rawData.length;
-    const payload = useDeflate ? compressed : rawData;
-    const method = useDeflate ? 8 : 0;
-    const crc = crc32Buffer(rawData);
-    const nameBuf = Buffer.from(entry.zipName, 'utf8');
+  try {
+    for (const entry of entries) {
+      const rawData = fs.readFileSync(entry.fullPath);
+      const compressed = zlib.deflateRawSync(rawData, { level: 6 });
+      const useDeflate = compressed.length < rawData.length;
+      const rawPayload = useDeflate ? compressed : rawData;
+      const method = useDeflate ? 8 : 0;
+      const crc = crc32Buffer(rawData);
+      const payload = isEncrypted ? zipCryptoEncryptBuffer(rawPayload, zipPassword, crc) : rawPayload;
+      const nameBuf = Buffer.from(entry.zipName, 'utf8');
+      const { dosTime, dosDate } = toDosDateTime(entry.mtimeMs || Date.now());
 
-    const localHeader = Buffer.alloc(30);
-    localHeader.writeUInt32LE(0x04034b50, 0);
-    localHeader.writeUInt16LE(20, 4); // version needed
-    localHeader.writeUInt16LE(0x0800, 6); // UTF-8 flag
-    localHeader.writeUInt16LE(method, 8);
-    localHeader.writeUInt16LE(0, 10);
-    localHeader.writeUInt16LE(0, 12);
-    localHeader.writeUInt32LE(crc, 14);
-    localHeader.writeUInt32LE(payload.length, 18);
-    localHeader.writeUInt32LE(rawData.length, 22);
-    localHeader.writeUInt16LE(nameBuf.length, 26);
-    localHeader.writeUInt16LE(0, 28);
+      const localHeader = Buffer.alloc(30);
+      localHeader.writeUInt32LE(0x04034b50, 0);
+      localHeader.writeUInt16LE(20, 4); // version needed
+      localHeader.writeUInt16LE(gpFlags, 6); // UTF-8 (+ Encrypted bit 0)
+      localHeader.writeUInt16LE(method, 8);
+      localHeader.writeUInt16LE(dosTime, 10);
+      localHeader.writeUInt16LE(dosDate, 12);
+      localHeader.writeUInt32LE(crc, 14);
+      localHeader.writeUInt32LE(payload.length, 18);
+      localHeader.writeUInt32LE(rawData.length, 22);
+      localHeader.writeUInt16LE(nameBuf.length, 26);
+      localHeader.writeUInt16LE(0, 28);
 
-    localParts.push(localHeader, nameBuf, payload);
+      fs.writeSync(outFd, localHeader);
+      fs.writeSync(outFd, nameBuf);
+      fs.writeSync(outFd, payload);
 
-    const centralHeader = Buffer.alloc(46);
-    centralHeader.writeUInt32LE(0x02014b50, 0);
-    centralHeader.writeUInt16LE(20, 4);
-    centralHeader.writeUInt16LE(20, 6);
-    centralHeader.writeUInt16LE(0x0800, 8); // UTF-8 flag
-    centralHeader.writeUInt16LE(method, 10);
-    centralHeader.writeUInt16LE(0, 12);
-    centralHeader.writeUInt16LE(0, 14);
-    centralHeader.writeUInt32LE(crc, 16);
-    centralHeader.writeUInt32LE(payload.length, 20);
-    centralHeader.writeUInt32LE(rawData.length, 24);
-    centralHeader.writeUInt16LE(nameBuf.length, 28);
-    centralHeader.writeUInt16LE(0, 30);
-    centralHeader.writeUInt16LE(0, 32);
-    centralHeader.writeUInt16LE(0, 34);
-    centralHeader.writeUInt16LE(0, 36);
-    centralHeader.writeUInt32LE(0, 38);
-    centralHeader.writeUInt32LE(offset, 42);
+      const centralHeader = Buffer.alloc(46);
+      centralHeader.writeUInt32LE(0x02014b50, 0);
+      centralHeader.writeUInt16LE(20, 4);
+      centralHeader.writeUInt16LE(20, 6);
+      centralHeader.writeUInt16LE(gpFlags, 8); // UTF-8 (+ Encrypted bit 0)
+      centralHeader.writeUInt16LE(method, 10);
+      centralHeader.writeUInt16LE(dosTime, 12);
+      centralHeader.writeUInt16LE(dosDate, 14);
+      centralHeader.writeUInt32LE(crc, 16);
+      centralHeader.writeUInt32LE(payload.length, 20);
+      centralHeader.writeUInt32LE(rawData.length, 24);
+      centralHeader.writeUInt16LE(nameBuf.length, 28);
+      centralHeader.writeUInt16LE(0, 30);
+      centralHeader.writeUInt16LE(0, 32);
+      centralHeader.writeUInt16LE(0, 34);
+      centralHeader.writeUInt16LE(0, 36);
+      centralHeader.writeUInt32LE(0, 38);
+      centralHeader.writeUInt32LE(offset, 42);
 
-    centralParts.push(centralHeader, nameBuf);
-    offset += localHeader.length + nameBuf.length + payload.length;
+      centralParts.push(centralHeader, nameBuf);
+      offset += localHeader.length + nameBuf.length + payload.length;
+    }
+
+    const centralSize = centralParts.reduce((s, b) => s + b.length, 0);
+    const eocd = Buffer.alloc(22);
+    eocd.writeUInt32LE(0x06054b50, 0);
+    eocd.writeUInt16LE(0, 4);
+    eocd.writeUInt16LE(0, 6);
+    eocd.writeUInt16LE(entries.length, 8);
+    eocd.writeUInt16LE(entries.length, 10);
+    eocd.writeUInt32LE(centralSize, 12);
+    eocd.writeUInt32LE(offset, 16);
+    eocd.writeUInt16LE(0, 20);
+
+    for (const part of centralParts) {
+      fs.writeSync(outFd, part);
+    }
+    fs.writeSync(outFd, eocd);
+    totalWrittenBytes = offset + centralSize + eocd.length;
+  } finally {
+    fs.closeSync(outFd);
   }
-
-  const centralSize = centralParts.reduce((s, b) => s + b.length, 0);
-  const eocd = Buffer.alloc(22);
-  eocd.writeUInt32LE(0x06054b50, 0);
-  eocd.writeUInt16LE(0, 4);
-  eocd.writeUInt16LE(0, 6);
-  eocd.writeUInt16LE(entries.length, 8);
-  eocd.writeUInt16LE(entries.length, 10);
-  eocd.writeUInt32LE(centralSize, 12);
-  eocd.writeUInt32LE(offset, 16);
-  eocd.writeUInt16LE(0, 20);
-
-  const finalBuf = Buffer.concat([...localParts, ...centralParts, eocd]);
-  fs.writeFileSync(outPath, finalBuf);
 
   return {
     ok: true,
     outputZipPath: outPath,
     entryCount: entries.length,
-    sizeBytes: finalBuf.length,
+    sizeBytes: totalWrittenBytes,
+    encrypted: isEncrypted,
   };
+}
+
+/** 自动探测 7-Zip 二进制（优先 7Z_BIN > 随包 bin/ > data/bin/ > 系统 PATH > 标准 Program Files 位置） */
+export async function detect7zBinary({ execFileFn = execFileAsync, rootDir = REPO_ROOT, dataDir = '' } = {}) {
+  const isWin = process.platform === 'win32';
+  const resolvedRoot = path.resolve(rootDir || REPO_ROOT);
+  const resolvedData = dataDir ? path.resolve(dataDir) : path.join(resolvedRoot, 'data');
+  const candidates = [];
+
+  const envBin = String(process.env.SEVENZIP_BIN || process.env['7Z_BIN'] || '').trim();
+  if (envBin) candidates.push({ bin: envBin, source: 'env' });
+
+  for (const name of isWin ? ['7z.exe', '7za.exe'] : ['7z', '7za', '7zz']) {
+    const bundled = path.join(resolvedRoot, 'bin', name);
+    if (fs.existsSync(bundled)) candidates.push({ bin: bundled, source: 'bundled' });
+    const priv = path.join(resolvedData, 'bin', name);
+    if (fs.existsSync(priv)) candidates.push({ bin: priv, source: 'private' });
+  }
+  for (const name of isWin ? ['7z.exe', '7za.exe'] : ['7z', '7za', '7zz']) {
+    candidates.push({ bin: name, source: 'path' });
+  }
+  if (isWin) {
+    const commonWin = [
+      path.join(process.env.ProgramFiles || 'C:\\Program Files', '7-Zip', '7z.exe'),
+      path.join(process.env['ProgramFiles(x86)'] || 'C:\\Program Files (x86)', '7-Zip', '7z.exe'),
+    ];
+    for (const c of commonWin) {
+      if (fs.existsSync(c)) candidates.push({ bin: c, source: 'common' });
+    }
+  } else {
+    for (const c of ['/opt/homebrew/bin/7z', '/opt/homebrew/bin/7zz', '/usr/local/bin/7z', '/usr/bin/7z']) {
+      if (fs.existsSync(c)) candidates.push({ bin: c, source: 'common' });
+    }
+  }
+
+  const seen = new Set();
+  for (const item of candidates) {
+    const key = isWin ? item.bin.toLowerCase() : item.bin;
+    if (seen.has(key)) continue;
+    seen.add(key);
+    try {
+      const { stdout } = await execFileFn(item.bin, ['i'], {
+        shell: false,
+        windowsHide: true,
+        timeout: 4000,
+      });
+      const firstLine = String(stdout || '')
+        .split(/\r?\n/)
+        .map((l) => l.trim())
+        .find(Boolean) || '7-Zip';
+      return { installed: true, binary: item.bin, version: firstLine, source: item.source };
+    } catch {
+      // try next
+    }
+  }
+  return { installed: false, binary: '', version: '', source: '' };
+}
+
+/** 生成《初次下载使用说明.txt》引导文本（防网盘在线解压吞链 + 分卷/双层密码/后缀改回指引） */
+export function buildRepackageReadmeText({
+  title = '',
+  format = 'zip',
+  password = '',
+  doubleLayerPassword = '',
+  innerArchiveName = '',
+  disguiseMkv = false,
+  originalExt = '.zip',
+  splitVolumeCount = 1,
+  includeOuterPassword = true,
+  customNote = '',
+} = {}) {
+  const lines = [
+    '====================================================',
+    `《初次下载使用说明》${title ? ` · ${title}` : ''}`,
+    '====================================================',
+    '',
+    '【重要防失效铁律：严禁在网盘内直接在线解压！】',
+    '1. 请务必先将文件完整下载到电脑或手机本地，再使用解压软件打开；',
+    '   在网盘网页或 App 内直接点击“在线解压/在线播放”不仅会报错，还会直接导致资源被系统和谐失效！',
+    '2. 推荐免费无广告解压工具：',
+    '   - 电脑端（Windows / macOS）：7-Zip 或 Bandizip',
+    '   - 手机端（Android / iOS）：ZArchiver 或 解压专家',
+  ];
+
+  let stepIdx = 3;
+  if (disguiseMkv) {
+    lines.push(
+      `${stepIdx++}. 【改回真实后缀】本文件启用了防吞保护后缀（.mkv），下载到本地后，请先重命名把末尾的“.mkv”改回“${originalExt || `.${format}`}”，再右键解压（切勿用视频播放器直接打开）！`
+    );
+  }
+  if (splitVolumeCount > 1) {
+    lines.push(
+      `${stepIdx++}. 【多卷合并解压】本资源较大，已切分为 ${splitVolumeCount} 个分卷（.001 ~ .${String(splitVolumeCount).padStart(3, '0')}）。请将同目录下全部分卷完整下载到同一个本地文件夹后，用 7-Zip / Bandizip 直接右键打开第一个“.001”文件即可自动合并解压！`
+    );
+  }
+  if (includeOuterPassword && password) {
+    lines.push(`${stepIdx++}. 【外层解压密码】：${password}`);
+  }
+  if (doubleLayerPassword) {
+    lines.push(
+      `${stepIdx++}. 【内层核心包解压密码】解压外层后会看到内层包${innerArchiveName ? `（${innerArchiveName}）` : ''}，请继续用密码「${doubleLayerPassword}」解压即可获得完整原文件。`
+    );
+  }
+  if (customNote && String(customNote).trim()) {
+    lines.push('', '【补充说明】', String(customNote).trim());
+  }
+  lines.push('', '祝您使用愉快！');
+  return lines.join('\r\n');
+}
+
+/**
+ * 8MB 流式文件分卷器（0 全量 readFileSync，峰值内存 ≤ 8MB，原生支持 10GB–50GB+ 超大归档切分 .001/.002）。
+ */
+export function splitFileIntoVolumes(filePath, volumeBytes) {
+  const chunkLimit = Math.max(64 * 1024, Math.trunc(Number(volumeBytes) || 0));
+  const stat = fs.statSync(filePath);
+  if (stat.size <= chunkLimit) {
+    return [filePath];
+  }
+  const STREAM_BUF_SIZE = Math.min(8 * 1024 * 1024, chunkLimit);
+  const ioBuf = Buffer.allocUnsafe(STREAM_BUF_SIZE);
+  const volumePaths = [];
+  const inFd = fs.openSync(filePath, 'r');
+  let remainingTotal = stat.size;
+  let readOffset = 0;
+  let partIdx = 1;
+  try {
+    while (remainingTotal > 0) {
+      const volSize = Math.min(chunkLimit, remainingTotal);
+      const volPath = `${filePath}.${String(partIdx).padStart(3, '0')}`;
+      volumePaths.push(volPath);
+      const outFd = fs.openSync(volPath, 'w');
+      let writtenForVol = 0;
+      try {
+        while (writtenForVol < volSize) {
+          const toRead = Math.min(STREAM_BUF_SIZE, volSize - writtenForVol);
+          const bytesRead = fs.readSync(inFd, ioBuf, 0, toRead, readOffset);
+          if (bytesRead <= 0) break;
+          fs.writeSync(outFd, ioBuf, 0, bytesRead);
+          readOffset += bytesRead;
+          writtenForVol += bytesRead;
+          remainingTotal -= bytesRead;
+        }
+      } finally {
+        fs.closeSync(outFd);
+      }
+      partIdx += 1;
+    }
+  } finally {
+    fs.closeSync(inFd);
+  }
+  fs.unlinkSync(filePath);
+  return volumePaths;
+}
+
+/**
+ * 金风细雨楼利器 ③：可选防吞链本地重打包器
+ * - 支持带密压缩（ZIP 原生零依赖 / 7z 自动探测加密文件名 `-mhe=on`）；
+ * - 支持双层嵌套密码（外层包 + 内层带密包，7z 双层自动剥除 outer_payload 外壳）；
+ * - 支持 ≥10GB 超大包流式自动分卷（7z 原生 `-v` 或 8MB 流式 `.001/.002` 切分，>1.8 GiB 自动优先 7z）；
+ * - 自动生成《初次下载使用说明.txt》（既内嵌到外层包，也可输出同级伴随说明文件）；
+ * - 高风险 `.mkv` 后缀伪装默认关闭，且未传 `confirmMkvRisk: true` 时强制硬拦截并提示母号封禁风险！
+ */
+export async function repackageLocalTarget({
+  sourcePath,
+  outputDir = '',
+  archiveName = '',
+  format = 'zip',
+  password = '',
+  doubleLayerPassword = '',
+  splitVolumeBytes = 0,
+  generateReadme = true,
+  includeOuterPasswordInSidecar = false,
+  readmeCustomNote = '',
+  excludeAdFiles = true,
+  extraAdPatterns = [],
+  disguiseMkv = false,
+  confirmMkvRisk = false,
+  allowZipFallback = true,
+  maxZipBytes = MAX_NATIVE_ZIP_BYTES,
+  execFileFn = execFileAsync,
+  rootDir = REPO_ROOT,
+  dataDir = '',
+} = {}) {
+  const rawSource = String(sourcePath ?? '').trim();
+  if (!rawSource) {
+    return { ok: false, code: 'SOURCE_REQUIRED', message: '重打包源路径不能为空' };
+  }
+  const resolvedSrc = path.resolve(rawSource);
+  if (!fs.existsSync(resolvedSrc)) {
+    return { ok: false, code: 'SOURCE_NOT_FOUND', message: `重打包源路径不存在: ${sourcePath}` };
+  }
+
+  // 安全红线：.mkv 伪装默认关闭，显式开启但未确认母号封禁风险时硬拦截！
+  if (disguiseMkv === true && confirmMkvRisk !== true) {
+    return {
+      ok: false,
+      code: 'MKV_DISGUISE_RISK_UNCONFIRMED',
+      disguisedAsMkv: false,
+      riskWarning: MKV_DISGUISE_RISK_WARNING,
+      message: `${MKV_DISGUISE_RISK_WARNING}（如需继续，请显式传入 confirmMkvRisk: true）`,
+    };
+  }
+
+  const effectiveMaxZipBytes =
+    Number.isFinite(Number(maxZipBytes)) && Number(maxZipBytes) > 0
+      ? Math.trunc(Number(maxZipBytes))
+      : MAX_NATIVE_ZIP_BYTES;
+  const sourceScan = scanCleanSourceEntries(resolvedSrc, { excludeAdFiles, extraAdPatterns });
+  if (sourceScan.entries.length === 0) {
+    return { ok: false, code: 'EMPTY_CLEAN_PAYLOAD', message: '去广告过滤后没有可打包的有效文件' };
+  }
+  const exceedsNativeZip =
+    sourceScan.totalBytes >= effectiveMaxZipBytes ||
+    sourceScan.entries.some((e) => e.size >= effectiveMaxZipBytes);
+
+  const requestedFormat = String(format || 'zip').trim().toLowerCase() === '7z' ? '7z' : 'zip';
+  let effectiveFormat = requestedFormat;
+  const warnings = [];
+  let sevenZip = { installed: false, binary: '' };
+
+  if (requestedFormat === '7z' || exceedsNativeZip) {
+    sevenZip = await detect7zBinary({ execFileFn, rootDir, dataDir });
+    if (exceedsNativeZip) {
+      if (sevenZip.installed) {
+        if (effectiveFormat !== '7z') {
+          effectiveFormat = '7z';
+          warnings.push('源资源超过内置 ZIP 安全上限（1.8 GiB），已自动切换为 7-Zip (.7z) 大合集引擎。');
+        }
+      } else {
+        return {
+          ok: false,
+          code: 'ZIP_SIZE_LIMIT_EXCEEDED',
+          totalSourceBytes: sourceScan.totalBytes,
+          maxZipBytes: effectiveMaxZipBytes,
+          message: `源资源体积（${(sourceScan.totalBytes / 1024 ** 3).toFixed(2)} GiB）超过内置零依赖 ZIP 安全上限（${(effectiveMaxZipBytes / 1024 ** 3).toFixed(2)} GiB），且本机未检测到 7-Zip，请先安装 7-Zip 后再重打包超大合集。`,
+        };
+      }
+    } else if (requestedFormat === '7z' && !sevenZip.installed) {
+      if (!allowZipFallback) {
+        return {
+          ok: false,
+          code: 'SEVENZIP_NOT_INSTALLED',
+          message: '本机未检测到 7-Zip (7z)，无法生成 .7z 归档；请安装 7-Zip 或改用内置零依赖加密 ZIP。',
+        };
+      }
+      effectiveFormat = 'zip';
+      warnings.push('本机未检测到 7-Zip，已自动切换为内置零依赖加密 ZIP 归档。');
+    }
+  }
+
+  const cleanBaseName = String(
+    archiveName || path.basename(resolvedSrc, sourceScan.isFile ? path.extname(resolvedSrc) : '')
+  )
+    .replace(/[<>:"/\\|?*\x00-\x1f]/g, '_')
+    .trim() || '资源合集';
+
+  const targetOutDir = path.resolve(
+    outputDir || path.join(path.dirname(resolvedSrc), `${cleanBaseName}_防吞重打包`)
+  );
+  fs.mkdirSync(targetOutDir, { recursive: true });
+
+  const outerPwd = String(password || '');
+  const innerPwd = String(doubleLayerPassword || '');
+  const useDoubleLayer = innerPwd.length > 0;
+  const realExt = `.${effectiveFormat}`;
+  const reqSplitBytes = Math.max(0, Math.trunc(Number(splitVolumeBytes) || 0));
+  const tempWorkDir = fs.mkdtempSync(path.join(os.tmpdir(), 'heyang-repack-'));
+
+  const run7zCleanDirectoryOrFile = async ({ archivePath, pwd, scan, extraFilePaths = [], splitBytesFor7z = 0 }) => {
+    const args = ['a', '-t7z', '-mx=5', '-y'];
+    if (pwd) {
+      args.push(`-p${pwd}`, '-mhe=on');
+    }
+    if (splitBytesFor7z > 0) {
+      args.push(`-v${splitBytesFor7z}b`);
+    }
+    if (scan.isFile) {
+      args.push(archivePath, path.basename(resolvedSrc), ...extraFilePaths);
+      await execFileFn(sevenZip.binary, args, {
+        cwd: path.dirname(resolvedSrc),
+        shell: false,
+        windowsHide: true,
+        timeout: 300000,
+      });
+    } else {
+      const listFilePath = path.join(tempWorkDir, `7z_clean_list_${Date.now()}.txt`);
+      fs.writeFileSync(listFilePath, scan.entries.map((e) => e.relPath).join('\n'), 'utf8');
+      args.push('-scsUTF-8', archivePath, `@${listFilePath}`, ...extraFilePaths);
+      await execFileFn(sevenZip.binary, args, {
+        cwd: resolvedSrc,
+        shell: false,
+        windowsHide: true,
+        timeout: 300000,
+      });
+    }
+  };
+
+  try {
+    let stageSourcePath = resolvedSrc;
+    let innerArchiveName = '';
+
+    if (useDoubleLayer) {
+      const innerDir = path.join(tempWorkDir, 'outer_payload');
+      fs.mkdirSync(innerDir, { recursive: true });
+      if (effectiveFormat === '7z' && sevenZip.installed) {
+        innerArchiveName = `${cleanBaseName}_核心包.7z`;
+        const inner7zPath = path.join(innerDir, innerArchiveName);
+        await run7zCleanDirectoryOrFile({
+          archivePath: inner7zPath,
+          pwd: innerPwd,
+          scan: sourceScan,
+        });
+      } else {
+        innerArchiveName = `${cleanBaseName}_核心包.zip`;
+        const innerZipPath = path.join(innerDir, innerArchiveName);
+        createZipArchive({
+          sourcePath: resolvedSrc,
+          outputZipPath: innerZipPath,
+          excludeAdFiles,
+          extraAdPatterns,
+          password: innerPwd,
+          maxZipBytes: effectiveMaxZipBytes,
+        });
+      }
+      stageSourcePath = innerDir;
+    }
+
+    let readmeTempPath = '';
+    if (generateReadme !== false) {
+      readmeTempPath = path.join(tempWorkDir, '初次下载使用说明.txt');
+      const insideReadme = buildRepackageReadmeText({
+        title: cleanBaseName,
+        format: effectiveFormat,
+        password: '', // 包内说明无需重复外层密码，重点写明内层密码与防在线解压
+        doubleLayerPassword: innerPwd,
+        innerArchiveName,
+        disguiseMkv: false,
+        originalExt: realExt,
+        splitVolumeCount: 1,
+        includeOuterPassword: false,
+        customNote: readmeCustomNote,
+      });
+      fs.writeFileSync(readmeTempPath, insideReadme, 'utf8');
+    }
+
+    const baseArchiveName = `${cleanBaseName}${realExt}`;
+    const baseArchivePath = path.join(targetOutDir, baseArchiveName);
+    // 清理旧同名归档与旧分卷残留
+    for (const oldName of fs.readdirSync(targetOutDir)) {
+      if (
+        oldName === baseArchiveName ||
+        oldName.startsWith(`${baseArchiveName}.`) ||
+        oldName === `${cleanBaseName}.mkv` ||
+        oldName.startsWith(`${cleanBaseName}.mkv.`)
+      ) {
+        try {
+          fs.unlinkSync(path.join(targetOutDir, oldName));
+        } catch {
+          // ignore
+        }
+      }
+    }
+
+    const useNative7zVolumes = Boolean(effectiveFormat === '7z' && sevenZip.installed && reqSplitBytes > 0 && !disguiseMkv);
+
+    if (effectiveFormat === '7z' && sevenZip.installed) {
+      if (useDoubleLayer) {
+        const args = ['a', '-t7z', '-mx=5', '-y'];
+        if (outerPwd) {
+          args.push(`-p${outerPwd}`, '-mhe=on');
+        }
+        if (useNative7zVolumes) {
+          args.push(`-v${reqSplitBytes}b`);
+        }
+        const payloadNames = [innerArchiveName];
+        if (readmeTempPath) {
+          const stagedReadme = path.join(stageSourcePath, '初次下载使用说明.txt');
+          fs.copyFileSync(readmeTempPath, stagedReadme);
+          payloadNames.push('初次下载使用说明.txt');
+        }
+        args.push(baseArchivePath, ...payloadNames);
+        await execFileFn(sevenZip.binary, args, {
+          cwd: stageSourcePath,
+          shell: false,
+          windowsHide: true,
+          timeout: 300000,
+        });
+      } else {
+        await run7zCleanDirectoryOrFile({
+          archivePath: baseArchivePath,
+          pwd: outerPwd,
+          scan: sourceScan,
+          extraFilePaths: readmeTempPath ? [readmeTempPath] : [],
+          splitBytesFor7z: useNative7zVolumes ? reqSplitBytes : 0,
+        });
+      }
+    } else {
+      createZipArchive({
+        sourcePath: stageSourcePath,
+        outputZipPath: baseArchivePath,
+        excludeAdFiles: !useDoubleLayer && excludeAdFiles,
+        extraAdPatterns,
+        extraEntries: readmeTempPath
+          ? [{ fullPath: readmeTempPath, zipName: '初次下载使用说明.txt' }]
+          : [],
+        password: outerPwd,
+        maxZipBytes: effectiveMaxZipBytes,
+      });
+    }
+
+    let outputFiles = [];
+    if (useNative7zVolumes) {
+      const nativeVols = fs
+        .readdirSync(targetOutDir)
+        .filter((n) => n.startsWith(`${baseArchiveName}.`) && /^\.\d{3,}$/.test(n.slice(baseArchiveName.length)))
+        .sort()
+        .map((n) => path.join(targetOutDir, n));
+      if (nativeVols.length > 0) {
+        outputFiles = nativeVols;
+      }
+    }
+
+    if (outputFiles.length === 0) {
+      let finalPrimaryPath = baseArchivePath;
+      if (disguiseMkv === true && confirmMkvRisk === true) {
+        const mkvPath = path.join(targetOutDir, `${cleanBaseName}.mkv`);
+        if (fs.existsSync(mkvPath)) fs.unlinkSync(mkvPath);
+        fs.renameSync(baseArchivePath, mkvPath);
+        finalPrimaryPath = mkvPath;
+        warnings.push(MKV_DISGUISE_RISK_WARNING);
+      }
+      outputFiles = reqSplitBytes > 0 ? splitFileIntoVolumes(finalPrimaryPath, reqSplitBytes) : [finalPrimaryPath];
+    }
+    let sidecarReadmePath = '';
+    if (generateReadme !== false) {
+      sidecarReadmePath = path.join(targetOutDir, '初次下载使用说明.txt');
+      const sidecarText = buildRepackageReadmeText({
+        title: cleanBaseName,
+        format: effectiveFormat,
+        password: includeOuterPasswordInSidecar ? outerPwd : '',
+        doubleLayerPassword: includeOuterPasswordInSidecar ? innerPwd : '',
+        innerArchiveName,
+        disguiseMkv: Boolean(disguiseMkv && confirmMkvRisk),
+        originalExt: realExt,
+        splitVolumeCount: outputFiles.length,
+        includeOuterPassword: Boolean(includeOuterPasswordInSidecar && outerPwd),
+        customNote: readmeCustomNote,
+      });
+      fs.writeFileSync(sidecarReadmePath, sidecarText, 'utf8');
+    }
+
+    const totalOutputBytes = outputFiles.reduce((sum, f) => sum + (fs.existsSync(f) ? fs.statSync(f).size : 0), 0);
+    return {
+      ok: true,
+      code: 'OK',
+      outputDir: targetOutDir,
+      primaryArchivePath: outputFiles[0],
+      outputFiles,
+      sidecarReadmePath,
+      format: effectiveFormat,
+      encrypted: Boolean(outerPwd || innerPwd),
+      doubleLayer: useDoubleLayer,
+      splitVolumeCount: outputFiles.length,
+      totalSizeBytes: totalOutputBytes,
+      disguisedAsMkv: Boolean(disguiseMkv && confirmMkvRisk),
+      riskWarning: disguiseMkv && confirmMkvRisk ? MKV_DISGUISE_RISK_WARNING : '',
+      warnings,
+    };
+  } finally {
+    try {
+      fs.rmSync(tempWorkDir, { recursive: true, force: true });
+    } catch {
+      // ignore
+    }
+  }
 }
 
 /** 自动探测 FFmpeg / FFprobe（优先环境变量 > 随包 bin/ > data/bin/ > deps-paths.json > 系统 PATH > 常见通用位置，绝不硬编码个人路径） */

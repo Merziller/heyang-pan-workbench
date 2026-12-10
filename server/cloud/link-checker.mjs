@@ -500,7 +500,18 @@ async function probeQuarkOrUc({ provider, pwdId, passcode, httpClient, timeoutMs
       };
     }
     if (code === 41009 || /提取码|passcode/i.test(String(payload.message || ''))) {
-      return { ok: true, provider, status: 'needs_pwd', alive: true, is_void: false, passcode_required: true, http_status: parsed.status, reason: 'passcode_required' };
+      const hadPwd = Boolean(String(passcode || '').trim());
+      return {
+        ok: true,
+        provider,
+        status: 'needs_pwd',
+        alive: null,
+        is_void: false,
+        passcode_required: true,
+        ...(hadPwd ? { passcode_incorrect: true } : {}),
+        http_status: parsed.status,
+        reason: hadPwd ? 'passcode_incorrect' : 'passcode_required',
+      };
     }
     if ([41004, 41008, 41010, 41011, 41006].includes(code) || DEAD_TEXT_RE.test(String(payload.message || ''))) {
       return { ok: true, provider, status: 'dead', alive: false, is_void: true, api_code: code, http_status: parsed.status, reason: sanitizeDiagnosticMessage(payload.message || `api_code_${code}`) };
@@ -572,8 +583,54 @@ async function probeAliyun({ shareId, httpClient, timeoutMs }) {
 const EMPTY_OR_SOURCE_DELETED_HTML_RE =
   /(?:分享的文件已经被取消|分享内容为空|文件已被删除|来晚了.*文件已删除|原文件已删除|分享已取消|此链接分享内容可能因为涉及侵权)/i;
 
-async function probeBaidu({ parsed, shareUrl, httpClient, timeoutMs }) {
-  // 优先调用百度免登录公开 /share/list 接口获取精确文件大小、文件数与分享时间
+async function probeBaidu({ parsed, passcode = '', shareUrl, httpClient, timeoutMs }) {
+  const effectivePwd = String(passcode || parsed?.passcode || '').trim();
+  const buildBaiduAliveFromListData = (data, httpStatus, reason = 'anonymous_share_list_verified') => {
+    if (!Array.isArray(data?.list) || data.list.length === 0) {
+      return {
+        ok: true,
+        provider: 'baidu',
+        status: 'dead',
+        alive: false,
+        is_void: true,
+        sourceDeleted: true,
+        http_status: httpStatus,
+        title: String(data?.title || ''),
+        sizeBytes: 0,
+        sizeText: '',
+        fileCount: 0,
+        rootItemsCount: 0,
+        reason: 'source_file_deleted_or_empty',
+        detailMessage: '原文件已从百度网盘删除或分享内容为空',
+      };
+    }
+    const sizeBytes = data.list.reduce((sum, f) => sum + Number(f.size || 0), 0);
+    const updatedAt = normalizeShareTimestamp(
+      data.ctime ||
+        data.share_time ||
+        data.list[0]?.server_mtime ||
+        data.list[0]?.local_mtime ||
+        data.list[0]?.server_ctime ||
+        ''
+    );
+    return {
+      ok: true,
+      provider: 'baidu',
+      status: 'alive',
+      alive: true,
+      is_void: false,
+      http_status: httpStatus,
+      title: String(data.title || data.list[0]?.server_filename || ''),
+      sizeBytes,
+      sizeText: sizeBytes > 0 ? formatShareBytesHuman(sizeBytes) : '',
+      fileCount: data.list.length,
+      rootItemsCount: data.list.length,
+      ...(updatedAt ? { updatedAt, publishedAt: updatedAt } : {}),
+      reason,
+    };
+  };
+
+  // 优先调用百度免登录公开 /share/list 接口；若需提取码且已提供 passcode，自动调 /share/verify 验证 BDCLND 后二次拉取列表！
   if (parsed?.ok && parsed.surl) {
     try {
       const listUrl = `https://pan.baidu.com/share/list?shorturl=${encodeURIComponent(parsed.surl)}&root=1&page=1&num=100&web=1&channel=chunlei`;
@@ -587,66 +644,153 @@ async function probeBaidu({ parsed, shareUrl, httpClient, timeoutMs }) {
         timeoutMs: Math.min(timeoutMs, 5000),
       });
       const res = await readHttpResponse(raw);
+      if (res.status === 429 || res.status >= 500) {
+        return { ok: false, provider: 'baidu', status: 'unknown', alive: null, is_void: false, http_status: res.status, reason: `http_${res.status}_inconclusive` };
+      }
       const data = res.json;
       if (data && typeof data === 'object' && data.errno !== undefined) {
         const errno = Number(data.errno);
         if (errno === 0 && Array.isArray(data.list)) {
-          if (data.list.length === 0) {
-            return {
-              ok: true,
-              provider: 'baidu',
-              status: 'dead',
-              alive: false,
-              is_void: true,
-              sourceDeleted: true,
-              http_status: res.status,
-              title: String(data.title || ''),
-              sizeBytes: 0,
-              sizeText: '',
-              fileCount: 0,
-              rootItemsCount: 0,
-              reason: 'source_file_deleted_or_empty',
-              detailMessage: '原文件已从百度网盘删除或分享内容为空',
-            };
-          }
-          const sizeBytes = data.list.reduce((sum, f) => sum + Number(f.size || 0), 0);
-          const updatedAt = normalizeShareTimestamp(
-            data.ctime ||
-              data.share_time ||
-              data.list[0]?.server_mtime ||
-              data.list[0]?.local_mtime ||
-              data.list[0]?.server_ctime ||
-              ''
-          );
-          return {
-            ok: true,
-            provider: 'baidu',
-            status: 'alive',
-            alive: true,
-            is_void: false,
-            http_status: res.status,
-            title: String(data.title || data.list[0]?.server_filename || ''),
-            sizeBytes,
-            sizeText: sizeBytes > 0 ? formatShareBytesHuman(sizeBytes) : '',
-            fileCount: data.list.length,
-            rootItemsCount: data.list.length,
-            ...(updatedAt ? { updatedAt, publishedAt: updatedAt } : {}),
-            reason: 'anonymous_share_list_verified',
-          };
+          return buildBaiduAliveFromListData(data, res.status, 'anonymous_share_list_verified');
         }
         if (errno === -9 || errno === -62) {
+          if (effectivePwd) {
+            const verifyUrl = `https://pan.baidu.com/share/verify?surl=${encodeURIComponent(parsed.surl)}&t=${Date.now()}&channel=chunlei&web=1&clienttype=0`;
+            const formBody = new URLSearchParams({ pwd: effectivePwd, vcode: '', vcode_str: '' }).toString();
+            const vRaw = await httpClient(verifyUrl, {
+              method: 'POST',
+              headers: {
+                'Content-Type': 'application/x-www-form-urlencoded; charset=UTF-8',
+                Accept: 'application/json, text/plain, */*',
+                Referer: `https://pan.baidu.com/share/init?surl=${encodeURIComponent(parsed.surl)}`,
+                'User-Agent': DEFAULT_BROWSER_UA,
+              },
+              body: formBody,
+              timeoutMs: Math.min(timeoutMs, 5000),
+            });
+            const vRes = await readHttpResponse(vRaw);
+            if (vRes.status === 429 || vRes.status >= 500) {
+              return {
+                ok: false,
+                provider: 'baidu',
+                status: 'unknown',
+                alive: null,
+                is_void: false,
+                http_status: vRes.status,
+                reason: `http_${vRes.status}_inconclusive`,
+              };
+            }
+            const vData = vRes.json || {};
+            const vErrno = Number(vData.errno ?? -1);
+            if (vErrno === 0) {
+              let bdclnd = '';
+              for (const sc of vRes.setCookies || []) {
+                const m = /(?:^|;\s*)BDCLND=([^;]+)/i.exec(sc);
+                if (m) {
+                  bdclnd = m[1].trim();
+                  break;
+                }
+              }
+              if (!bdclnd && vData.randsk) {
+                bdclnd = encodeURIComponent(String(vData.randsk));
+              }
+              if (bdclnd) {
+                const verifiedRaw = await httpClient(listUrl, {
+                  method: 'GET',
+                  headers: {
+                    Accept: 'application/json, text/plain, */*',
+                    Cookie: `BDCLND=${bdclnd}`,
+                    Referer: `https://pan.baidu.com/s/${parsed.shortId}`,
+                    'User-Agent': DEFAULT_BROWSER_UA,
+                  },
+                  timeoutMs: Math.min(timeoutMs, 5000),
+                });
+                const verifiedRes = await readHttpResponse(verifiedRaw);
+                if (verifiedRes.status === 429 || verifiedRes.status >= 500) {
+                  return {
+                    ok: false,
+                    provider: 'baidu',
+                    status: 'unknown',
+                    alive: null,
+                    is_void: false,
+                    http_status: verifiedRes.status,
+                    reason: `http_${verifiedRes.status}_inconclusive`,
+                  };
+                }
+                const verifiedData = verifiedRes.json;
+                if (verifiedData && typeof verifiedData === 'object') {
+                  const listErrno = Number(verifiedData.errno ?? -1);
+                  if (listErrno === 0 && Array.isArray(verifiedData.list)) {
+                    return buildBaiduAliveFromListData(verifiedData, verifiedRes.status, 'passcode_verified_share_list');
+                  }
+                  if ([105, 145, -7, -12, -21].includes(listErrno)) {
+                    return {
+                      ok: true,
+                      provider: 'baidu',
+                      status: 'dead',
+                      alive: false,
+                      is_void: true,
+                      http_status: verifiedRes.status,
+                      reason: `baidu_errno_${listErrno}`,
+                    };
+                  }
+                }
+                return {
+                  ok: false,
+                  provider: 'baidu',
+                  status: 'unknown',
+                  alive: null,
+                  is_void: false,
+                  http_status: verifiedRes.status,
+                  reason: 'baidu_verified_list_inconclusive',
+                };
+              }
+            } else if (vErrno === -9 || vErrno === -12 || vErrno === -62) {
+              return {
+                ok: true,
+                provider: 'baidu',
+                status: 'needs_pwd',
+                alive: null,
+                is_void: false,
+                passcode_required: true,
+                passcode_incorrect: true,
+                http_status: vRes.status,
+                reason: 'wrong_passcode',
+              };
+            } else if ([105, 145, -7, -21].includes(vErrno)) {
+              return {
+                ok: true,
+                provider: 'baidu',
+                status: 'dead',
+                alive: false,
+                is_void: true,
+                http_status: vRes.status,
+                reason: `baidu_verify_errno_${vErrno}`,
+              };
+            } else {
+              return {
+                ok: false,
+                provider: 'baidu',
+                status: 'unknown',
+                alive: null,
+                is_void: false,
+                http_status: vRes.status,
+                reason: vRes.json ? `baidu_verify_errno_${vErrno}` : 'baidu_verify_non_json',
+              };
+            }
+          }
           return {
             ok: true,
             provider: 'baidu',
             status: 'needs_pwd',
-            alive: true,
+            alive: null,
             is_void: false,
             passcode_required: true,
             http_status: res.status,
             reason: 'passcode_required',
           };
         }
-        if (errno === -12 || errno === -7 || errno === 105 || errno === 145) {
+        if (errno === -12 || errno === -7 || errno === 105 || errno === 145 || errno === -21) {
           return {
             ok: true,
             provider: 'baidu',
@@ -663,6 +807,115 @@ async function probeBaidu({ parsed, shareUrl, httpClient, timeoutMs }) {
     }
   }
   return probeByPublicHtml({ provider: 'baidu', shareUrl, httpClient, timeoutMs });
+}
+
+async function probeXunlei({ parsed, passcode = '', shareUrl, httpClient, timeoutMs }) {
+  if (!parsed?.ok || !parsed.shareId) {
+    return { ok: false, provider: 'xunlei', status: 'dead', alive: false, is_void: true, http_status: 0, reason: 'invalid_url' };
+  }
+  const effectivePwd = String(passcode || parsed.passcode || '').trim();
+  try {
+    const apiUrl = `https://api-pan.xunlei.com/drive/v1/share?share_id=${encodeURIComponent(parsed.shareId)}&pass_code=${encodeURIComponent(effectivePwd)}&limit=100&thumbnail_size=SIZE_SMALL`;
+    const raw = await httpClient(apiUrl, {
+      method: 'GET',
+      headers: {
+        Accept: 'application/json',
+        'X-Client-Id': 'Xqp0kJBXWhwaTpB6',
+        Referer: 'https://pan.xunlei.com/',
+        'User-Agent': DEFAULT_BROWSER_UA,
+      },
+      timeoutMs: Math.min(timeoutMs, 5000),
+    });
+    const res = await readHttpResponse(raw);
+    if (res.status === 429 || res.status >= 500) {
+      return { ok: false, provider: 'xunlei', status: 'unknown', alive: null, is_void: false, http_status: res.status, reason: `http_${res.status}_inconclusive` };
+    }
+    if (res.status === 404 || res.status === 410) {
+      return { ok: true, provider: 'xunlei', status: 'dead', alive: false, is_void: true, http_status: res.status, reason: `http_${res.status}` };
+    }
+    const payload = res.json;
+    if (payload && typeof payload === 'object') {
+      const shareStatus = String(payload.share_status || '').toUpperCase();
+      const errBlob = `${payload.error || ''} ${payload.error_description || ''} ${payload.share_status_text || ''} ${shareStatus}`;
+
+      if (/captcha/i.test(errBlob)) {
+        return probeByPublicHtml({ provider: 'xunlei', shareUrl, httpClient, timeoutMs });
+      }
+      if (
+        /PASS_CODE|PASSCODE|密码|提取码/i.test(errBlob) &&
+        !/OK|VERIFIED/i.test(shareStatus)
+      ) {
+        return {
+          ok: true,
+          provider: 'xunlei',
+          status: 'needs_pwd',
+          alive: null,
+          is_void: false,
+          passcode_required: true,
+          ...(effectivePwd ? { passcode_incorrect: true } : {}),
+          http_status: res.status,
+          reason: effectivePwd ? 'passcode_incorrect' : 'passcode_required',
+        };
+      }
+      if (
+        /DELETED|EXPIRED|FORBIDDEN|CANCELED|CANCELLED|NOT_FOUND|SENSITIVE|VIOLATION/i.test(shareStatus) ||
+        /file_not_found|share_not_found|share_expired|share_deleted/i.test(errBlob) ||
+        DEAD_TEXT_RE.test(errBlob)
+      ) {
+        return {
+          ok: true,
+          provider: 'xunlei',
+          status: 'dead',
+          alive: false,
+          is_void: true,
+          http_status: res.status,
+          reason: sanitizeDiagnosticMessage(shareStatus || payload.error || 'xunlei_share_dead'),
+        };
+      }
+      if (Array.isArray(payload.files)) {
+        if (payload.files.length === 0) {
+          return {
+            ok: true,
+            provider: 'xunlei',
+            status: 'dead',
+            alive: false,
+            is_void: true,
+            sourceDeleted: true,
+            http_status: res.status,
+            title: String(payload.title || ''),
+            sizeBytes: 0,
+            sizeText: '',
+            fileCount: 0,
+            rootItemsCount: 0,
+            reason: 'source_file_deleted_or_empty',
+            detailMessage: '原文件已从迅雷云盘删除或分享内容为空',
+          };
+        }
+        const sizeBytes = payload.files.reduce((sum, f) => sum + Number(f.size || 0), 0);
+        const updatedAt = normalizeShareTimestamp(
+          payload.create_time || payload.files[0]?.modified_time || payload.files[0]?.created_time || ''
+        );
+        return {
+          ok: true,
+          provider: 'xunlei',
+          status: 'alive',
+          alive: true,
+          is_void: false,
+          http_status: res.status,
+          title: String(payload.title || payload.files[0]?.name || ''),
+          sizeBytes,
+          sizeText: sizeBytes > 0 ? formatShareBytesHuman(sizeBytes) : '',
+          fileCount: Number(payload.restore_count_limit ? payload.files.length : payload.file_num || payload.files.length),
+          rootItemsCount: payload.files.length,
+          ...(updatedAt ? { updatedAt, publishedAt: updatedAt } : {}),
+          reason: effectivePwd ? 'passcode_verified_xunlei_share' : 'anonymous_xunlei_share_verified',
+        };
+      }
+    }
+  } catch {
+    // 回退公开 HTML 测活
+  }
+  return probeByPublicHtml({ provider: 'xunlei', shareUrl, httpClient, timeoutMs });
 }
 
 async function probeByPublicHtml({ provider, shareUrl, httpClient, timeoutMs }) {
@@ -696,7 +949,7 @@ async function probeByPublicHtml({ provider, shareUrl, httpClient, timeoutMs }) 
       return { ok: true, provider, status: 'dead', alive: false, is_void: true, http_status: parsed.status, reason: 'page_dead_marker' };
     }
     if (NEEDS_PWD_RE.test(parsed.text)) {
-      return { ok: true, provider, status: 'needs_pwd', alive: true, is_void: false, passcode_required: true, http_status: parsed.status, reason: 'passcode_page_detected' };
+      return { ok: true, provider, status: 'needs_pwd', alive: null, is_void: false, passcode_required: true, http_status: parsed.status, reason: 'passcode_page_detected' };
     }
     const meta = extractMetaFromPublicHtml(parsed.text);
     return {
@@ -746,7 +999,10 @@ export async function probeShareLinkMultiDisk(
         return await probeAliyun({ shareId: parsed.shareId, httpClient: client, timeoutMs });
       }
       if (parsed.provider === 'baidu') {
-        return await probeBaidu({ parsed, shareUrl: cleanUrl, httpClient: client, timeoutMs });
+        return await probeBaidu({ parsed, passcode: effectivePwd, shareUrl: cleanUrl, httpClient: client, timeoutMs });
+      }
+      if (parsed.provider === 'xunlei') {
+        return await probeXunlei({ parsed, passcode: effectivePwd, shareUrl: cleanUrl, httpClient: client, timeoutMs });
       }
       if (parsed.provider === 'unknown') {
         return { ok: false, provider: 'unknown', status: 'unknown', alive: null, is_void: false, http_status: 0, reason: 'unsupported_provider' };

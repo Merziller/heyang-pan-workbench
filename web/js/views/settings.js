@@ -788,24 +788,82 @@ export default {
 
       function renderPrefs() {
         const cf = prefs.complianceFilter;
+        const cfObj = typeof cf === 'object' && cf ? cf : {};
         const cfOn = cf === undefined ? true : typeof cf === 'object' ? cf.enabled !== false : Boolean(cf);
-        $c('[data-prefs]').innerHTML = switchEl({
-          name: 'complianceFilter',
-          title: '商用合规过滤',
-          desc: '默认开启：拦截涉黄 / 低俗 / 明确侵权盗版词条，并统计拦截数',
-          checked: cfOn,
+        const xianyuBlockOn =
+          cfObj.blockXianyuCopyright !== undefined
+            ? Boolean(cfObj.blockXianyuCopyright)
+            : cfObj.xianyuCopyrightBlock !== false;
+        const defaultMicroDramas = ['拦婚赴安', '顶级沦陷', '顶级差距'];
+        const rawDramaList = Array.isArray(cfObj.microDramaBlacklist) && cfObj.microDramaBlacklist.length
+          ? cfObj.microDramaBlacklist
+          : defaultMicroDramas;
+        const xlKwDir = String(prefs.xunleiKeywordDir || '');
+
+        $c('[data-prefs]').innerHTML = `
+          <div class="stack" style="gap:14px">
+            ${switchEl({
+              name: 'complianceFilter',
+              title: '商用合规过滤总开关',
+              desc: '默认开启：自动拦截涉黄 / 低俗 / 明确侵权盗版词条，并联动广电下架微短剧黑名单',
+              checked: cfOn,
+            })}
+            ${switchEl({
+              name: 'blockXianyuCopyright',
+              title: '闲鱼渠道影视剧 / 盗版网课版权硬拦截',
+              desc: '默认开启：在排版工坊生成闲鱼文案时自动硬拦影视短剧与微信/QQ导流敏感词，防止闲鱼扣分封店',
+              checked: xianyuBlockOn,
+            })}
+            <label class="field">
+              <span>广电下架微短剧热更新黑名单（逗号或换行分隔，保存即刻生效）</span>
+              <textarea class="textarea mono" name="microDramaBlacklist" rows="3" placeholder="例如：拦婚赴安、顶级沦陷、顶级差距">${esc(rawDramaList.join('、'))}</textarea>
+              <span class="tiny muted">命中黑名单的违规下架剧集将在搜盘入库与宣发阶段自动过滤拦截，保护网盘分享母号安全。</span>
+            </label>
+            <label class="field">
+              <span>迅雷右豹全局默认「4 字专属关键词目录」（防 0 计费保护）</span>
+              <input class="input mono" name="xunleiKeywordDir" maxlength="32" value="${esc(xlKwDir)}" placeholder="例如：禾杨智库（单账号未单独填写时自动使用此全局目录）" />
+              <span class="tiny muted">迅雷右豹拉新要求分享文件必须存放在审核通过的 4 字专属关键词目录下；配置后所有迅雷出链自动归入该目录。</span>
+            </label>
+            <div class="row">
+              <button type="button" class="btn primary sm" data-save-compliance>${icon('check', 'sm')}保存合规黑名单与右豹目录</button>
+            </div>
+          </div>`;
+
+        const persistCompliance = async (toastTitle = '合规与拉新设置已保存') => {
+          const box = $c('[data-prefs]');
+          if (!box) return;
+          const enabled = Boolean(box.querySelector('[name=complianceFilter]')?.checked);
+          const blockXianyuCopyright = Boolean(box.querySelector('[name=blockXianyuCopyright]')?.checked);
+          const rawText = String(box.querySelector('[name=microDramaBlacklist]')?.value || '');
+          const microDramaBlacklist = [...new Set(rawText.split(/[\r\n,，、;；]+/).map((s) => s.trim().replace(/^[《【]+|[》】]+$/g, '')).filter(Boolean))];
+          const xunleiKeywordDir = String(box.querySelector('[name=xunleiKeywordDir]')?.value || '').replace(/[\\/]/g, '').trim();
+          const nextCf = {
+            ...cfObj,
+            enabled,
+            blockXianyuCopyright,
+            xianyuCopyrightBlock: blockXianyuCopyright,
+            microDramaBlacklist: microDramaBlacklist.length ? microDramaBlacklist : defaultMicroDramas,
+          };
+          await put('/preferences', { complianceFilter: nextCf, xunleiKeywordDir });
+          prefs.complianceFilter = nextCf;
+          prefs.xunleiKeywordDir = xunleiKeywordDir;
+          state.prefs = { ...state.prefs, complianceFilter: nextCf, xunleiKeywordDir };
+          renderGrid();
+          toast(toastTitle, xunleiKeywordDir ? `迅雷默认目录：/${xunleiKeywordDir}/ · 黑名单 ${nextCf.microDramaBlacklist.length} 项` : `黑名单 ${nextCf.microDramaBlacklist.length} 项生效中`, 'ok');
+        };
+
+        $c('[data-prefs] [name=complianceFilter]')?.addEventListener('change', async (e) => {
+          try { await persistCompliance(e.target.checked ? '合规过滤已开启' : '合规过滤已关闭'); }
+          catch (err) { e.target.checked = !e.target.checked; toastError(err); }
         });
-        $c('[data-prefs] [name=complianceFilter]').addEventListener('change', async (e) => {
-          const enabled = e.target.checked;
-          try {
-            const next = typeof cf === 'object' && cf ? { ...cf, enabled } : { enabled };
-            await put('/preferences', { complianceFilter: next });
-            prefs.complianceFilter = next;
-            state.prefs = { ...state.prefs, complianceFilter: next };
-            renderGrid();
-            toast(enabled ? '合规过滤已开启' : '合规过滤已关闭', enabled ? '' : '请确保仅分发合法合规资料', enabled ? 'ok' : 'warn');
-          } catch (err) { e.target.checked = !enabled; toastError(err); }
+        $c('[data-prefs] [name=blockXianyuCopyright]')?.addEventListener('change', async (e) => {
+          try { await persistCompliance(e.target.checked ? '闲鱼版权硬拦截已开启' : '闲鱼版权硬拦截已关闭'); }
+          catch (err) { e.target.checked = !e.target.checked; toastError(err); }
         });
+        $c('[data-prefs] [data-save-compliance]')?.addEventListener('click', (e) => busy(e.currentTarget, async () => {
+          try { await persistCompliance(); }
+          catch (err) { toastError(err, '保存合规设置失败'); }
+        }));
       }
 
       const onClick = (e) => {

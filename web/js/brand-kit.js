@@ -47,6 +47,8 @@ export function normBrandKit(raw) {
     applyOnLocalIngest: src.applyOnLocalIngest !== false,
     skipGoogleColdBackup: src.skipGoogleColdBackup !== false,
     replaceSamePrefix: Boolean(src.replaceSamePrefix),
+    geiliTokenDirEnabled: Boolean(src.geiliTokenDirEnabled),
+    geiliTokenDirName: String(src.geiliTokenDirName || ''),
     assets,
   };
 }
@@ -151,6 +153,22 @@ export function mountBrandKitSection(el, ctx) {
               ${switchEl({ name: 'replaceSamePrefix', title: '目标目录已有同名/同前缀旧件时自动替换', desc: '适合批量更新过期群二维码或新版活动海报', checked: cfg.replaceSamePrefix })}
             </div>
 
+            <div class="panel" style="margin-top:4px">
+              <div class="panel-head">
+                <h3>${icon('rocket')}给梨加速器 · 右豹 PC 口令空目录夹带（游戏大包 ¥3.5/单额外增收）</h3>
+                <span class="panel-sub">${cfg.geiliTokenDirEnabled && cfg.geiliTokenDirName ? '已开启自动夹带' : '可选开启 · 0 体积空目录'}</span>
+              </div>
+              <div class="panel-body stack">
+                <div class="grid grid-2">
+                  ${switchEl({ name: 'geiliTokenDirEnabled', title: '转存 / 上传时自动在顶层生成口令空目录', desc: '零文件体积、不触发网盘内容风控，适合游戏合集 / 工具大包顺带赚 PC 拉新', checked: cfg.geiliTokenDirEnabled })}
+                  <label class="field">
+                    <span>右豹给梨专属口令目录名</span>
+                    <input class="input mono" name="geiliTokenDirName" value="${esc(cfg.geiliTokenDirName)}" placeholder="例如：永久vip兑换码：heyang888" />
+                  </label>
+                </div>
+              </div>
+            </div>
+
             <div class="row">
               <button type="submit" class="btn primary sm">${icon('check', 'sm')}保存全局策略</button>
               <span class="tiny muted">Tab 1 底部双轨条与 Tab 2 加工区均支持单次任务独立开关覆盖</span>
@@ -226,6 +244,8 @@ export function mountBrandKitSection(el, ctx) {
         applyOnLocalIngest: Boolean(d.applyOnLocalIngest),
         skipGoogleColdBackup: Boolean(d.skipGoogleColdBackup),
         replaceSamePrefix: Boolean(d.replaceSamePrefix),
+        geiliTokenDirEnabled: Boolean(d.geiliTokenDirEnabled),
+        geiliTokenDirName: (d.geiliTokenDirName || '').trim(),
       };
       busy(form.querySelector('[type=submit]'), async () => {
         try {

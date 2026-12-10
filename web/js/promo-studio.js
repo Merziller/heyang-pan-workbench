@@ -21,13 +21,15 @@ const DEFAULT_BLOCKS = [
 ];
 
 const FALLBACK_TEMPLATES = [
-  { id: 'xiaohongshu', platform: 'xiaohongshu', name: '小红书 · 爆款种草', isBuiltin: true, hashtags: ['#宝藏资料', '#效率神器', '#自我提升'], footerText: '已整理好多个网盘备用，建议先收藏点赞再转存，防走丢。', blocks: DEFAULT_BLOCKS },
-  { id: 'qq_group', platform: 'qq_group', name: 'QQ 群 · 清爽直达', isBuiltin: true, hashtags: ['#效率资料', '#学习合集'], footerText: '—— 禾杨云盘工坊整理 · 链接失效请群内反馈秒补链', blocks: DEFAULT_BLOCKS },
-  { id: 'wechat', platform: 'wechat', name: '微信朋友圈 · 亲和推荐', isBuiltin: true, hashtags: ['#干货分享', '#高效学习'], footerText: '多网盘已做好镜像容灾，需要的朋友直接保存，随时取用。', blocks: DEFAULT_BLOCKS },
-  { id: 'zhihu', platform: 'zhihu', name: '知乎 · 结构化专栏', isBuiltin: true, hashtags: ['#知识库', '#工具推荐'], footerText: '以上资料均经过合规整理与多盘容灾，建议收藏后按需自取。', blocks: DEFAULT_BLOCKS },
-  { id: 'bilibili', platform: 'bilibili', name: 'B站 · 置顶评论 / 简介', isBuiltin: true, hashtags: ['#教程资料', '#配套源码'], footerText: '视频同款课件与工具包见上方多盘链接，一键三连支持持续更新。', blocks: DEFAULT_BLOCKS },
-  { id: 'tieba', platform: 'tieba', name: '百度贴吧 · 顶楼合集', isBuiltin: true, hashtags: ['#资源分享', '#干货整理'], footerText: '整理不易，需要其他网盘镜像可在评论区留言补链。', blocks: DEFAULT_BLOCKS },
-  { id: 'weibo', platform: 'weibo', name: '微博 · 话题短推', isBuiltin: true, hashtags: ['#学习资料#', '#办公效率#', '#干货分享#'], footerText: '转存不迷路，建议先保存到自己网盘防失效。', blocks: DEFAULT_BLOCKS },
+  { id: 'tpl_builtin_xiaohongshu', platform: 'xiaohongshu', name: '小红书 · 合规口令引导（零裸链防限流）', isBuiltin: true, linkStyle: 'xhs_safe_guide', hashtags: ['#宝藏资料', '#效率神器', '#自我提升'], footerText: '小红书正文禁发网盘裸链：已整理无广纯净版，看置顶评论区或搜对应口令自取，先收藏防走丢。', blocks: DEFAULT_BLOCKS },
+  { id: 'tpl_builtin_douyin', platform: 'douyin', name: '抖音 · 中文口令自动跳转', isBuiltin: true, linkStyle: 'douyin_clipboard_token', hashtags: ['#抖音干货', '#效率工具', '#宝藏资源'], footerText: '复制上方完整中文口令后直接打开夸克或迅雷 App，系统将自动弹窗跳转转存（建议先转存防失效）。', blocks: DEFAULT_BLOCKS },
+  { id: 'tpl_builtin_xianyu', platform: 'xianyu', name: '闲鱼 · 0.01元两人小刀合规版', isBuiltin: true, linkStyle: 'xianyu_micro_knife', hashtags: ['#学习资料', '#效率工具包'], footerText: '拍下系统自动发网盘提取通道（支持 0.01 元两人小刀拼团福利）；全程闲鱼站内交付，严禁站外导流。', blocks: DEFAULT_BLOCKS },
+  { id: 'tpl_builtin_bilibili', platform: 'bilibili', name: 'B站 · 蓝字短域 / CC字幕合规引导', isBuiltin: true, linkStyle: 'bili_safe_guide', hashtags: ['#教程资料', '#配套源码'], footerText: 'B站正文直发网盘裸链易被吞评折叠：请看视频右上角 CC 字幕口令，或置顶评论区蓝字通道领取，三连防迷路。', blocks: DEFAULT_BLOCKS },
+  { id: 'tpl_builtin_qq_group', platform: 'qq_group', name: 'QQ 群 · 清爽直达', isBuiltin: true, linkStyle: 'bullet', hashtags: ['#效率资料', '#学习合集'], footerText: '—— 禾杨云盘工坊整理 · 链接失效请群内反馈秒补链', blocks: DEFAULT_BLOCKS },
+  { id: 'tpl_builtin_wechat', platform: 'wechat', name: '微信朋友圈 · 亲和推荐', isBuiltin: true, linkStyle: 'compact', hashtags: ['#干货分享', '#高效学习'], footerText: '多网盘已做好镜像容灾，需要的朋友直接保存，随时取用。', blocks: DEFAULT_BLOCKS },
+  { id: 'tpl_builtin_zhihu', platform: 'zhihu', name: '知乎 · 结构化专栏', isBuiltin: true, linkStyle: 'markdown', hashtags: ['#知识库', '#工具推荐'], footerText: '以上资料均经过合规整理与多盘容灾，建议收藏后按需自取。', blocks: DEFAULT_BLOCKS },
+  { id: 'tpl_builtin_tieba', platform: 'tieba', name: '百度贴吧 · 顶楼合集', isBuiltin: true, linkStyle: 'numbered', hashtags: ['#资源分享', '#干货整理'], footerText: '整理不易，需要其他网盘镜像可在评论区留言补链。', blocks: DEFAULT_BLOCKS },
+  { id: 'tpl_builtin_weibo', platform: 'weibo', name: '微博 · 话题短推', isBuiltin: true, linkStyle: 'compact', hashtags: ['#学习资料#', '#办公效率#', '#干货分享#'], footerText: '转存不迷路，建议先保存到自己网盘防失效。', blocks: DEFAULT_BLOCKS },
 ];
 
 const BOT_CHANNELS = [
@@ -83,17 +85,20 @@ function renderLocalFallback(items, tpl) {
   const enabledBlocks = tpl.blocks.filter((b) => b.enabled);
   const hasPassBlock = enabledBlocks.some((x) => x.id === 'passcode_tip' || x.id === 'passcode');
   const openers = {
-    xiaohongshu: '熬夜整理完毕！这份高口碑合集终于配齐多网盘无广直达通道，建议先收藏防走丢：',
+    xiaohongshu: '熬夜整理完毕！这份高口碑合集终于配齐多网盘无广纯净版（防限流不放裸链）：',
+    douyin: '【抖音粉丝专属】复制下方中文口令打开夸克/迅雷 App 即可自动弹窗保存：',
+    xianyu: '【0.01元两人小刀福利】全套无广整理版自动发货（仅站内沟通交付）：',
     wechat: '最近不少人私信找这份整理版，我把广告垃圾清干净并做好了多盘备份，直接自取：',
     qq_group: '【群内福利上新】已清洗原站广告并完成多网盘容灾备份，大家按需转存：',
     zhihu: '做了一轮系统化梳理，已剔除冗余引流文件并铺设多网盘镜像，方便长期查阅：',
-    bilibili: '视频同款完整资料已整理打包放好，多网盘任选一个高速转存，记得三连防迷路：',
+    bilibili: '视频同款完整资料已整理打包放好（见视频 CC 字幕口令或置顶区引导），记得三连防迷路：',
     tieba: '【顶楼长期维护合集】全套目录清晰无垃圾广告，失效可回帖随时补链：',
     weibo: '高能干货合集整理好了，多网盘备用通道已就位，建议先转存到自己盘里：',
   };
   if (openers[tpl.platform]) {
     lines.push(openers[tpl.platform], '');
   }
+  const zeroRawLinkPlatforms = new Set(['xiaohongshu', 'bilibili', 'douyin', 'xianyu']);
   for (const it of items) {
     const alive = (it.links || []).filter((l) => linkStatus(l.status).cls !== 'danger' && l.provider !== 'google');
     for (const blk of enabledBlocks) {
@@ -101,7 +106,20 @@ function renderLocalFallback(items, tpl) {
       else if (blk.id === 'summary') lines.push(it.note || '核心亮点：已清洗引流垃圾文件 · 目录结构清晰完整 · 多网盘备份防失效');
       else if (blk.id === 'catalog') lines.push(`分类：${it.category || '精选资料'}${it.aliases?.length ? ` · 关键词：${it.aliases.join(' / ')}` : ''}`);
       else if (blk.id === 'links') {
-        if (alive.length) {
+        if (zeroRawLinkPlatforms.has(tpl.platform)) {
+          const pans = [...new Set(alive.map((l) => panInfo(l.provider).short))].join(' / ') || '夸克 / 百度 / 迅雷';
+          if (tpl.platform === 'douyin') {
+            const tokens = alive.filter((l) => l.clipboardToken).map((l) => `${panInfo(l.provider).short}口令：${l.clipboardToken}`);
+            lines.push(tokens.length ? tokens.join('\n') : `支持网盘：${pans}（复制口令打开对应网盘 App 自动跳转）`);
+          } else if (tpl.platform === 'xianyu') {
+            lines.push(`发货方式：闲鱼站内拍下 0.01 元两人小刀自动发 ${pans} 提取通道`);
+            lines.push('【免责声明】本商品仅提供公开免费学习工具/模板的收集整理检索服务，不售卖任何受版权保护的影视剧或盗版课程。');
+          } else if (tpl.platform === 'bilibili') {
+            lines.push(`领取方式：已同步 ${pans}，请开启视频右上角【CC字幕】查看专属口令，或见置顶评论区短域引导`);
+          } else {
+            lines.push(`领取方式：已同步 ${pans}，正文不放外链防吞，请看置顶评论区口令或主页置顶指引自取`);
+          }
+        } else if (alive.length) {
           lines.push('多网盘领取通道：');
           for (const l of alive) {
             lines.push(`- ${panInfo(l.provider).name}：${l.url}${!hasPassBlock && l.passcode ? `（提取码：${l.passcode}）` : ''}`);
@@ -133,7 +151,7 @@ export function openPromoStudioModal(items, ctx) {
   let draft = structuredClone(templates[0]);
 
   openModal({
-    title: `7 大平台高定排版模板工坊 · ${safeItems.length} 份资料`,
+    title: `9 大平台合规排版模板工坊 · ${safeItems.length} 份资料`,
     icon: 'wand',
     wide: true,
     body: '<div data-promo-studio><div class="empty"><span class="spinner"></span></div></div>',
@@ -144,12 +162,16 @@ export function openPromoStudioModal(items, ctx) {
       <button type="button" class="btn primary" data-ps="copy">${icon('copy', 'sm')}一键复制排版文案</button>`,
     onMount: (m) => {
       const host = m.querySelector('[data-promo-studio]');
+      const copyBtn = m.querySelector('[data-ps="copy"]');
 
       const renderPreviewText = async () => {
         const ta = host.querySelector('[data-ps-preview]');
         const countEl = host.querySelector('[data-ps-chars]');
+        const warnBox = host.querySelector('[data-ps-compliance]');
         if (!ta) return;
         let text = '';
+        let blockedMsg = '';
+        let warningMsg = '';
         try {
           const r = await post('/promo/render', {
             templateId: activeId,
@@ -164,11 +186,38 @@ export function openPromoStudioModal(items, ctx) {
               footerText: draft.footerText,
               linkStyle: draft.linkStyle || 'list',
             },
-          }, { timeout: 15000, allowFail: true });
-          text = typeof r === 'string' ? r : pick(r, 'text', 'content', 'rendered', 'copy') || '';
+          }, { timeout: 15000, allowFail: true, raw: true }).catch((err) => err?.payload || null);
+          if (r && r.ok === false) {
+            blockedMsg = r.message || '当前内容触发平台合规风控硬拦截，禁止生成发布文案';
+          } else if (r) {
+            text = typeof r === 'string' ? r : pick(r, 'text', 'content', 'rendered', 'copy') || '';
+            warningMsg = String(r.complianceWarning || '');
+          }
         } catch { text = ''; }
+        if (blockedMsg) {
+          ta.value = `【合规风控硬拦截】\n${blockedMsg}`;
+          if (copyBtn) copyBtn.disabled = true;
+          if (warnBox) {
+            warnBox.hidden = false;
+            warnBox.className = 'notice danger';
+            warnBox.innerHTML = `${icon('shieldOff')}<div><b>平台风控硬拦截：</b>${esc(blockedMsg)}</div>`;
+          }
+          if (countEl) countEl.textContent = '已拦截';
+          return;
+        }
+        if (copyBtn) copyBtn.disabled = false;
         if (!text) text = renderLocalFallback(safeItems, draft);
         ta.value = text;
+        if (warnBox) {
+          if (warningMsg) {
+            warnBox.hidden = false;
+            warnBox.className = 'notice warn';
+            warnBox.innerHTML = `${icon('alert')}<div><b>平台合规提醒：</b>${esc(warningMsg)}</div>`;
+          } else {
+            warnBox.hidden = true;
+            warnBox.innerHTML = '';
+          }
+        }
         if (countEl) countEl.textContent = `${text.length} 字`;
       };
       const debouncedPreview = debounce(renderPreviewText, 180);
@@ -219,8 +268,9 @@ export function openPromoStudioModal(items, ctx) {
                 </div>
               </div>
               <div class="panel-body" style="flex:1;display:flex;flex-direction:column;gap:8px">
+                <div data-ps-compliance hidden></div>
                 <textarea class="textarea promo-preview-ta" rows="16" data-ps-preview spellcheck="false"></textarea>
-                <div class="tiny muted">已自动剔除失效链接与冷备私有链；可直接手动微调后一键复制发布。</div>
+                <div class="tiny muted">已自动剔除失效链接与冷备私有链；小红书/B站/抖音/闲鱼默认采用零裸链合规引流排版。</div>
               </div>
             </div>
           </div>`;

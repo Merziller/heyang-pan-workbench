@@ -10,12 +10,14 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import {
-  BANNED_AD_OR_EXEC_EXTS,
   BaseNetdiskProvider,
   DEFAULT_BROWSER_UA,
+  PURE_AD_SHORTCUT_EXTS,
+  SOFTWARE_PACKAGE_EXTS,
   cleanResourceTitle,
   computeFileHashes,
   delay,
+  doesCloudEntryMatchSourceNames,
   extractSetCookiePairs,
   guessMimeType,
   isCloudAdFileName,
@@ -281,7 +283,8 @@ export class QuarkPanHttpProvider extends BaseNetdiskProvider {
         category: Number(f.category || 0),
         backup_source: Boolean(f.backup_source),
         dir_init_lock: Boolean(f.dir_init_lock),
-        updated_at: Number(f.updated_at || 0),
+        updated_at: Number(f.updated_at || f.update_time || f.l_updated_at || 0),
+        created_at: Number(f.created_at || f.create_time || f.l_created_at || 0),
       })),
       total: Number(res.metadata?._total ?? files.length),
     };
@@ -524,31 +527,63 @@ export class QuarkPanHttpProvider extends BaseNetdiskProvider {
     const shareFiles = Array.isArray(detailRes.data?.list) ? detailRes.data.list : [];
 
     const selList = Array.isArray(selectedFids) ? selectedFids.filter(Boolean) : [];
+    const rootByFid = new Map(shareFiles.map((f) => [String(f.fid || ''), f]));
     let fidList = [];
     let fidTokenList = [];
+    const expectedSourceNames = [];
     if (selList.length > 0) {
-      const rootByFid = new Map(shareFiles.map((f) => [String(f.fid || ''), f]));
       for (const s of selList) {
         const fid = typeof s === 'object' ? String(s.fid || s.fileId || '').trim() : String(s || '').trim();
         if (!fid) continue;
-        const tok = (typeof s === 'object' ? String(s.fidToken || s.share_fid_token || '').trim() : '') || String(rootByFid.get(fid)?.share_fid_token || '');
+        const rootEntry = rootByFid.get(fid);
+        const tok = (typeof s === 'object' ? String(s.fidToken || s.share_fid_token || '').trim() : '') || String(rootEntry?.share_fid_token || '');
+        const srcName = (typeof s === 'object' ? String(s.file_name || s.fileName || s.name || '').trim() : '') || String(rootEntry?.file_name || '').trim();
+        if (srcName) expectedSourceNames.push(srcName);
         fidList.push(fid);
         fidTokenList.push(tok);
       }
     } else {
       fidList = shareFiles.map((f) => String(f.fid || '')).filter(Boolean);
       fidTokenList = shareFiles.map((f) => String(f.share_fid_token || ''));
+      for (const f of shareFiles) {
+        const srcName = String(f.file_name || '').trim();
+        if (srcName) expectedSourceNames.push(srcName);
+      }
     }
 
     if (fidList.length === 0) {
       return { ok: false, code: 'EMPTY_SHARE', mode: 'live_http', provider: 'quark', pwd_id: parsed.pwdId, message: '夸克分享页文件列表为空或所选文件不存在' };
     }
 
+    const targetPdirFid = String(toPdirFid || '0');
+    const sourceFidSet = new Set(fidList.map(String));
+    const snapshotTargetDir = async (maxSnapPages = 5) => {
+      const collected = [];
+      for (let p = 1; p <= maxSnapPages; p += 1) {
+        const res = await this.listDir({ pdirFid: targetPdirFid, page: p, size: 200 });
+        if (!res?.ok || !Array.isArray(res.files)) return p === 1 ? null : collected;
+        collected.push(...res.files);
+        const total = Number(res.total || 0);
+        if (res.files.length < 200 || (total > 0 && collected.length >= total)) break;
+      }
+      return collected;
+    };
+
+    let beforeFidSet = null;
+    try {
+      const preFiles = await snapshotTargetDir(5);
+      if (Array.isArray(preFiles)) {
+        beforeFidSet = new Set(preFiles.map((f) => String(f.fid || '')).filter(Boolean));
+      }
+    } catch {
+      beforeFidSet = null;
+    }
+
     const saveRes = await this._requestJson('POST', '/share/sharepage/save', {
       body: {
         fid_list: fidList,
         fid_token_list: fidTokenList,
-        to_pdir_fid: String(toPdirFid || '0'),
+        to_pdir_fid: targetPdirFid,
         pwd_id: parsed.pwdId,
         stoken,
         pdir_fid: '0',
@@ -565,41 +600,139 @@ export class QuarkPanHttpProvider extends BaseNetdiskProvider {
       taskData = pollRes.data || {};
     }
 
-    const savedTopFids = Array.isArray(taskData?.save_as?.save_as_top_fids)
-      ? taskData.save_as.save_as_top_fids.map(String)
-      : Array.isArray(taskData?.affected_replace_fids)
-        ? taskData.affected_replace_fids.map(String)
-        : [];
+    let savedTopFids = (
+      Array.isArray(taskData?.save_as?.save_as_top_fids)
+        ? taskData.save_as.save_as_top_fids.map(String)
+        : Array.isArray(taskData?.affected_replace_fids)
+          ? taskData.affected_replace_fids.map(String)
+          : []
+    ).filter((fid) => fid && !sourceFidSet.has(fid));
+
+    // 若接口未直接返回 save_as_top_fids，必须用分页快照差集 + 本次源文件名交集（兼容 (1) 重名后缀）严格归属，严禁误捞并发兄弟文件
+    if (savedTopFids.length === 0 && beforeFidSet !== null) {
+      const postFiles = await snapshotTargetDir(5);
+      if (Array.isArray(postFiles)) {
+        savedTopFids = postFiles
+          .filter((f) => {
+            const fid = String(f.fid || '').trim();
+            if (!fid || beforeFidSet.has(fid) || sourceFidSet.has(fid)) return false;
+            return doesCloudEntryMatchSourceNames(f.file_name, expectedSourceNames);
+          })
+          .map((f) => String(f.fid || '').trim())
+          .filter(Boolean);
+      }
+    }
+
+    if (savedTopFids.length === 0) {
+      return {
+        ok: false,
+        code: 'QUARK_SAVE_FID_UNRESOLVED',
+        mode: 'live_http',
+        provider: 'quark',
+        pwd_id: parsed.pwdId,
+        to_pdir_fid: targetPdirFid,
+        task_id: taskId,
+        message: '夸克转存未返回新文件 fid 且无法在目标目录唯一确认归属，已拒绝跨任务盲选目录文件建链',
+      };
+    }
 
     const cleanedAdFids = [];
     const renamedFiles = [];
-    if (cleanAds || autoRename) {
-      const scanDirFid =
-        savedTopFids.length === 1 && shareFiles.length === 1 && Boolean(shareFiles[0].dir)
-          ? savedTopFids[0]
-          : String(toPdirFid || '0');
-      const listed = await this.listDir({ pdirFid: scanDirFid, page: 1, size: 100 });
-      if (listed.ok) {
-        const adFids = [];
-        for (const f of listed.files) {
-          if (cleanAds && isCloudAdFileName(f.file_name)) {
-            adFids.push(f.fid);
-            continue;
-          }
-          if (autoRename) {
-            const ext = f.dir ? '' : path.extname(f.file_name);
-            const base = ext ? f.file_name.slice(0, -ext.length) : f.file_name;
-            const cleanedBase = cleanResourceTitle(base);
-            const nextName = `${cleanedBase}${ext}`;
-            if (cleanedBase && nextName !== f.file_name) {
-              const rn = await this.renameFile({ fid: f.fid, fileName: nextName });
-              if (rn.ok) renamedFiles.push({ fid: f.fid, old_name: f.file_name, new_name: nextName });
+    if ((cleanAds || autoRename) && savedTopFids.length > 0) {
+      const maxDepth = 5;
+      const maxPages = 10;
+      const adFidSet = new Set();
+      const deletedTopFids = new Set();
+      const topSet = new Set(savedTopFids);
+
+      const maybeRenameEntry = async (entry) => {
+        if (!autoRename || !entry?.file_name) return;
+        const ext = entry.dir ? '' : path.extname(entry.file_name);
+        const base = ext ? entry.file_name.slice(0, -ext.length) : entry.file_name;
+        const cleanedBase = cleanResourceTitle(base);
+        const nextName = `${cleanedBase}${ext}`;
+        if (cleanedBase && cleanedBase !== '未命名资料包' && nextName !== entry.file_name) {
+          const rn = await this.renameFile({ fid: entry.fid, fileName: nextName });
+          if (rn.ok) renamedFiles.push({ fid: entry.fid, old_name: entry.file_name, new_name: nextName });
+        }
+      };
+
+      const scanSubtree = async (dirFid, depth) => {
+        if (!dirFid || depth > maxDepth) return;
+        for (let page = 1; page <= maxPages; page += 1) {
+          const subListed = await this.listDir({ pdirFid: dirFid, page, size: 100 });
+          if (!subListed?.ok || !Array.isArray(subListed.files) || subListed.files.length === 0) break;
+          for (const item of subListed.files) {
+            const itemFid = String(item.fid || '').trim();
+            if (!itemFid) continue;
+            if (!item.dir && cleanAds && isCloudAdFileName(item.file_name)) {
+              adFidSet.add(itemFid);
+              continue;
+            }
+            await maybeRenameEntry(item);
+            if (item.dir && depth < maxDepth) {
+              await scanSubtree(itemFid, depth + 1);
             }
           }
+          if (subListed.files.length < 100) break;
         }
-        if (adFids.length > 0) {
-          const del = await this.deleteFiles({ fids: adFids });
-          if (del.ok) cleanedAdFids.push(...del.deleted_fids);
+      };
+
+      const matchedTopEntries = [];
+      for (let page = 1; page <= maxPages; page += 1) {
+        const topListed = await this.listDir({ pdirFid: targetPdirFid, page, size: 100 });
+        if (!topListed?.ok || !Array.isArray(topListed.files) || topListed.files.length === 0) break;
+        for (const f of topListed.files) {
+          const fid = String(f.fid || '').trim();
+          if (fid && topSet.has(fid)) {
+            matchedTopEntries.push(f);
+          }
+        }
+        if (matchedTopEntries.length >= topSet.size || topListed.files.length < 100) break;
+      }
+
+      if (matchedTopEntries.length > 0) {
+        for (const topEntry of matchedTopEntries) {
+          const fid = String(topEntry.fid || '').trim();
+          if (!topEntry.dir && cleanAds && isCloudAdFileName(topEntry.file_name)) {
+            adFidSet.add(fid);
+            deletedTopFids.add(fid);
+            continue;
+          }
+          await maybeRenameEntry(topEntry);
+          if (topEntry.dir) {
+            await scanSubtree(fid, 1);
+          }
+        }
+      } else {
+        // 兼容目标父目录未返回列表但顶层转存本身为文件夹的场景（仅递归本次 savedTopFids 自身）
+        const likelyDir = shareFiles.some((sf) => Boolean(sf.dir));
+        if (likelyDir) {
+          for (const topFid of savedTopFids) {
+            await scanSubtree(topFid, 1);
+          }
+        }
+      }
+
+      // 防误杀兜底：绝不把本次转存的唯一顶层普通文件全部删空（纯快捷方式除外）
+      if (deletedTopFids.size > 0 && deletedTopFids.size >= savedTopFids.length) {
+        for (const topEntry of matchedTopEntries) {
+          const ext = path.extname(String(topEntry.file_name || '')).toLowerCase();
+          if (!PURE_AD_SHORTCUT_EXTS.has(ext)) {
+            const fid = String(topEntry.fid || '').trim();
+            adFidSet.delete(fid);
+            deletedTopFids.delete(fid);
+          }
+        }
+      }
+
+      if (adFidSet.size > 0) {
+        const del = await this.deleteFiles({ fids: [...adFidSet] });
+        if (del.ok) {
+          cleanedAdFids.push(...(del.deleted_fids || [...adFidSet]));
+          if (deletedTopFids.size > 0) {
+            savedTopFids = savedTopFids.filter((fid) => !deletedTopFids.has(fid));
+          }
         }
       }
     }
@@ -610,7 +743,7 @@ export class QuarkPanHttpProvider extends BaseNetdiskProvider {
       mode: 'live_http',
       provider: 'quark',
       pwd_id: parsed.pwdId,
-      to_pdir_fid: String(toPdirFid || '0'),
+      to_pdir_fid: targetPdirFid,
       share_title: String(detailRes.data?.share?.title || tokenRes.data?.title || shareFiles[0]?.file_name || ''),
       source_fids: fidList,
       saved_fids: savedTopFids,
@@ -650,6 +783,22 @@ export class QuarkPanHttpProvider extends BaseNetdiskProvider {
     const d = pwdRes.data || {};
     const shareUrl = String(d.share_url || (d.pwd_id ? `https://pan.quark.cn/s/${d.pwd_id}` : '')).trim();
     if (!shareUrl) return { ok: false, code: 'QUARK_SHARE_URL_MISSING', mode: 'live_http', provider: 'quark', message: '夸克未返回有效 share_url' };
+    let clipboardToken = '';
+    for (const k of ['clipboard_token', 'share_pwd_token', 'passcode_token', 'share_key', 'kouling', 'command', '口令', 'share_text', 'copy_text']) {
+      const val = String(d[k] || '').trim();
+      if (val) {
+        clipboardToken = val;
+        break;
+      }
+    }
+    if (!clipboardToken) {
+      for (const v of Object.values(d)) {
+        if (typeof v === 'string' && /\/~[^~\r\n]{4,}~(?:\/|[:：])?/.test(v)) {
+          clipboardToken = v.trim();
+          break;
+        }
+      }
+    }
     return {
       ok: true,
       code: 'OK',
@@ -659,6 +808,7 @@ export class QuarkPanHttpProvider extends BaseNetdiskProvider {
       pwd_id: String(d.pwd_id || parseQuarkShareUrl(shareUrl).pwdId || ''),
       share_url: shareUrl,
       passcode: String(d.passcode ?? cleanPass ?? ''),
+      clipboard_token: clipboardToken,
       title: String(d.title || title || ''),
     };
   }
@@ -1101,7 +1251,9 @@ export class QuarkPanHttpProvider extends BaseNetdiskProvider {
             if (!sub.ok) return sub;
           } else {
             const ext = path.extname(String(f.file_name || '')).toLowerCase();
-            const isDanger = BANNED_AD_OR_EXEC_EXTS.has(ext);
+            const isDanger =
+              PURE_AD_SHORTCUT_EXTS.has(ext) ||
+              (SOFTWARE_PACKAGE_EXTS.has(ext) && isCloudAdFileName(f.file_name));
             const item = {
               fid: String(f.fid),
               file_name: String(f.file_name),

@@ -9,6 +9,7 @@ import { esc, delegate, toast, toastError, busy, panTag, empty, checkbox, openMo
 import { panInfo, panId, fmtBytes, fmtRel, pick, pct, isAccountOnline, isAccountLowSpace } from '../domain.js';
 import { persist } from '../store.js';
 import { openBatchAttachBrandKitModal } from '../brand-kit.js';
+import { ensureXunleiPublishReady } from '../monetize.js';
 import { openFsPicker } from '../fs-picker.js';
 
 const FOLDER_SIZE_BATCH = 10;
@@ -1467,12 +1468,24 @@ export default {
               };
             });
             try {
+              let allowUnconfiguredXunleiKeyword = false;
+              if (createShareLinks && targetAccounts.some((ta) => String(ta.provider || '').toLowerCase() === 'xunlei')) {
+                const xlAcc = targetAccounts.find((ta) => String(ta.provider || '').toLowerCase() === 'xunlei');
+                const xlGuard = await ensureXunleiPublishReady({
+                  targets: ['xunlei'],
+                  targetAccountIds: xlAcc?.accountId ? { xunlei: xlAcc.accountId } : {},
+                });
+                if (!xlGuard.proceed) return;
+                allowUnconfiguredXunleiKeyword = Boolean(xlGuard.allowUnconfiguredXunleiKeyword);
+              }
               ctx.pulse({ pan: acc.provider, kind: 'bridge', stage: 5, strength: 3 });
               const res = await post('/files/cross-disk-transfer', {
                 sourceAccountId: acc.id,
                 items,
                 targetAccounts,
                 createShareLinks,
+                enforceXunleiKeywordDir: Boolean(createShareLinks),
+                allowUnconfiguredXunleiKeyword,
                 targetBaseDir: String(fd.targetBaseDir || '').trim(),
                 title: String(fd.title || '').trim(),
                 summary: String(fd.summary || '').trim(),

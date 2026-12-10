@@ -40,9 +40,22 @@ export const DEFAULT_BRAND_KIT_CONFIG = Object.freeze({
   applyOnLocalIngest: true,
   skipGoogleColdBackup: true,
   replaceSamePrefix: false,
+  geiliTokenDirEnabled: false,
+  geiliTokenDirName: '',
 });
 
 const ILLEGAL_NAME_CHARS_RE = /[<>:"/\\|?*\x00-\x1f]/g;
+
+/** 清洗「给梨加速器」右豹 PC 口令空目录名（自动将半角英文冒号转为中文全角冒号 `：`，防跨平台目录创建报错） */
+export function sanitizeGeiliTokenDirName(raw = '') {
+  return String(raw || '')
+    .replace(/:/g, '：')
+    .replace(ILLEGAL_NAME_CHARS_RE, '')
+    .replace(/\.\.+/g, '')
+    .replace(/\s+/g, ' ')
+    .trim()
+    .slice(0, 80);
+}
 
 function sanitizeSegment(raw = '', fallback = '') {
   const cleaned = String(raw || '')
@@ -117,6 +130,14 @@ export class BrandKitManager {
         src.replaceSamePrefix !== undefined
           ? Boolean(src.replaceSamePrefix)
           : DEFAULT_BRAND_KIT_CONFIG.replaceSamePrefix,
+      geiliTokenDirEnabled:
+        src.geiliTokenDirEnabled !== undefined
+          ? Boolean(src.geiliTokenDirEnabled)
+          : DEFAULT_BRAND_KIT_CONFIG.geiliTokenDirEnabled,
+      geiliTokenDirName:
+        src.geiliTokenDirName !== undefined
+          ? sanitizeGeiliTokenDirName(src.geiliTokenDirName)
+          : DEFAULT_BRAND_KIT_CONFIG.geiliTokenDirName,
     };
   }
 
@@ -887,5 +908,117 @@ export class BrandKitManager {
       subfolderPath,
       replacedCount,
     };
+  }
+
+  /**
+   * 利器 ④：「给梨加速器」右豹 PC 拉新口令空目录一键夹带
+   * - 例如配置目录名 `永久vip兑换码：xxx`，游戏/软件大包转存或发布时一键在分享顶层目录生成该空文件夹（白捡 ¥3.5/单 PC 拉新）；
+   * - 严守私密隔离舱红线（privateOnly=true 永久硬跳过）与 Google Drive 冷备跳过策略。
+   */
+  resolveGeiliTokenDirPlan({
+    override = undefined,
+    customDirName = '',
+    provider = '',
+    privateOnly = false,
+  } = {}) {
+    const cfg = this.getConfigOnly();
+    const pid = String(provider || '').trim().toLowerCase();
+    if (privateOnly === true) {
+      return { shouldCreate: false, reason: 'ISOLATION_FORBIDDEN', dirName: '' };
+    }
+    if (pid === 'google_drive' && cfg.skipGoogleColdBackup) {
+      return { shouldCreate: false, reason: 'SKIP_GOOGLE_COLD_BACKUP', dirName: '' };
+    }
+    const explicitName = sanitizeGeiliTokenDirName(customDirName);
+    const dirName = explicitName || sanitizeGeiliTokenDirName(cfg.geiliTokenDirName);
+    const enabled =
+      override === false
+        ? false
+        : override === true || Boolean(explicitName)
+          ? true
+          : Boolean(cfg.geiliTokenDirEnabled);
+    if (!enabled) {
+      return { shouldCreate: false, reason: 'DISABLED', dirName };
+    }
+    if (!dirName) {
+      return { shouldCreate: false, reason: 'EMPTY_TOKEN_DIR_NAME', dirName: '' };
+    }
+    return { shouldCreate: true, reason: 'ACTIVE', dirName };
+  }
+
+  async ensureGeiliTokenDirInRemote({
+    client,
+    provider,
+    dirId = '',
+    dirPath = '/',
+    override = undefined,
+    customDirName = '',
+    privateOnly = false,
+  } = {}) {
+    const plan = this.resolveGeiliTokenDirPlan({ override, customDirName, provider, privateOnly });
+    if (!plan.shouldCreate) {
+      return { ok: true, created: false, reason: plan.reason, dirName: plan.dirName };
+    }
+    if (!client || typeof client.ensureDir !== 'function') {
+      return {
+        ok: false,
+        created: false,
+        dirName: plan.dirName,
+        warning: { code: 'ENSURE_DIR_UNSUPPORTED', message: `${provider} 驱动不支持创建口令空目录` },
+      };
+    }
+
+    const pid = String(provider || '').trim().toLowerCase();
+    const cleanBase = normalizeRemoteDirPath(dirPath || '/');
+    try {
+      let res;
+      if (pid === 'baidu') {
+        const target = `${cleanBase === '/' ? '' : cleanBase}/${plan.dirName}`;
+        res = await client.ensureDir({ dir: target });
+      } else if (pid === 'aliyun') {
+        res = await client.ensureDir({ parentFileId: dirId || 'root', dirName: plan.dirName });
+      } else if (pid === 'caiyun') {
+        res = await client.ensureDir({ parentFileId: dirId || '/', dirName: plan.dirName });
+      } else if (pid === 'xunlei') {
+        res = await client.ensureDir({ parentId: dirId || '', dirName: plan.dirName });
+      } else if (pid === 'google_drive') {
+        const sub = cleanBase === '/' ? '' : cleanBase.replace(/^\/+|\/+$/g, '');
+        res = await client.ensureDir({ dirName: sub ? `${sub}/${plan.dirName}` : plan.dirName });
+      } else {
+        res = await client.ensureDir({ pdirFid: dirId || '0', dirName: plan.dirName });
+      }
+
+      if (res?.ok) {
+        const createdId = String(res.fid || res.file_id || res.id || res.fs_id || res.dir || res.path || '').trim();
+        const createdPath = String(res.dir || res.path || `${cleanBase === '/' ? '' : cleanBase}/${plan.dirName}`);
+        return {
+          ok: true,
+          created: true,
+          dirName: plan.dirName,
+          dirId: createdId,
+          fsId: res.fs_id ?? createdId,
+          dirPath: createdPath,
+        };
+      }
+      return {
+        ok: false,
+        created: false,
+        dirName: plan.dirName,
+        warning: {
+          code: res?.code || 'GEILI_DIR_CREATE_FAILED',
+          message: `创建口令空目录「${plan.dirName}」失败：${res?.message || '未知错误'}`,
+        },
+      };
+    } catch (err) {
+      return {
+        ok: false,
+        created: false,
+        dirName: plan.dirName,
+        warning: {
+          code: 'GEILI_DIR_CREATE_ERROR',
+          message: `创建口令空目录异常：${sanitizeDiagnosticMessage(err?.message || err)}`,
+        },
+      };
+    }
   }
 }

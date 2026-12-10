@@ -46,6 +46,7 @@ import { BackupMigrateManager } from './system/backup-migrate.mjs';
 import { PushTargetsManager, PUSH_TARGET_PRESETS } from './system/push-targets.mjs';
 import { NotificationManager } from './notify/notifier.mjs';
 import { PromoAndAutoPostManager } from './promo/templates-and-scheduler.mjs';
+import { sanitizeXunleiKeywordDir } from './cloud/base.mjs';
 import { BrandKitManager } from './media/brand-kit.mjs';
 import {
   HotFolderWatcher,
@@ -53,14 +54,16 @@ import {
   checkLocalTargetStability,
   cleanLocalAdFiles,
   createZipArchive,
+  detect7zBinary,
   detectFfmpegTools,
   getDiskSpaceStats,
   inferArchiveFolderName,
   mergeVideoSeries,
+  repackageLocalTarget,
   safeDeleteVerifiedLocalSource,
   scanLocalTarget,
 } from './media/processor.mjs';
-import { LibraryStore, buildOwnedSourceFingerprint } from './library/store.mjs';
+import { LibraryStore, VIP_REVENUE_THRESHOLD_BYTES, buildOwnedSourceFingerprint } from './library/store.mjs';
 import { PersonalIsolationVault, isLoopbackAddress } from './isolation/personal-vault.mjs';
 import { TaskQueueManager } from './tasks/queue.mjs';
 import { PanAgentRuntime } from './agent/runtime.mjs';
@@ -372,8 +375,10 @@ export function createPanWorkbenchRuntime(options = {}) {
     httpClient: options.httpClient,
     startTimer: options.startAutoPostTimer !== false,
   });
+  library.setPromoManager(promoManager);
   const backupManager = new BackupMigrateManager({ db, vault, notifier });
   const pushTargets = new PushTargetsManager({ db, vault, library, eventBus, httpClient: options.httpClient });
+  library.setPushTargets(pushTargets);
   fileManager.setLibrary(library);
   fileManager.setPushTargets(pushTargets);
   let onToggleLanListener = null;
@@ -491,7 +496,26 @@ export function createPanWorkbenchRuntime(options = {}) {
     }
 
     const targets = Array.isArray(payload.targetProviders) ? payload.targetProviders.map((p) => String(p).trim().toLowerCase()).filter(Boolean) : [];
+    const targetAccountIdsEarly = payload.targetAccountIds && typeof payload.targetAccountIds === 'object' ? payload.targetAccountIds : {};
     const isPrivateOnly = Boolean(payload.privateOnly);
+    const shouldEnforceXunleiKeywordDir = payload.enforceXunleiKeywordDir !== false;
+    if (targets.includes('xunlei') && !isPrivateOnly && shouldEnforceXunleiKeywordDir) {
+      const xlCheck = pool.validateXunleiPublishPreflight({
+        accountId: String(targetAccountIdsEarly.xunlei || '').trim(),
+        privateOnly: isPrivateOnly,
+        enforceKeywordDir: true,
+        allowUnconfiguredXunleiKeyword: Boolean(payload.allowUnconfiguredXunleiKeyword),
+      });
+      if (!xlCheck.ok) {
+        return {
+          ok: false,
+          code: xlCheck.code || 'XUNLEI_KEYWORD_DIR_REQUIRED',
+          message: xlCheck.message,
+          localDeleted: false,
+          reclaimedBytes: 0,
+        };
+      }
+    }
     const targetBrandPlans = new Map();
     for (const provider of targets) {
       targetBrandPlans.set(
@@ -508,8 +532,9 @@ export function createPanWorkbenchRuntime(options = {}) {
     }
 
     const sourceIsDir = fs.statSync(localPath).isDirectory();
-    // 仅当用户显式开启 packZip === true 时才打包 ZIP；文件夹默认保留原始目录结构在网盘自动建立同名目录逐文件上传，杜绝巨型同步 ZIP 阻塞与杂乱！
-    const shouldPackZip = Boolean(payload.packZip === true);
+    // 仅当用户显式开启 packZip === true 且未开启防吞重打包（repackage.enabled）时才打包普通 ZIP；防吞重打包已自行生成归档/分卷目录，绝不叠加二次 packZip！
+    const repackageEnabled = Boolean(payload.repackage && typeof payload.repackage === 'object' && payload.repackage.enabled);
+    let shouldPackZip = Boolean(payload.packZip === true && !repackageEnabled);
 
     // 预初始化全部目标网盘的逐盘实时状态（若为增量补跑，完整保留先前已成功的盘回执）
     const previousPerProvider =
@@ -540,6 +565,9 @@ export function createPanWorkbenchRuntime(options = {}) {
 
     const stagingRoot = path.join(dataDir, 'tmp-brand-stage', `ing_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 8)}`);
     let uploadArtifactPath = localPath;
+    let effectiveLocalUploadDir = localPath;
+    let effectiveSourceIsDir = sourceIsDir;
+    let repackageInfo = null;
     let brandedZipInfo = null;
     let brandedZipMeta = [];
     let zipInfo = null;
@@ -551,7 +579,55 @@ export function createPanWorkbenchRuntime(options = {}) {
     let googleBackupPath = '';
 
     try {
-      if (shouldPackZip) {
+      if (payload.repackage && typeof payload.repackage === 'object' && payload.repackage.enabled) {
+        report({
+          progress: 55,
+          stage: 'repackaging_anti_swallow',
+          targetProviders: targets,
+          perProvider: livePerProvider,
+        });
+        const repackOutDir = path.join(stagingRoot, 'repackaged');
+        const repRes = await repackageLocalTarget({
+          sourcePath: localPath,
+          outputDir: repackOutDir,
+          archiveName: payload.repackage.archiveName || payload.title || scan.name,
+          format: payload.repackage.format || 'zip',
+          password: payload.repackage.password || '',
+          doubleLayerPassword: payload.repackage.doubleLayerPassword || '',
+          splitVolumeBytes: Number(payload.repackage.splitVolumeBytes || 0),
+          generateReadme: payload.repackage.generateReadme !== false,
+          includeOuterPasswordInSidecar: Boolean(payload.repackage.includeOuterPasswordInSidecar),
+          readmeCustomNote: payload.repackage.readmeCustomNote || '',
+          excludeAdFiles: payload.cleanAds !== false,
+          disguiseMkv: Boolean(payload.repackage.disguiseMkv),
+          confirmMkvRisk: Boolean(payload.repackage.confirmMkvRisk),
+          execFileFn: options.execFileFn,
+          rootDir: repoRoot,
+          dataDir,
+        });
+        if (!repRes.ok) {
+          return {
+            ok: false,
+            code: repRes.code || 'REPACKAGE_FAILED',
+            message: repRes.message || '防吞重打包失败',
+            riskWarning: repRes.riskWarning || '',
+            localDeleted: false,
+            reclaimedBytes: 0,
+          };
+        }
+        repackageInfo = repRes;
+        shouldPackZip = false;
+        if (repRes.outputFiles.length > 1 || repRes.sidecarReadmePath) {
+          effectiveLocalUploadDir = repRes.outputDir;
+          effectiveSourceIsDir = true;
+          uploadArtifactPath = repRes.outputDir;
+        } else {
+          effectiveSourceIsDir = false;
+          uploadArtifactPath = repRes.primaryArchivePath;
+        }
+      }
+
+      if (shouldPackZip && !repackageInfo) {
         report({
           progress: 60,
           stage: 'packing_zip',
@@ -628,7 +704,7 @@ export function createPanWorkbenchRuntime(options = {}) {
 
         const useBrandedZip = Boolean(shouldPackZip && targetBrandPlan.shouldAttach && brandedZipInfo?.outputZipPath);
         const targetFile =
-          provider === 'google_drive' && !payload.packZip && !targetBrandPlan.shouldAttach
+          provider === 'google_drive' && !payload.packZip && !repackageInfo && !targetBrandPlan.shouldAttach
             ? localPath
             : useBrandedZip
               ? brandedZipInfo.outputZipPath
@@ -641,9 +717,9 @@ export function createPanWorkbenchRuntime(options = {}) {
         const uploadStartAt = Date.now();
         let up;
         try {
-          if (sourceIsDir && !shouldPackZip && provider !== 'google_drive') {
+          if (effectiveSourceIsDir && !shouldPackZip && provider !== 'google_drive') {
             up = await pool.uploadLocalDirectory({
-              localDir: localPath,
+              localDir: effectiveLocalUploadDir,
               provider,
               accountId: String(targetAccountIds[provider] || '').trim(),
               remoteDir: defaultRemoteDir,
@@ -652,6 +728,10 @@ export function createPanWorkbenchRuntime(options = {}) {
               title: payload.title || scan.name,
               cleanAds: payload.cleanAds !== false,
               brandKitPlan: inlineBrandPlan,
+              attachGeiliTokenDir: payload.attachGeiliTokenDir,
+              geiliTokenDirName: payload.geiliTokenDirName || '',
+              enforceXunleiKeywordDir: shouldEnforceXunleiKeywordDir,
+              allowUnconfiguredXunleiKeyword: Boolean(payload.allowUnconfiguredXunleiKeyword),
               isCancelled: () => Boolean(ctx?.isCancelled?.()),
               onProgress: (p) => {
                 const pPct = Math.min(100, Math.max(0, Number(p?.percent || 0)));
@@ -687,6 +767,10 @@ export function createPanWorkbenchRuntime(options = {}) {
               createShare: provider !== 'google_drive',
               title: payload.title || scan.name,
               brandKitPlan: inlineBrandPlan,
+              attachGeiliTokenDir: payload.attachGeiliTokenDir,
+              geiliTokenDirName: payload.geiliTokenDirName || '',
+              enforceXunleiKeywordDir: shouldEnforceXunleiKeywordDir,
+              allowUnconfiguredXunleiKeyword: Boolean(payload.allowUnconfiguredXunleiKeyword),
               onProgress: (p) => {
                 const pPct = Math.min(100, Math.max(0, Number(p?.percent || 0)));
                 const overall = uploadBasePct + Math.round(((i + pPct / 100) / Math.max(1, targets.length)) * uploadSpanPct);
@@ -786,6 +870,7 @@ export function createPanWorkbenchRuntime(options = {}) {
             provider,
             shareUrl: up.share.shareUrl,
             passcode: up.share.passcode || '',
+            clipboardToken: up.share.clipboardToken || up.share.clipboard_token || '',
             accountId: up.accountId || '',
             remotePath: providerRemotePath,
             status: 'alive',
@@ -882,7 +967,12 @@ export function createPanWorkbenchRuntime(options = {}) {
 
       let libraryItem = null;
       if (payload.saveToLibrary !== false) {
-        const mergeTargetId = String(payload.mergeIntoLibraryItemId || '').trim();
+        const candidateIngestTitle = String(payload.title || scan.name).trim();
+        const mergeTargetId =
+          String(payload.mergeIntoLibraryItemId || '').trim() ||
+          (payload.dedupeByTitle === true && candidateIngestTitle
+            ? library.findItemIdByNormalizedTitle(candidateIngestTitle)
+            : '');
         if (mergeTargetId) {
           libraryItem = library.mergeLinksToItem(mergeTargetId, {
             links: createdLinks,
@@ -893,11 +983,15 @@ export function createPanWorkbenchRuntime(options = {}) {
         }
         if (!libraryItem) {
           libraryItem = library.createItem({
-            title: String(payload.title || scan.name).trim(),
+            title: candidateIngestTitle,
             category: payload.category || scan.primaryCategory,
             sourceType: 'local_ingest',
             localPath: cleanupReport.deleted ? '' : (zipInfo ? zipInfo.outputZipPath : localPath),
-            sizeBytes: (brandedZipInfo || zipInfo) ? (brandedZipInfo || zipInfo).sizeBytes : scan.totalSizeBytes,
+            sizeBytes: repackageInfo
+              ? repackageInfo.totalSizeBytes
+              : (brandedZipInfo || zipInfo)
+                ? (brandedZipInfo || zipInfo).sizeBytes
+                : scan.totalSizeBytes,
             fileCount: scan.totalFiles,
             googleBackupStatus,
             googleBackupPath,
@@ -985,7 +1079,19 @@ export function createPanWorkbenchRuntime(options = {}) {
         retriedProviders: payload.retryOfTaskId ? targets : undefined,
         retryOfTaskId: payload.retryOfTaskId || '',
         preserveStructure: Boolean(sourceIsDir && !shouldPackZip),
-        scan: { name: scan.name, primaryCategory: scan.primaryCategory, totalFiles: scan.totalFiles, totalSizeBytes: scan.totalSizeBytes },
+        scan: {
+          name: scan.name,
+          primaryCategory: scan.primaryCategory,
+          totalFiles: scan.totalFiles,
+          totalSizeBytes: scan.totalSizeBytes,
+          below800MbWarning: Boolean(scan.totalSizeBytes > 0 && scan.totalSizeBytes < VIP_REVENUE_THRESHOLD_BYTES),
+        },
+        below800MbWarning: Boolean(scan.totalSizeBytes > 0 && scan.totalSizeBytes < VIP_REVENUE_THRESHOLD_BYTES),
+        xunleiKeywordDirVerified: uploadResults.some((r) => Boolean(r?.xunleiKeywordDirVerified)),
+        quarkClipboardToken: String(
+          createdLinks.find((l) => l.provider === 'quark' && l.clipboardToken)?.clipboardToken || ''
+        ),
+        repackageInfo,
         cleanedAds,
         mergedVideos,
         zipInfo: brandedZipInfo || zipInfo,
@@ -1061,6 +1167,12 @@ export function createPanWorkbenchRuntime(options = {}) {
       attachBrandKit,
       brandKitAssetIds: it.brandKitAssetIds || payload.brandKitAssetIds || null,
       brandKitPlacement: it.brandKitPlacement || payload.brandKitPlacement || '',
+      attachGeiliTokenDir: it.attachGeiliTokenDir !== undefined ? it.attachGeiliTokenDir : payload.attachGeiliTokenDir,
+      geiliTokenDirName: it.geiliTokenDirName ?? payload.geiliTokenDirName ?? '',
+      enforceXunleiKeywordDir: (it.enforceXunleiKeywordDir ?? payload.enforceXunleiKeywordDir) !== false,
+      allowUnconfiguredXunleiKeyword: Boolean(
+        it.allowUnconfiguredXunleiKeyword ?? payload.allowUnconfiguredXunleiKeyword
+      ),
       privateOnly: Boolean(it.privateOnly || payload.privateOnly),
       bridgeCacheMode: it.bridgeCacheMode ?? payload.bridgeCacheMode ?? '',
       bridgeDiskThresholdGb: it.bridgeDiskThresholdGb ?? payload.bridgeDiskThresholdGb,
@@ -1107,7 +1219,12 @@ export function createPanWorkbenchRuntime(options = {}) {
         canonicalSrcUrl,
         ...resultLinks.map((l) => String(l?.shareUrl || l?.share_url || l?.url || '').trim()),
       ].filter(Boolean);
-      const resolvedTargetId = mergeTargetId || library.findItemIdByShareUrls(dedupeCandidates) || '';
+      const candidateTitle = String(it.title || payload.title || res.title || '').trim();
+      const resolvedTargetId =
+        mergeTargetId ||
+        library.findItemIdByShareUrls(dedupeCandidates) ||
+        (payload.dedupeByTitle !== false && candidateTitle ? library.findItemIdByNormalizedTitle(candidateTitle) : '') ||
+        '';
 
       let item = null;
       if (resolvedTargetId) {
@@ -1148,6 +1265,20 @@ export function createPanWorkbenchRuntime(options = {}) {
       }
       res.libraryItem = item;
     }
+    const resolvedTotalBytes = Math.max(
+      0,
+      Number(res.totalBytes ?? res.sizeBytes ?? res.libraryItem?.sizeBytes ?? 0)
+    );
+    res.totalBytes = resolvedTotalBytes;
+    res.below800MbWarning = Boolean(resolvedTotalBytes > 0 && resolvedTotalBytes < 800 * 1024 * 1024);
+    res.xunleiKeywordDirVerified = Boolean(res.xunleiKeywordDirVerified);
+    res.quarkClipboardToken = String(
+      res.quarkClipboardToken ||
+        (Array.isArray(res.links)
+          ? res.links.find((l) => l.provider === 'quark' && l.clipboardToken)?.clipboardToken
+          : '') ||
+        ''
+    );
     return res;
   };
 
@@ -2016,6 +2147,25 @@ export function createPanWorkbenchRuntime(options = {}) {
           if (patch.crossDiskMaxBytes !== undefined) {
             patch.crossDiskMaxBytes = Math.max(64 * 1024 * 1024, Number(patch.crossDiskMaxBytes));
           }
+          if (patch.xunleiKeywordDir !== undefined) {
+            patch.xunleiKeywordDir = sanitizeXunleiKeywordDir(patch.xunleiKeywordDir);
+          }
+          if (patch.complianceFilter && typeof patch.complianceFilter === 'object') {
+            const curComp = db.getPreference('complianceFilter');
+            const incomingCf = { ...patch.complianceFilter };
+            if (incomingCf.blockXianyuCopyright !== undefined || incomingCf.xianyuCopyrightBlock !== undefined) {
+              const xianyuVal =
+                incomingCf.blockXianyuCopyright !== undefined
+                  ? Boolean(incomingCf.blockXianyuCopyright)
+                  : Boolean(incomingCf.xianyuCopyrightBlock);
+              incomingCf.blockXianyuCopyright = xianyuVal;
+              incomingCf.xianyuCopyrightBlock = xianyuVal;
+            }
+            patch.complianceFilter = {
+              ...(curComp && typeof curComp === 'object' ? curComp : {}),
+              ...incomingCf,
+            };
+          }
           const bridgeValid = validateAndNormalizeBridgePatch(patch);
           if (!bridgeValid.ok) {
             return makeJsonResponse({ ok: false, code: bridgeValid.code || 'BAD_REQUEST', message: bridgeValid.message }, 400);
@@ -2218,6 +2368,33 @@ export function createPanWorkbenchRuntime(options = {}) {
       }
       if (method === 'POST' && apiPath === '/discover/relay') {
         const payload = body || {};
+        if (payload.enforceXunleiKeywordDir !== false && !payload.privateOnly) {
+          const checkTargets = [
+            ...(Array.isArray(payload.targetProviders) ? payload.targetProviders : []),
+            ...(Array.isArray(payload.items)
+              ? payload.items.flatMap((it) => {
+                  if (it?.privateOnly || it?.enforceXunleiKeywordDir === false || it?.allowUnconfiguredXunleiKeyword) {
+                    return [];
+                  }
+                  return Array.isArray(it?.targetProviders) ? it.targetProviders : [it?.provider];
+                })
+              : [payload.provider]),
+          ]
+            .map((p) => String(p || '').trim().toLowerCase())
+            .filter(Boolean);
+          if (checkTargets.includes('xunlei')) {
+            const xlAccId = String(payload.targetAccountIds?.xunlei || '').trim();
+            const pre = pool.validateXunleiPublishPreflight({
+              accountId: xlAccId,
+              privateOnly: Boolean(payload.privateOnly),
+              enforceKeywordDir: true,
+              allowUnconfiguredXunleiKeyword: Boolean(payload.allowUnconfiguredXunleiKeyword),
+            });
+            if (!pre.ok) {
+              return makeJsonResponse(pre, 400);
+            }
+          }
+        }
         if (Array.isArray(payload.items) && payload.items.length > 0) {
           if (payload.async === true) {
             const task = tasks.createTask({
@@ -2243,6 +2420,12 @@ export function createPanWorkbenchRuntime(options = {}) {
             }
           }
           const partial = succeeded > 0 && (succeeded < results.length || allErrors.length > 0 || results.some((r) => r.partial));
+          const sumTotalBytes = results.reduce((acc, r) => acc + Math.max(0, Number(r.totalBytes ?? r.sizeBytes ?? 0)), 0);
+          const batchQuarkToken =
+            results.map((r) => String(r.quarkClipboardToken || '').trim()).find(Boolean) ||
+            allLinks.find((l) => l.provider === 'quark' && l.clipboardToken)?.clipboardToken ||
+            '';
+          const batchXlVerified = results.some((r) => Boolean(r.xunleiKeywordDirVerified));
           return makeJsonResponse({
             ok: succeeded > 0,
             partial,
@@ -2250,6 +2433,10 @@ export function createPanWorkbenchRuntime(options = {}) {
             code: succeeded === 0 ? results[0]?.code || 'ALL_RELAY_FAILED' : partial ? 'PARTIAL_SUCCESS' : 'OK',
             total: results.length,
             succeeded,
+            totalBytes: sumTotalBytes,
+            below800MbWarning: Boolean(sumTotalBytes > 0 && sumTotalBytes < 800 * 1024 * 1024),
+            xunleiKeywordDirVerified: batchXlVerified,
+            quarkClipboardToken: String(batchQuarkToken),
             links: allLinks,
             perProvider,
             targetResults: allTrackResults,
@@ -2292,8 +2479,52 @@ export function createPanWorkbenchRuntime(options = {}) {
         const target = String(body?.path || body?.dirPath || body?.targetPath || '').trim();
         if (!target) return makeJsonResponse({ ok: false, message: '请提供本地目录或文件路径 path' }, 400);
         const scan = scanLocalTarget(target, { extraAdPatterns: body?.extraAdPatterns || [] });
-        const ffmpegTools = await detectFfmpegTools({ rootDir: repoRoot, dataDir, execFileFn: options.execFileFn });
-        return makeJsonResponse({ ok: true, ...scan, ffmpeg: ffmpegTools });
+        const [ffmpegTools, sevenZip] = await Promise.all([
+          detectFfmpegTools({ rootDir: repoRoot, dataDir, execFileFn: options.execFileFn }),
+          detect7zBinary({ rootDir: repoRoot, dataDir, execFileFn: options.execFileFn }),
+        ]);
+        const below800MbWarning = Boolean(
+          scan.totalSizeBytes > 0 && scan.totalSizeBytes < VIP_REVENUE_THRESHOLD_BYTES
+        );
+        const volumeTierHint = below800MbWarning
+          ? '当前资源体积不足 800MB，建议拼包扩容至 >800MB 以吃满网盘 30%~35% 会员开通分成（大合集推荐 ≥10GB）'
+          : scan.totalSizeBytes >= 10 * 1024 * 1024 * 1024
+            ? '≥10GB 高转存大合集（黄金会员分成档）'
+            : scan.totalSizeBytes >= VIP_REVENUE_THRESHOLD_BYTES
+              ? '已达 >800MB 会员分成门槛'
+              : '';
+        return makeJsonResponse({
+          ok: true,
+          ...scan,
+          below800MbWarning,
+          volumeTierHint,
+          ffmpeg: ffmpegTools,
+          sevenZip,
+        });
+      }
+      if (method === 'POST' && apiPath === '/ingest/repackage') {
+        const target = String(body?.path || body?.sourcePath || body?.targetPath || '').trim();
+        if (!target) return makeJsonResponse({ ok: false, code: 'SOURCE_REQUIRED', message: '请提供待重打包路径 path' }, 400);
+        const res = await repackageLocalTarget({
+          sourcePath: target,
+          outputDir: body?.outputDir || '',
+          archiveName: body?.archiveName || '',
+          format: body?.format || 'zip',
+          password: body?.password || '',
+          doubleLayerPassword: body?.doubleLayerPassword || '',
+          splitVolumeBytes: Number(body?.splitVolumeBytes || 0),
+          generateReadme: body?.generateReadme !== false,
+          includeOuterPasswordInSidecar: Boolean(body?.includeOuterPasswordInSidecar),
+          readmeCustomNote: body?.readmeCustomNote || '',
+          excludeAdFiles: body?.excludeAdFiles !== false,
+          disguiseMkv: Boolean(body?.disguiseMkv),
+          confirmMkvRisk: Boolean(body?.confirmMkvRisk),
+          allowZipFallback: body?.allowZipFallback !== false,
+          execFileFn: options.execFileFn,
+          rootDir: repoRoot,
+          dataDir,
+        });
+        return makeJsonResponse(res, res.ok ? 200 : 400);
       }
       if (method === 'POST' && apiPath === '/ingest/clean-ads') {
         const res = cleanLocalAdFiles({
@@ -2320,6 +2551,18 @@ export function createPanWorkbenchRuntime(options = {}) {
       if (method === 'POST' && apiPath === '/ingest/upload') {
         const target = String(body?.path || body?.dirPath || body?.localPath || '').trim();
         if (!target) return makeJsonResponse({ ok: false, message: '请提供待上传路径 path' }, 400);
+        const uploadTargets = Array.isArray(body?.targetProviders)
+          ? body.targetProviders.map((p) => String(p || '').trim().toLowerCase())
+          : [];
+        if (body?.enforceXunleiKeywordDir !== false && !body?.privateOnly && uploadTargets.includes('xunlei')) {
+          const pre = pool.validateXunleiPublishPreflight({
+            accountId: String(body?.targetAccountIds?.xunlei || '').trim(),
+            privateOnly: Boolean(body?.privateOnly),
+            enforceKeywordDir: true,
+            allowUnconfiguredXunleiKeyword: Boolean(body?.allowUnconfiguredXunleiKeyword),
+          });
+          if (!pre.ok) return makeJsonResponse(pre, 400);
+        }
         const task = tasks.createTask({
           type: 'local_ingest',
           title: `本地加工上传：${body?.title || path.basename(target)}`,
@@ -2533,7 +2776,8 @@ export function createPanWorkbenchRuntime(options = {}) {
         return makeJsonResponse(res);
       }
       if (method === 'POST' && apiPath === '/library/promo-copy') {
-        return makeJsonResponse(library.generatePromoCopy(body || {}));
+        const promoRes = library.generatePromoCopy(body || {});
+        return makeJsonResponse(promoRes, promoRes?.ok === false ? 400 : 200);
       }
       const libHealMatch = /^\/library\/([^/]+)\/heal$/.exec(apiPath);
       if (libHealMatch && method === 'POST') {
@@ -2765,6 +3009,14 @@ export function createPanWorkbenchRuntime(options = {}) {
       if (method === 'POST' && apiPath === '/pool/cleanup-temp') {
         const res = await pool.cleanupTempSpace(body || {});
         return makeJsonResponse(res);
+      }
+      if (method === 'POST' && apiPath === '/pool/xunlei-preflight') {
+        const res = pool.validateXunleiPublishPreflight({
+          accountId: String(body?.accountId || '').trim(),
+          enforceKeywordDir: body?.enforceKeywordDir !== false,
+          allowUnconfiguredXunleiKeyword: Boolean(body?.allowUnconfiguredXunleiKeyword),
+        });
+        return makeJsonResponse(res, res.ok ? 200 : 400);
       }
       const accProbeMatch = /^\/pool\/accounts\/([^/]+)\/probe$/.exec(apiPath);
       if (accProbeMatch && method === 'POST') {
@@ -3050,7 +3302,18 @@ export function createPanWorkbenchRuntime(options = {}) {
             : `${firstItemName} 等 ${transferableItems.length} 项`
         );
         const createShareLinks = payload.createShareLinks !== false;
+        const shouldEnforceXlKw = payload.enforceXunleiKeywordDir !== false;
         const targetProviders = [...new Set(specRes.specs.map((s) => s.provider))];
+        if (createShareLinks && !payload.privateOnly && shouldEnforceXlKw && targetProviders.includes('xunlei')) {
+          const xlSpec = specRes.specs.find((s) => s.provider === 'xunlei');
+          const pre = pool.validateXunleiPublishPreflight({
+            accountId: String(xlSpec?.explicitAccountId || '').trim(),
+            privateOnly: Boolean(payload.privateOnly),
+            enforceKeywordDir: true,
+            allowUnconfiguredXunleiKeyword: Boolean(payload.allowUnconfiguredXunleiKeyword),
+          });
+          if (!pre.ok) return makeJsonResponse(pre, 400);
+        }
         const normalizedTargetAccounts = specRes.specs.map((s) => ({
           ...(s.explicitAccountId ? { accountId: s.explicitAccountId } : {}),
           provider: s.provider,
@@ -3079,6 +3342,10 @@ export function createPanWorkbenchRuntime(options = {}) {
             attachBrandKit: payload.attachBrandKit,
             brandKitAssetIds: payload.brandKitAssetIds || null,
             brandKitPlacement: payload.brandKitPlacement || '',
+            attachGeiliTokenDir: payload.attachGeiliTokenDir,
+            geiliTokenDirName: payload.geiliTokenDirName || '',
+            enforceXunleiKeywordDir: shouldEnforceXlKw,
+            allowUnconfiguredXunleiKeyword: Boolean(payload.allowUnconfiguredXunleiKeyword),
             privateOnly: Boolean(payload.privateOnly || !createShareLinks),
             bridgeCacheMode: payload.bridgeCacheMode || '',
             bridgeDiskThresholdGb: payload.bridgeDiskThresholdGb,
@@ -3526,6 +3793,7 @@ export function createPanWorkbenchRuntime(options = {}) {
     promoManager,
     brandKit,
     backupManager,
+    pushTargets,
     agent,
     setLanToggleHandler,
     dispatchApi,

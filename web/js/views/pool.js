@@ -358,8 +358,8 @@ export default {
           const isNew = highlightedAccId && String(a.id) === String(highlightedAccId);
           return `<tr data-aid="${esc(a.id)}" class="${isNew ? 'acc-just-added focus-flash' : ''}">
             <td><span class="pan-tag" style="--pan-c:${info.color}"><i>${esc(info.mark)}</i>${esc(info.short)}</span></td>
-            <td><div class="row nowrap" style="gap:6px"><span class="row-title" style="max-width:200px">${esc(a.name)}</span>${isNew ? badge('刚刚导入', 'ok plain') : ''}</div><div class="tiny muted mono">${esc(a.credentialHint || '—')}${a.isDemo ? ' · 演示' : ''}</div></td>
-            <td class="small">${esc(a.role === 'backup' ? '冷备' : a.role === 'promo' ? '推广' : a.role || '推广')} · T${esc(a.tier ?? 1)}</td>
+            <td><div class="row nowrap" style="gap:6px"><span class="row-title" style="max-width:200px">${esc(a.name)}</span>${isNew ? badge('刚刚导入', 'ok plain') : ''}${String(a.provider || '').toLowerCase() === 'xunlei' && a.xunleiKeywordDir ? badge(`右豹 /${a.xunleiKeywordDir}/`, 'accent plain') : ''}${String(a.provider || '').toLowerCase() === 'xunlei' && !a.xunleiKeywordDir && String(a.poolRole || a.pool_role || 'publish_share') !== 'bridge_only' ? badge('未绑右豹4字目录', 'warn plain') : ''}</div><div class="tiny muted mono">${esc(a.credentialHint || '—')}${a.isDemo ? ' · 演示' : ''}</div></td>
+            <td class="small"><div>${esc(a.role === 'backup' ? '冷备' : a.role === 'promo' ? '推广' : a.role || '推广')} · T${esc(a.tier ?? 1)}</div><div class="mt-s">${String(a.poolRole || a.pool_role || 'publish_share') === 'bridge_only' ? badge('过桥洗包小号', 'warn plain') : badge('对外发链号', 'ok plain')}</div></td>
             <td class="num">${esc(a.weight ?? 10)}</td>
             <td>${accountStatus(a)}${(() => {
               const isReady = isAccountOnline(a);
@@ -481,6 +481,20 @@ export default {
             <label class="field"><span>账号备注名（可选）</span><input class="input" name="name" value="${esc(acc?.name || '')}" placeholder="例如：夸克推广 01" /></label>
           </div>
 
+          <div class="grid grid-2">
+            <label class="field">
+              <span>三层号池隔离职责（防封母号核心）</span>
+              <select class="select" name="poolRole">
+                <option value="publish_share" ${(acc?.poolRole || acc?.pool_role || 'publish_share') !== 'bridge_only' ? 'selected' : ''}>对外发链结算号（存干净发布区 /HeyangPan_Published/ 赚拉新分成）</option>
+                <option value="bridge_only" ${(acc?.poolRole || acc?.pool_role) === 'bridge_only' ? 'selected' : ''}>仅跨盘过桥洗包小号（只进临时过桥区洗外来包，绝不对外发链）</option>
+              </select>
+            </label>
+            <label class="field" data-xl-kw-box ${(editing ? acc?.provider : list[0]?.id) === 'xunlei' ? '' : 'hidden'}>
+              <span>右豹 4 字专属关键词目录（迅雷拉新必配防 0 计费）</span>
+              <input class="input mono" name="xunleiKeywordDir" maxlength="32" value="${esc(acc?.xunleiKeywordDir || acc?.xunlei_keyword_dir || '')}" placeholder="例如：禾杨智库（留空则沿用系统全局右豹目录）" />
+            </label>
+          </div>
+
           <div data-browser-login-slot></div>
 
           <div class="login-way" data-manual-box>
@@ -497,7 +511,7 @@ export default {
           </div>
 
           <details class="guide-box" ${editing ? 'open' : ''}>
-            <summary>${icon('sliders', 'sm')}<span>高级号池参数（角色 / 层级 / 权重 / 熔断阈值 / 临时转存区）</span></summary>
+            <summary>${icon('sliders', 'sm')}<span>高级号池参数（角色 / 层级 / 权重 / 熔断阈值 / 临时过桥区）</span></summary>
             <div class="guide-box-body stack">
               <div class="grid grid-3">
                 <label class="field"><span>角色</span><select class="select" name="role"><option value="promo" ${acc?.role !== 'backup' ? 'selected' : ''}>推广号池</option><option value="backup" ${acc?.role === 'backup' ? 'selected' : ''}>冷备通道</option></select></label>
@@ -506,8 +520,8 @@ export default {
               </div>
               <div class="grid grid-3">
                 <label class="field"><span>熔断阈值（GiB）</span><input class="input" type="number" name="minFreeGiB" min="0" step="1" value="${esc(acc ? Math.round(Number(acc.minFreeBytes || 0) / 1073741824) : 5)}" /></label>
-                <label class="field"><span>临时转存目录</span><input class="input mono" name="tempDir" value="${esc(acc?.tempDir || '/HeyangPan_Temp')}" /></label>
-                <label class="field"><span>临时区保留（小时）</span><input class="input" type="number" name="tempTtlHours" min="1" value="${esc(acc?.tempTtlHours ?? 24)}" /></label>
+                <label class="field"><span>临时过桥目录（发布区永不清理）</span><input class="input mono" name="tempDir" value="${esc(acc?.tempDir || '/HeyangPan_Bridge_Tmp')}" /></label>
+                <label class="field"><span>过桥区保留（小时）</span><input class="input" type="number" name="tempTtlHours" min="1" value="${esc(acc?.tempTtlHours ?? 24)}" /></label>
               </div>
             </div>
           </details>
@@ -927,6 +941,8 @@ export default {
 
           const renderGuide = () => {
             const pv = sel.value;
+            const xlKwBox = form.querySelector('[data-xl-kw-box]');
+            if (xlKwBox) xlKwBox.hidden = pv !== 'xunlei';
             const g = currentGuide();
             const isGdrive = pv === 'google_drive';
             manualTitle.innerHTML = `${icon(isGdrive ? 'snow' : 'key', 'sm')}${isGdrive ? 'Google Drive · rclone / OAuth 凭据配置' : '方式二：手动粘贴 Cookie / Token'}`;
@@ -1005,6 +1021,17 @@ export default {
             stopPolling();
             activeSessionId = '';
             const acct = payload?.account || payload?.data?.account || (payload?.session?.accountId ? { id: payload.session.accountId, name: payload.session.accountName, provider: sel.value } : null);
+            if (acct && acct.id !== undefined) {
+              const curD = formData(form);
+              const extraPatch = {};
+              if (curD.poolRole) extraPatch.poolRole = curD.poolRole;
+              if (sel.value === 'xunlei' && curD.xunleiKeywordDir !== undefined) {
+                extraPatch.xunleiKeywordDir = String(curD.xunleiKeywordDir || '').trim();
+              }
+              if (Object.keys(extraPatch).length > 0) {
+                await patch(`/pool/accounts/${encodeURIComponent(acct.id)}`, extraPatch).catch(() => {});
+              }
+            }
             const freeBytes = pick(payload, 'quotaFreeBytes', 'account.quotaFreeBytes', 'probe.quotaFreeBytes', 'probe.freeBytes', 'quota.freeBytes');
             const totalBytes = pick(payload, 'quotaTotalBytes', 'account.quotaTotalBytes', 'probe.quotaTotalBytes', 'probe.totalBytes', 'quota.totalBytes');
             const accName = pick(payload, 'account.name', 'session.accountName', 'label', 'name') || nameInput.value.trim() || panInfo(sel.value).name;
@@ -1477,6 +1504,8 @@ export default {
             const body = {
               name: d.name || undefined,
               role: d.role,
+              poolRole: d.poolRole || 'publish_share',
+              xunleiKeywordDir: sel.value === 'xunlei' ? String(d.xunleiKeywordDir || '').trim() : undefined,
               tier: d.tier,
               weight: d.weight,
               minFreeBytes: Math.round(Number(d.minFreeGiB || 0) * 1073741824),

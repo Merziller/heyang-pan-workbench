@@ -12,11 +12,12 @@ import path from 'node:path';
 import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
 import {
-  BANNED_AD_OR_EXEC_EXTS,
   BaseNetdiskProvider,
   DEFAULT_BROWSER_UA,
+  PURE_AD_SHORTCUT_EXTS,
+  SOFTWARE_PACKAGE_EXTS,
   delay,
-  generatePasscode4,
+  doesCloudEntryMatchSourceNames,
   isCloudAdFileName,
   mergeCookieString,
   parseCookieMap,
@@ -405,6 +406,9 @@ export class BaiduPanHttpProvider extends BaseNetdiskProvider {
         isdir: Number(f.isdir || 0) === 1,
         size: Number(f.size || 0),
         md5: String(f.md5 || ''),
+        server_mtime: Number(f.server_mtime || 0),
+        local_mtime: Number(f.local_mtime || 0),
+        updated_at: Number(f.server_mtime || f.local_mtime || f.server_ctime || f.local_ctime || 0),
       })),
     };
   }
@@ -582,7 +586,14 @@ export class BaiduPanHttpProvider extends BaseNetdiskProvider {
     return { ok: true, code: 'OK', mode: 'live_http', provider: 'baidu', moved_paths: filelist.map((f) => f.path), dest: cleanDest, taskid: res.data?.taskid ?? null };
   }
 
-  async transferShareUrl({ shareUrl, passcode = '', toDir = '/HeyangPan_Temp', selectedFids = [] } = {}) {
+  async transferShareUrl({
+    shareUrl,
+    passcode = '',
+    toDir = '/HeyangPan_Published',
+    cleanAds = false,
+    selectedFids = [],
+    pollDelaysMs = [400, 900, 1600, 2500],
+  } = {}) {
     if (!this.hasCredential()) return unconfiguredResult('baidu');
     const parsed = parseBaiduShareUrl(shareUrl);
     if (!parsed.ok) return { ok: false, code: 'INVALID_SHARE_URL', mode: 'live_http', provider: 'baidu', message: '无效的百度网盘分享链接' };
@@ -620,19 +631,60 @@ export class BaiduPanHttpProvider extends BaseNetdiskProvider {
     const shareId = String(listRes.data?.share_id || listRes.data?.shareid || '').trim();
     const uk = String(listRes.data?.uk || listRes.data?.share_uk || '').trim();
     const items = Array.isArray(listRes.data?.list) ? listRes.data.list : [];
+    const itemByFsId = new Map(items.map((it) => [String(it.fs_id ?? ''), it]));
     const selList = Array.isArray(selectedFids) ? selectedFids.filter(Boolean) : [];
-    const fsIds =
-      selList.length > 0
-        ? selList
-            .map((s) => (typeof s === 'object' ? s.fs_id ?? s.fid ?? s.fileId : s))
-            .filter((id) => id !== undefined && id !== null && String(id).trim() !== '')
-            .map((id) => (/^\d+$/.test(String(id)) ? Number(id) : id))
-        : items.map((it) => it.fs_id).filter((id) => id !== undefined && id !== null);
+    const expectedSourceNames = [];
+    let fsIds = [];
+    if (selList.length > 0) {
+      for (const s of selList) {
+        const rawId = typeof s === 'object' ? s.fs_id ?? s.fid ?? s.fileId : s;
+        if (rawId === undefined || rawId === null || String(rawId).trim() === '') continue;
+        const normId = /^\d+$/.test(String(rawId)) ? Number(rawId) : rawId;
+        fsIds.push(normId);
+        const rootIt = itemByFsId.get(String(rawId));
+        const srcName =
+          (typeof s === 'object' ? String(s.server_filename || s.file_name || s.fileName || s.name || '').trim() : '') ||
+          String(rootIt?.server_filename || (rootIt?.path ? path.posix.basename(String(rootIt.path)) : '')).trim();
+        if (srcName) expectedSourceNames.push(srcName);
+      }
+    } else {
+      fsIds = items.map((it) => it.fs_id).filter((id) => id !== undefined && id !== null);
+      for (const it of items) {
+        const srcName = String(it.server_filename || (it.path ? path.posix.basename(String(it.path)) : '')).trim();
+        if (srcName) expectedSourceNames.push(srcName);
+      }
+    }
     if (!shareId || !uk || fsIds.length === 0) {
       return { ok: false, code: 'BAIDU_SHARE_DETAIL_INCOMPLETE', mode: 'live_http', provider: 'baidu', message: '百度分享页未返回完整文件清单' };
     }
 
-    const targetDir = String(toDir || '/HeyangPan_Temp').trim() || '/HeyangPan_Temp';
+    const targetDir = String(toDir || '/HeyangPan_Published').trim() || '/HeyangPan_Published';
+    const sourceFsIdSet = new Set(fsIds.map((id) => String(id)));
+    const snapshotTargetDir = async (maxSnapPages = 5) => {
+      const collected = [];
+      for (let p = 1; p <= maxSnapPages; p += 1) {
+        const res = await this.listDir({ dir: targetDir, page: p, num: 200 });
+        if (!res?.ok || !Array.isArray(res.files)) return p === 1 ? null : collected;
+        collected.push(...res.files);
+        if (res.files.length < 200) break;
+      }
+      return collected;
+    };
+
+    const beforeFsIdSet = new Set();
+    const beforePathSet = new Set();
+    try {
+      const preFiles = await snapshotTargetDir(5);
+      if (Array.isArray(preFiles)) {
+        for (const f of preFiles) {
+          if (f.fs_id !== undefined && f.fs_id !== null) beforeFsIdSet.add(String(f.fs_id));
+          if (f.path) beforePathSet.add(String(f.path).replace(/\/+$/, ''));
+        }
+      }
+    } catch {
+      // 目标目录首次新建可能尚未存在
+    }
+
     const transferRes = await this._requestJson('POST', '/share/transfer', {
       query: { shareid: shareId, from: uk, ondup: 'newcopy', async: 1, ...(bdstoken ? { bdstoken } : {}) },
       headers: { Referer: `${this.baseUrl}/s/${parsed.shortId}` },
@@ -642,10 +694,145 @@ export class BaiduPanHttpProvider extends BaseNetdiskProvider {
     if (!transferRes.ok) return transferRes;
 
     const transferredList = Array.isArray(transferRes.data?.extra?.list) ? transferRes.data.extra.list : [];
-    const savedFsIds = transferredList.map((it) => it.to_fs_id ?? it.fs_id).filter((id) => id !== undefined && id !== null);
-    const savedPaths = transferredList
+    let savedFsIds = transferredList
+      .map((it) => it.to_fs_id ?? (it.fs_id !== undefined && !sourceFsIdSet.has(String(it.fs_id)) ? it.fs_id : undefined))
+      .filter((id) => id !== undefined && id !== null);
+    let savedPaths = transferredList
       .map((it) => String(it.to || '').trim().replace(/\/+$/, ''))
       .filter(Boolean);
+
+    // P1-2 + P0-2：异步转存未直接返回新 to_fs_id 时，必须用分页快照差集 + 本次源文件名交集轮询定位自有 fs_id，严禁拿源盘他人 fsIds 或并发兄弟任务文件建链！
+    let resolvedTopEntries = [];
+    if (savedFsIds.length === 0 || cleanAds) {
+      const delays = Array.isArray(pollDelaysMs) ? pollDelaysMs : [400, 900, 1600, 2500];
+      const savedPathSet = new Set(savedPaths);
+      const savedFsIdSet = new Set(savedFsIds.map((id) => String(id)));
+      for (let attempt = 0; attempt <= delays.length; attempt += 1) {
+        const listedFiles = await snapshotTargetDir(5);
+        if (Array.isArray(listedFiles) && listedFiles.length > 0) {
+          const candidates = listedFiles.filter((f) => {
+            const fidStr = String(f.fs_id ?? '');
+            const normP = String(f.path || '').replace(/\/+$/, '');
+            if (savedFsIdSet.size > 0 && savedFsIdSet.has(fidStr)) return true;
+            if (savedPathSet.size > 0 && savedPathSet.has(normP)) return true;
+            if (savedFsIdSet.size > 0 || savedPathSet.size > 0) return false;
+            if (!beforeFsIdSet.has(fidStr) && !beforePathSet.has(normP) && !sourceFsIdSet.has(fidStr)) {
+              return doesCloudEntryMatchSourceNames(f.file_name || f.server_filename, expectedSourceNames);
+            }
+            return false;
+          });
+          if (candidates.length > 0) {
+            resolvedTopEntries = candidates;
+            if (savedFsIds.length === 0) {
+              savedFsIds = candidates.map((f) => f.fs_id).filter((id) => id !== undefined && id !== null);
+            }
+            if (savedPaths.length === 0) {
+              savedPaths = candidates.map((f) => String(f.path || '').replace(/\/+$/, '')).filter(Boolean);
+            }
+            break;
+          }
+        }
+        if (savedFsIds.length > 0) break;
+        if (attempt < delays.length && delays[attempt] > 0) {
+          await delay(delays[attempt]);
+        }
+      }
+    }
+
+    if (savedFsIds.length === 0) {
+      return {
+        ok: false,
+        code: 'BAIDU_ASYNC_FSID_UNRESOLVED',
+        mode: 'live_http',
+        provider: 'baidu',
+        surl: parsed.surl,
+        to_dir: targetDir,
+        message: '百度异步转存尚未返回我方盘内新 fs_id，已拒绝使用源分享他人 fileIds 建链',
+      };
+    }
+
+    // P1-3：百度同盘转存接入 cleanAds 有界递归去广告
+    const cleanedAdPaths = [];
+    const cleanedAdFids = [];
+    if (cleanAds && (resolvedTopEntries.length > 0 || savedPaths.length > 0)) {
+      const adPathSet = new Set();
+      const adFsIdSet = new Set();
+      const deletedTopFsIds = new Set();
+      const deletedTopPaths = new Set();
+
+      const scanBaiduSubtree = async (dirPath, depth) => {
+        if (!dirPath || depth > 5) return;
+        for (let page = 1; page <= 10; page += 1) {
+          const sub = await this.listDir({ dir: dirPath, page, num: 100 });
+          if (!sub?.ok || !Array.isArray(sub.files) || sub.files.length === 0) break;
+          for (const item of sub.files) {
+            const p = String(item.path || '').replace(/\/+$/, '');
+            if (!p) continue;
+            if (!item.dir && isCloudAdFileName(item.file_name)) {
+              adPathSet.add(p);
+              if (item.fs_id !== undefined && item.fs_id !== null) adFsIdSet.add(String(item.fs_id));
+            } else if (item.dir && depth < 5) {
+              await scanBaiduSubtree(p, depth + 1);
+            }
+          }
+          if (sub.files.length < 100) break;
+        }
+      };
+
+      const topEntries =
+        resolvedTopEntries.length > 0
+          ? resolvedTopEntries
+          : savedPaths.map((sp, i) => ({
+              fs_id: savedFsIds[i],
+              path: sp,
+              file_name: path.posix.basename(sp),
+              dir: !path.posix.extname(sp),
+            }));
+
+      for (const top of topEntries) {
+        const normP = String(top.path || '').replace(/\/+$/, '');
+        if (!normP) continue;
+        if (!top.dir && isCloudAdFileName(top.file_name)) {
+          adPathSet.add(normP);
+          deletedTopPaths.add(normP);
+          if (top.fs_id !== undefined && top.fs_id !== null) {
+            adFsIdSet.add(String(top.fs_id));
+            deletedTopFsIds.add(String(top.fs_id));
+          }
+        } else if (top.dir) {
+          await scanBaiduSubtree(normP, 1);
+        }
+      }
+
+      // 防误杀兜底：绝不把顶层唯一非快捷方式文件删成 0 项
+      if (deletedTopFsIds.size > 0 && deletedTopFsIds.size >= savedFsIds.length) {
+        for (const top of topEntries) {
+          const ext = path.extname(String(top.file_name || '')).toLowerCase();
+          if (!PURE_AD_SHORTCUT_EXTS.has(ext)) {
+            const normP = String(top.path || '').replace(/\/+$/, '');
+            const fidStr = String(top.fs_id ?? '');
+            adPathSet.delete(normP);
+            deletedTopPaths.delete(normP);
+            adFsIdSet.delete(fidStr);
+            deletedTopFsIds.delete(fidStr);
+          }
+        }
+      }
+
+      if (adPathSet.size > 0) {
+        const delRes = await this.deleteFiles({ paths: [...adPathSet] });
+        if (delRes?.ok) {
+          cleanedAdPaths.push(...adPathSet);
+          cleanedAdFids.push(...adFsIdSet);
+          if (deletedTopFsIds.size > 0) {
+            savedFsIds = savedFsIds.filter((id) => !deletedTopFsIds.has(String(id)));
+          }
+          if (deletedTopPaths.size > 0) {
+            savedPaths = savedPaths.filter((p) => !deletedTopPaths.has(p));
+          }
+        }
+      }
+    }
 
     return {
       ok: true,
@@ -656,11 +843,14 @@ export class BaiduPanHttpProvider extends BaseNetdiskProvider {
       share_id: shareId,
       uk,
       to_dir: targetDir,
+      share_title: String(listRes.data?.title || items[0]?.server_filename || ''),
       source_fs_ids: fsIds,
-      saved_fids: savedFsIds.length > 0 ? savedFsIds : fsIds,
-      saved_fs_ids: savedFsIds.length > 0 ? savedFsIds : fsIds,
-      saved_fids_inferred: savedFsIds.length === 0,
+      saved_fids: savedFsIds,
+      saved_fs_ids: savedFsIds,
+      saved_fids_inferred: false,
       saved_paths: savedPaths,
+      cleaned_ad_paths: cleanedAdPaths,
+      cleaned_ad_fids: cleanedAdFids,
     };
   }
 
@@ -671,8 +861,9 @@ export class BaiduPanHttpProvider extends BaseNetdiskProvider {
     if (list.length === 0) return { ok: false, code: 'BAD_REQUEST', mode: 'live_http', provider: 'baidu', message: 'fsIds 不能为空' };
 
     const bdstoken = await this._ensureBdstoken();
-    const rawPwd = pwd !== '' ? pwd : passcode;
-    const effectivePwd = rawPwd === null ? '' : String(rawPwd || generatePasscode4()).trim().slice(0, 4);
+    const rawPwd = pwd !== undefined && pwd !== '' ? pwd : passcode;
+    // P1-4：未显式传提取码时严禁强塞 4 位随机密码，默认创建免提取码公开链接 (schannel=0)
+    const effectivePwd = rawPwd === null || rawPwd === undefined ? '' : String(rawPwd).trim().slice(0, 4);
     const fidListJson = `[${list
       .map((id) => {
         const s = String(id).trim();
@@ -1045,7 +1236,9 @@ export class BaiduPanHttpProvider extends BaseNetdiskProvider {
               if (seenPaths.has(dedupKey)) continue;
               seenPaths.add(dedupKey);
               const ext = path.extname(String(f.file_name || '')).toLowerCase();
-              const isDanger = BANNED_AD_OR_EXEC_EXTS.has(ext);
+              const isDanger =
+                PURE_AD_SHORTCUT_EXTS.has(ext) ||
+                (SOFTWARE_PACKAGE_EXTS.has(ext) && isCloudAdFileName(f.file_name));
               const item = {
                 fid: String(f.fs_id || f.path),
                 fs_id: f.fs_id,

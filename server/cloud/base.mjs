@@ -26,14 +26,30 @@ export const SAFE_COMMON_EXTS = Object.freeze(
   ])
 );
 
-export const BANNED_AD_OR_EXEC_EXTS = Object.freeze(
-  new Set(['.url', '.lnk', '.exe', '.msi', '.bat', '.cmd', '.scr', '.vbs', '.ps1', '.apk', '.dmg'])
+/** 纯外链跳转快捷方式与屏保木马后缀（永久硬拦截，任何模式下均不可放行） */
+export const PURE_AD_SHORTCUT_EXTS = Object.freeze(
+  new Set(['.url', '.lnk', '.scr', '.hta'])
 );
+
+/** 软件/游戏/移动端安装包与脚本后缀（默认放行，仅命中广告/恶意名正则或显式传 allowExecutablePackages=false 时拦截） */
+export const SOFTWARE_PACKAGE_EXTS = Object.freeze(
+  new Set(['.exe', '.msi', '.apk', '.dmg', '.bat', '.cmd', '.ps1', '.vbs'])
+);
+
+/** 向后兼容导出：仅指向永久硬拦截的纯快捷方式/屏保后缀，不再误杀正常 .exe/.apk/.msi/.dmg 安装包 */
+export const BANNED_AD_OR_EXEC_EXTS = PURE_AD_SHORTCUT_EXTS;
+
+/** 云端物理双区目录常量：对外发布建链区 vs 跨盘一次性临时过桥区 */
+export const PUBLISHED_CLOUD_ROOT = 'HeyangPan_Published';
+export const BRIDGE_TMP_CLOUD_ROOT = 'HeyangPan_Bridge_Tmp';
+export const LEGACY_TEMP_CLOUD_ROOT = 'HeyangPan_Temp';
 
 export const CLOUD_AD_NAME_PATTERNS = [
   /更多(资源|资料|福利|课程|合集)/i,
   /(加微|微信群|扫码进群|公众号关注|防失联|最新地址|备用链接|永久地址|资源获取说明)/i,
   /(免责声明|引流群|推广引流|关注公众号引流|代理加盟|兼职副业广告|推广说明|赞助说明)/i,
+  /(免费领取|限时领取|点击领取|扫码领取|内部福利|白嫖福利|进群领取|加群获取|点击安装领|破解器引流|激活工具加群)/i,
+  /(木马|病毒|盗号|勒索|外挂引流|trojan|malware)/i,
   /^[-_【\[]*(福利|广告|必看|说明|声明|教程指引).*\.(html?|txt|png|jpe?g|gif|webp)$/i,
   /^广告.*\.(png|jpe?g|gif|webp|txt|html?)$/i,
 ];
@@ -175,15 +191,32 @@ export function cleanResourceTitle(rawTitle) {
   return out.replace(/\s{2,}/g, ' ').replace(/^[\s\-_|]+|[\s\-_|]+$/g, '').trim() || '未命名资料包';
 }
 
-/** 判断文件名是否为纯引流广告或高危垃圾文件 */
-export function isCloudAdFileName(fileName, extraPatterns = []) {
+/**
+ * 判断文件名是否为纯引流广告或高危垃圾文件：
+ * - PURE_AD_SHORTCUT_EXTS (.url/.lnk/.scr/.hta) 永久硬拦截；
+ * - SOFTWARE_PACKAGE_EXTS (.exe/.msi/.apk/.dmg/.bat/.cmd/.ps1/.vbs) 默认放行，
+ *   仅在文件名命中广告/恶意诱饵正则（如 扫码进群.exe / 木马.exe）或显式传 allowExecutablePackages=false 时拦截。
+ */
+export function isCloudAdFileName(fileName, extraPatterns = [], options = {}) {
   const name = String(fileName || '').trim();
   if (!name) return false;
   const ext = path.extname(name).toLowerCase();
-  if (BANNED_AD_OR_EXEC_EXTS.has(ext)) return true;
+  if (PURE_AD_SHORTCUT_EXTS.has(ext)) return true;
+
+  let extraList = [];
+  let opts = options && typeof options === 'object' ? options : {};
+  if (Array.isArray(extraPatterns)) {
+    extraList = extraPatterns;
+  } else if (extraPatterns && typeof extraPatterns === 'object') {
+    opts = extraPatterns;
+  }
+  const allowExecutablePackages = opts.allowExecutablePackages !== false;
+  if (SOFTWARE_PACKAGE_EXTS.has(ext) && !allowExecutablePackages) {
+    return true;
+  }
 
   const patterns = [...CLOUD_AD_NAME_PATTERNS];
-  for (const raw of extraPatterns || []) {
+  for (const raw of extraList) {
     if (raw instanceof RegExp) {
       patterns.push(raw);
     } else if (typeof raw === 'string' && raw.trim()) {
@@ -194,6 +227,7 @@ export function isCloudAdFileName(fileName, extraPatterns = []) {
 
   if (!patterns.some((re) => re.test(name))) return false;
   if (AD_TEXT_OR_IMAGE_EXTS.has(ext)) return true;
+  if (SOFTWARE_PACKAGE_EXTS.has(ext)) return true;
   // 正经音视频、PDF/Office 文档、压缩包、设计工程文件严禁因含“引流/福利/资源”等业务词汇被误杀
   if (SAFE_CONTENT_EXTS.has(ext)) {
     const base = ext ? name.slice(0, -ext.length) : name;
@@ -205,16 +239,17 @@ export function isCloudAdFileName(fileName, extraPatterns = []) {
   return stripped === '未命名资料包' || patterns.some((re) => re.test(stripped));
 }
 
-/** 通过文件头 Magic Bytes 嗅探真实类型 */
-export function sniffMagicBytes(buf) {
+/** 通过文件头 Magic Bytes 嗅探真实类型（默认放行合法软件安装包，传 allowExecutablePackages=false 时标记拦截） */
+export function sniffMagicBytes(buf, { allowExecutablePackages = true } = {}) {
   if (!Buffer.isBuffer(buf) || buf.length === 0) {
     return { detected: 'empty', safeForPromo: false };
   }
+  const allowExec = allowExecutablePackages !== false;
   if (buf.length >= 2 && buf[0] === 0x4d && buf[1] === 0x5a) {
-    return { detected: 'pe_executable', safeForPromo: false, danger: true };
+    return { detected: 'pe_executable', isExecutable: true, safeForPromo: allowExec, danger: !allowExec };
   }
   if (buf.length >= 4 && buf[0] === 0x7f && buf[1] === 0x45 && buf[2] === 0x4c && buf[3] === 0x46) {
-    return { detected: 'elf_executable', safeForPromo: false, danger: true };
+    return { detected: 'elf_executable', isExecutable: true, safeForPromo: allowExec, danger: !allowExec };
   }
   if (buf.length >= 4 && buf[0] === 0x50 && buf[1] === 0x4b && (buf[2] === 0x03 || buf[2] === 0x05 || buf[2] === 0x07)) {
     return { detected: 'zip_or_ooxml', safeForPromo: true };
@@ -235,6 +270,198 @@ export function sniffMagicBytes(buf) {
     return { detected: 'plain_text', safeForPromo: true };
   }
   return { detected: 'binary', safeForPromo: true };
+}
+
+/** 云端文件有效时间戳最小合理下界（2015-01-01T00:00:00Z），防止 1 / 2026 / 1970 年异常值触发秒删 */
+export const MIN_VALID_CLOUD_EPOCH_MS = Date.UTC(2015, 0, 1);
+
+const STRICT_CLOUD_DATE_STR_RE =
+  /^\d{4}[-/.]\d{1,2}[-/.]\d{1,2}(?:[T\s]\d{1,2}:\d{2}(?::\d{2})?(?:\.\d{1,9})?(?:\s*(?:Z|UTC|GMT|[+-]\d{2}:?\d{2}))?)?$/i;
+const RFC2822_CLOUD_DATE_RE =
+  /^(?:Mon|Tue|Wed|Thu|Fri|Sat|Sun),?\s+\d{1,2}\s+(?:Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec)\s+\d{4}\s+\d{2}:\d{2}:\d{2}(?:\s+(?:GMT|UTC|[+-]\d{4}))?$/i;
+
+/**
+ * 统一解析各网盘文件对象的修改/创建时间戳（毫秒）：
+ * - 兼容 updated_at / mod_time / modified_time / mtime / server_mtime / local_mtime / created_at / created_time / ctime；
+ * - 自动兼容秒级 Unix 时间戳 (<1e11)、毫秒级时间戳 (>=1e11)、纯数字字符串与严格 ISO/RFC2822 日期字符串；
+ * - 负数串（"-1"）、垃圾串（"abc 1"）、极小正数（1 / "2026"）或低于 2015-01-01 下界的值一律返回 NaN（Fail-Closed）。
+ */
+export function parseCloudFileTimeMs(fileOrValue) {
+  const normalizeEpochMs = (rawNum) => {
+    if (!Number.isFinite(rawNum) || rawNum <= 0) return Number.NaN;
+    const ms = rawNum < 1e11 ? Math.round(rawNum * 1000) : Math.round(rawNum);
+    return ms >= MIN_VALID_CLOUD_EPOCH_MS ? ms : Number.NaN;
+  };
+
+  const parseSingle = (val) => {
+    if (val === null || val === undefined || val === '' || typeof val === 'boolean') return Number.NaN;
+    if (typeof val === 'number') {
+      return normalizeEpochMs(val);
+    }
+    if (val instanceof Date) {
+      const ms = val.getTime();
+      return Number.isFinite(ms) && ms >= MIN_VALID_CLOUD_EPOCH_MS ? ms : Number.NaN;
+    }
+    if (typeof val === 'string') {
+      const trimmed = val.trim();
+      if (!trimmed || trimmed === '0') return Number.NaN;
+      if (/^[+-]?\d+(?:\.\d+)?$/.test(trimmed)) {
+        const num = Number(trimmed);
+        return normalizeEpochMs(num);
+      }
+      if (!STRICT_CLOUD_DATE_STR_RE.test(trimmed) && !RFC2822_CLOUD_DATE_RE.test(trimmed)) {
+        return Number.NaN;
+      }
+      const parsed = Date.parse(trimmed);
+      return Number.isFinite(parsed) && parsed >= MIN_VALID_CLOUD_EPOCH_MS ? parsed : Number.NaN;
+    }
+    return Number.NaN;
+  };
+
+  if (fileOrValue === null || fileOrValue === undefined) return Number.NaN;
+  if (typeof fileOrValue !== 'object' || fileOrValue instanceof Date) {
+    return parseSingle(fileOrValue);
+  }
+
+  const candidateFields = [
+    'updated_at',
+    'mod_time',
+    'modified_time',
+    'mtime',
+    'server_mtime',
+    'local_mtime',
+    'update_time',
+    'modify_time',
+    'created_at',
+    'created_time',
+    'ctime',
+    'create_time',
+  ];
+  for (const key of candidateFields) {
+    if (!(key in fileOrValue)) continue;
+    const ms = parseSingle(fileOrValue[key]);
+    if (Number.isFinite(ms) && ms >= MIN_VALID_CLOUD_EPOCH_MS) return ms;
+  }
+  return Number.NaN;
+}
+
+/**
+ * 云端临时文件过期判定（Fail-Closed 安全铁律）：
+ * - 仅当 forceBridgeTmp=true（明确强删一次性跨盘过桥临时目录）时无条件放行删除；
+ * - 其余任何巡检清理场景，只要时间戳缺失、低于合理下界或 NaN，一律返回 false 拒绝删除！
+ */
+export function shouldExpireCloudTempEntry(entry, cutoffMs, { forceBridgeTmp = false } = {}) {
+  if (forceBridgeTmp === true) return true;
+  const ts = parseCloudFileTimeMs(entry);
+  if (!Number.isFinite(ts) || ts < MIN_VALID_CLOUD_EPOCH_MS) return false;
+  if (!Number.isFinite(cutoffMs) || cutoffMs < MIN_VALID_CLOUD_EPOCH_MS) return false;
+  return ts < cutoffMs;
+}
+
+function isDuplicateRenamedStem(actualStem, expectedStem) {
+  if (actualStem.length < expectedStem.length) return false;
+  if (actualStem.slice(0, expectedStem.length).toLowerCase() !== expectedStem.toLowerCase()) {
+    return false;
+  }
+  const suffix = actualStem.slice(expectedStem.length);
+  if (!suffix) return true;
+  return /^(?:\s*[(（[]\d{1,4}[)）\]]|\s*[-_]\s*副本(?:\s*[(（]\d{1,4}[)）])?|_\d{1,14})$/i.test(suffix);
+}
+
+/**
+ * 校验转存后目标目录新增条目是否属于本次源分享顶层文件（兼容 (1) / - 副本 / _时间戳 重名后缀）：
+ * - 并发转存同一父目录时，严禁把兄弟任务刚落地的文件捞入本次 savedTopFids 导致误删或串链；
+ * - expectedSourceNames 为空时 Fail-Closed 返回 false。
+ */
+export function doesCloudEntryMatchSourceNames(entryName, expectedSourceNames = []) {
+  const actual = String(entryName || '').trim();
+  if (!actual || !Array.isArray(expectedSourceNames) || expectedSourceNames.length === 0) {
+    return false;
+  }
+  const actualLower = actual.toLowerCase();
+  for (const rawExpected of expectedSourceNames) {
+    const expected = String(rawExpected || '').trim();
+    if (!expected) continue;
+    if (actualLower === expected.toLowerCase()) return true;
+
+    const ext = path.extname(expected);
+    const extLower = ext.toLowerCase();
+    const stem = ext ? expected.slice(0, -ext.length) : expected;
+    if (!stem) continue;
+
+    if (extLower) {
+      if (!actualLower.endsWith(extLower)) continue;
+      const actualStem = actual.slice(0, actual.length - ext.length);
+      if (isDuplicateRenamedStem(actualStem, stem)) return true;
+    } else if (isDuplicateRenamedStem(actual, stem)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+/** 清洗并规范化迅雷右豹专属关键词目录名（去除斜杠与非法字符） */
+export function sanitizeXunleiKeywordDir(raw = '') {
+  return String(raw || '')
+    .replace(/^\/+|\/+$/g, '')
+    .replace(/[<>:"/\\|?*\x00-\x1f]/g, '')
+    .replace(/\.\.+/g, '')
+    .trim()
+    .slice(0, 48);
+}
+
+/**
+ * 构建对外发布建链区的云端目标路径：
+ * - 迅雷配置了右豹专属关键词目录时：/<4字右豹目录>/<slug_or_jobId>（确保顶层即命中右豹关键词目录计费）；
+ * - 其余全部网盘统一落入：/HeyangPan_Published/<YYYY-MM>/<slug_or_jobId>。
+ */
+export function buildPublishedCloudDir({
+  provider = '',
+  xunleiKeywordDir = '',
+  jobId = '',
+  slug = '',
+  now = new Date(),
+} = {}) {
+  const pid = String(provider || '').trim().toLowerCase();
+  const rawLeaf = String(slug || jobId || '').trim() || `pub_${Date.now().toString(36)}`;
+  const safeLeaf = truncateNameByUtf8Bytes(rawLeaf, 96, { preserveExt: false, fallback: 'pub_item' });
+  if (pid === 'xunlei') {
+    const kwDir = sanitizeXunleiKeywordDir(xunleiKeywordDir);
+    if (kwDir) {
+      return `/${kwDir}/${safeLeaf}`;
+    }
+  }
+  const d = now instanceof Date && Number.isFinite(now.getTime()) ? now : new Date();
+  const ym = `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}`;
+  return `/${PUBLISHED_CLOUD_ROOT}/${ym}/${safeLeaf}`;
+}
+
+/** 构建跨盘源端一次性临时过桥区路径：/HeyangPan_Bridge_Tmp/<jobId> */
+export function buildBridgeTmpCloudDir(jobId = '') {
+  const rawLeaf = String(jobId || '').trim() || `bridge_${Date.now().toString(36)}`;
+  const safeLeaf = truncateNameByUtf8Bytes(rawLeaf, 96, { preserveExt: false, fallback: 'bridge_job' });
+  return `/${BRIDGE_TMP_CLOUD_ROOT}/${safeLeaf}`;
+}
+
+/** 判断远程路径是否属于受保护的对外发布区（严禁临时空间巡检扫描或删除） */
+export function isPublishedCloudPath(remotePath = '', { xunleiKeywordDirs = [] } = {}) {
+  const norm = String(remotePath || '').trim().replace(/\\/g, '/');
+  if (!norm || norm === '/') return true;
+  const segments = norm.split('/').filter(Boolean);
+  if (segments.length === 0) return true;
+  const topLower = segments[0].toLowerCase();
+  if (
+    topLower === PUBLISHED_CLOUD_ROOT.toLowerCase() ||
+    topLower === 'heyangpan_archive' ||
+    topLower === 'heyangpan_bridge'
+  ) {
+    return true;
+  }
+  for (const kw of xunleiKeywordDirs || []) {
+    const clean = sanitizeXunleiKeywordDir(kw).toLowerCase();
+    if (clean && topLower === clean) return true;
+  }
+  return false;
 }
 
 /** 对字符串中的潜在凭据片段做脱敏，严禁明文泄漏 */

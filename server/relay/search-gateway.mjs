@@ -2089,6 +2089,12 @@ export function parsePanRelayRecord(item) {
       subSource: item.subSource || item.source || '',
       channelName: item.channelName || item.channel || '',
       tags: item.tags,
+      subItems: Array.isArray(item.subItems) ? item.subItems : Array.isArray(item.sub_items) ? item.sub_items : [],
+      subItemsCount: Number(item.subItemsCount ?? item.collectionCount ?? (Array.isArray(item.subItems) ? item.subItems.length : 0)),
+      fileCount: Number(item.fileCount ?? item.file_count ?? 0),
+      isCollectionMatch: Boolean(item.isCollectionMatch),
+      matchedSubItem: String(item.matchedSubItem || ''),
+      collectionTitle: String(item.collectionTitle || ''),
     };
   }
   return null;
@@ -2121,6 +2127,10 @@ export function inferResourceCategory(title = '', hint = '') {
   for (const r of CATEGORY_RULES) {
     if (r.re.test(text)) return r.id;
   }
+  // 兼容 heyang-pan-hub (so.heyangai.com) 的三大垂直分区编码
+  if (explicit === 'biz_media') return 'courseware';
+  if (explicit === 'novel_comic') return 'document';
+  if (explicit === 'ai_office') return 'document';
   return 'other';
 }
 
@@ -2204,6 +2214,12 @@ function normalizeSearchHit(rawInput, { sourceId, sourceName } = {}) {
     subSource,
     channelName,
     tags: Array.isArray(raw.tags) ? raw.tags.map((t) => stripHtmlTags(String(t))).filter(Boolean) : [],
+    ...(Array.isArray(raw.subItems) && raw.subItems.length > 0 ? { subItems: raw.subItems.slice(0, 200) } : {}),
+    ...(Number(raw.subItemsCount || 0) > 0 ? { subItemsCount: Number(raw.subItemsCount) } : {}),
+    ...(Number(raw.fileCount || 0) > 0 ? { fileCount: Number(raw.fileCount) } : {}),
+    ...(raw.isCollectionMatch ? { isCollectionMatch: true } : {}),
+    ...(raw.matchedSubItem ? { matchedSubItem: stripHtmlTags(raw.matchedSubItem).slice(0, 160) } : {}),
+    ...(raw.collectionTitle ? { collectionTitle: stripHtmlTags(raw.collectionTitle).slice(0, 180) } : {}),
     checkStatus: 'unchecked',
     alive: null,
     _complianceKeywords: keywords,
@@ -2748,37 +2764,103 @@ export class SearchGateway {
     return headers;
   }
 
-  _extractHitsFromJsonPayload(payload, row) {
+  _extractHitsFromJsonPayload(payload, row, fallbackKeyword = '') {
     if (!payload) return null;
     const out = [];
+    const seenKeys = new Set();
+    const pushHit = (hit) => {
+      if (!hit || !hit.shareUrl) return;
+      const k = buildDedupKey(hit.shareUrl);
+      if (seenKeys.has(k)) return;
+      seenKeys.add(k);
+      out.push(hit);
+    };
+
+    // 1. 优先支持 heyang-pan-hub (so.heyangai.com) 的分组多盘 items[{ title, subItems, sizeBytes, links: [...] }] 结构
+    const groupedItems = payload?.data?.items || payload?.items;
+    let sawStructuredContainer = false;
+    if (Array.isArray(groupedItems)) {
+      sawStructuredContainer = true;
+      for (const item of groupedItems) {
+        if (!item || typeof item !== 'object') continue;
+        if (Array.isArray(item.links) && item.links.length > 0) {
+          for (const lk of item.links) {
+            if (!lk || lk.status === 'dead') continue;
+            const linkUrl = lk.shareUrl || lk.share_url || lk.url || '';
+            if (!linkUrl) continue;
+            const hit = normalizeSearchHit(
+              {
+                title: item.title || item.name || fallbackKeyword,
+                shareUrl: linkUrl,
+                passcode: lk.passcode || lk.pwd || lk.password || '',
+                provider: lk.provider || '',
+                category: item.category || '',
+                summary: item.summary || item.description || '',
+                sizeBytes: Number(item.sizeBytes || item.size_bytes || 0),
+                sizeText: item.sizeText || item.size_text || '',
+                fileCount: Number(item.fileCount || item.file_count || 0),
+                tags: Array.isArray(item.tags) ? item.tags : [],
+                subItems: Array.isArray(item.subItems) ? item.subItems : [],
+                subItemsCount: Number(item.subItemsCount ?? item.collectionCount ?? 0),
+                isCollectionMatch: Boolean(item.isCollectionMatch),
+                matchedSubItem: item.matchedSubItem || '',
+                collectionTitle: item.collectionTitle || '',
+                updatedAt: item.updatedAt || item.createdAt || '',
+                subSource: item.source || 'heyang_pan_hub',
+              },
+              { sourceId: row.id, sourceName: row.name }
+            );
+            if (hit) {
+              if (item.id) hit.hubResourceId = String(item.id);
+              pushHit(hit);
+            }
+          }
+        } else {
+          const hit = normalizeSearchHit(item, { sourceId: row.id, sourceName: row.name });
+          pushHit(hit);
+        }
+      }
+    }
+
+    // 2. 兼容 PanSou / heyang-pan-hub 的 merged_by_type 分网盘字典（完整保留 sizeBytes/subItems/isCollectionMatch 等全部字段）
     const merged = payload?.data?.merged_by_type || payload?.merged_by_type;
     if (merged && typeof merged === 'object') {
+      sawStructuredContainer = true;
       for (const [cloudType, entries] of Object.entries(merged)) {
         if (!Array.isArray(entries)) continue;
         for (const item of entries) {
-          const hit = normalizeSearchHit(
-            Array.isArray(item) ? item : { ...item, provider: item?.provider || cloudType },
-            { sourceId: row.id, sourceName: row.name }
-          );
-          if (hit) out.push(hit);
+          const normalizedRaw = Array.isArray(item)
+            ? item
+            : {
+                ...item,
+                title: item?.title || item?.note || item?.name || fallbackKeyword,
+                shareUrl: item?.url || item?.shareUrl || item?.share_url || '',
+                passcode: item?.password || item?.passcode || item?.pwd || '',
+                provider: item?.provider || cloudType,
+                updatedAt: item?.datetime || item?.updatedAt || item?.updated_at || '',
+              };
+          const hit = normalizeSearchHit(normalizedRaw, { sourceId: row.id, sourceName: row.name });
+          pushHit(hit);
         }
       }
+    }
+
+    if (sawStructuredContainer) {
       return out;
     }
 
     const list =
       payload?.data?.results ||
       payload?.data?.list ||
-      payload?.data?.items ||
       payload?.results ||
-      payload?.items ||
       payload?.list ||
       (Array.isArray(payload?.data) ? payload.data : Array.isArray(payload) ? payload : null);
 
     if (!Array.isArray(list)) return null;
-    return list
-      .map((item) => normalizeSearchHit(item, { sourceId: row.id, sourceName: row.name }))
-      .filter(Boolean);
+    for (const item of list) {
+      pushHit(normalizeSearchHit(item, { sourceId: row.id, sourceName: row.name }));
+    }
+    return out;
   }
 
   _collectSsePayloadItems(payload, row, { hitsByKey, completeHits }) {
@@ -3103,38 +3185,26 @@ export class SearchGateway {
   async _queryPanSouJson(row, keyword) {
     const base = trimTrailingSlash(row.base_url);
     const headers = this._buildHeaders(row);
-    const url = /\/api\/search$/i.test(base) ? new URL(base) : new URL(`${base}/api/search`);
-    url.searchParams.set('kw', keyword);
-    const raw = await this.httpClient(url.toString(), { method: 'GET', headers, timeoutMs: Number(row.timeout_ms || 12000) });
-    const parsed = await readHttpResponse(raw);
-    if (!parsed.ok || !parsed.json) throw new Error(`PanSou 接口返回异常 HTTP ${parsed.status}`);
+    const timeoutMs = Number(row.timeout_ms || 12000);
+    const explicitApi = /\/api\/(?:v1\/)?search$/i.test(base);
+    const candidates = explicitApi ? [base] : [`${base}/api/search`, `${base}/api/v1/search`];
 
-    const out = [];
-    const merged = parsed.json?.data?.merged_by_type;
-    if (merged && typeof merged === 'object') {
-      for (const [cloudType, entries] of Object.entries(merged)) {
-        if (!Array.isArray(entries)) continue;
-        for (const item of entries) {
-          const hit = normalizeSearchHit(
-            {
-              title: item.note || item.title || item.name || keyword,
-              shareUrl: item.url || item.shareUrl,
-              passcode: item.password || item.pwd || '',
-              provider: cloudType,
-              updatedAt: item.datetime || '',
-            },
-            { sourceId: row.id, sourceName: row.name }
-          );
-          if (hit) out.push(hit);
-        }
+    let lastStatus = 0;
+    for (const ep of candidates) {
+      const url = new URL(ep);
+      url.searchParams.set('kw', keyword);
+      if (keyword) {
+        url.searchParams.set('q', keyword);
+        url.searchParams.set('keyword', keyword);
       }
-      return out;
+      const raw = await this.httpClient(url.toString(), { method: 'GET', headers, timeoutMs });
+      const parsed = await readHttpResponse(raw);
+      lastStatus = parsed.status;
+      if (!parsed.ok || !parsed.json) continue;
+      const extracted = this._extractHitsFromJsonPayload(parsed.json, row, keyword);
+      if (Array.isArray(extracted)) return extracted;
     }
-
-    const list = parsed.json?.data?.list || parsed.json?.results || parsed.json?.data || [];
-    return (Array.isArray(list) ? list : [])
-      .map((item) => normalizeSearchHit(item, { sourceId: row.id, sourceName: row.name }))
-      .filter(Boolean);
+    throw new Error(`PanSou / Hub JSON 接口返回异常 HTTP ${lastStatus}`);
   }
 
   async _queryCustomJson(row, keyword) {
@@ -4628,10 +4698,17 @@ export class SearchGateway {
     if (!row) return { ok: false, message: '搜索源不存在' };
     const started = Date.now();
     const mapping = safeJsonParse(row.mapping_json, {});
+    const isChineseHub =
+      row.type === 'pansou_json' ||
+      Boolean(mapping?.officialDefault) ||
+      /so\.heyangai\.com/i.test(String(row.base_url || ''));
     const defaultProbeKw =
       row.type === 'custom_html'
         ? String(mapping?.sampleKeyword || '').trim() || 'Python'
-        : 'test';
+        : isChineseHub
+          ? String(mapping?.sampleKeyword || '').trim() || 'AI'
+          : 'test';
+    const hasExplicitKw = Boolean(String(keyword || '').trim());
     const probeKw = String(keyword || defaultProbeKw).trim() || defaultProbeKw;
 
     if (row.type === 'pan_relay') {
@@ -4682,7 +4759,14 @@ export class SearchGateway {
       }
     }
 
-    const res = await this._queryOneSource(row, probeKw, { limit: 6, maxListPages: 1, lazyDetail: false });
+    let res = await this._queryOneSource(row, probeKw, { limit: 12, maxListPages: 1, lazyDetail: false });
+    // P1-8：若中文聚合站未显式传测试词且默认词未命中，补探一次空词全目录列表，防止把站内正常中文目录误报为「命中 0 条」
+    if (res.ok && res.count === 0 && !hasExplicitKw && isChineseHub) {
+      const catalogProbe = await this._queryOneSource(row, '', { limit: 20, maxListPages: 1, lazyDetail: false });
+      if (catalogProbe.ok && catalogProbe.count > 0) {
+        res = catalogProbe;
+      }
+    }
     return {
       ok: res.ok,
       source: this._serializeSource(this.getSourceRow(id)),
@@ -4793,12 +4877,17 @@ export class SearchGateway {
     let sourceRows = this.db.db
       .prepare('SELECT * FROM search_sources WHERE enabled = 1 ORDER BY priority ASC, created_at ASC')
       .all();
-    if (Array.isArray(sourceIds) && sourceIds.length > 0) {
+    const explicitSourceFilter = Array.isArray(sourceIds) && sourceIds.length > 0;
+    if (explicitSourceFilter) {
       const allow = new Set(sourceIds);
       sourceRows = sourceRows.filter((r) => allow.has(r.id));
     }
 
-    const includePrivateLib = prioritizeLibrary !== false && this.library && typeof this.library.listItems === 'function';
+    const includePrivateLib =
+      prioritizeLibrary !== false &&
+      (!explicitSourceFilter || sourceIds.includes('private_library')) &&
+      this.library &&
+      typeof this.library.listItems === 'function';
     const totalSources = sourceRows.length + (includePrivateLib ? 1 : 0);
 
     // 实时进度状态聚合器（保证 percent 单调递增、foundCount 实时累计、与前端雷达面板 100% 字节级对齐）
@@ -4965,10 +5054,10 @@ export class SearchGateway {
       }
     }
 
+    // P1-8：仅将置顶私有库实际渲染出来的卡片主链接放入去重集，严禁将未展示的兄弟盘链接静默吞并，确保 so.heyangai.com 多盘链接完整展示！
     const privateUrlKeys = new Set();
     for (const ph of privateHits) {
       privateUrlKeys.add(buildDedupKey(ph.shareUrl));
-      for (const l of ph.allLinks || []) privateUrlKeys.add(buildDedupKey(l.shareUrl));
     }
 
     if (sourceRows.length === 0 && privateHits.length === 0) {

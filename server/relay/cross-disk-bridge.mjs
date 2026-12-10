@@ -23,6 +23,7 @@ import path from 'node:path';
 import { createId } from '../db/database.mjs';
 import {
   DEFAULT_BROWSER_UA,
+  PUBLISHED_CLOUD_ROOT,
   createRemoteChunkReader,
   delay,
   fetchWithManualRedirects,
@@ -1020,6 +1021,10 @@ export class CrossDiskBridgeEngine {
     attachBrandKit = undefined,
     brandKitAssetIds = null,
     brandKitPlacement = '',
+    attachGeiliTokenDir = undefined,
+    geiliTokenDirName = '',
+    enforceXunleiKeywordDir = true,
+    allowUnconfiguredXunleiKeyword = false,
     privateOnly = false,
     bridgeCacheMode = '',
     bridgeDiskThresholdGb = undefined,
@@ -1065,6 +1070,34 @@ export class CrossDiskBridgeEngine {
     const sameDiskTargets = allTargets.filter((p) => p === srcProvider);
     const crossDiskTargets = allTargets.filter((p) => p !== srcProvider);
     const safeJobId = String(jobId || createId('brg')).replace(/[^A-Za-z0-9_-]/g, '');
+
+    // P1-5：若目标网盘包含迅雷且开启强制右豹 4 字目录校验，前置一次性硬拦截防 0 计费
+    if (allTargets.includes('xunlei') && !privateOnly && typeof this.pool?.validateXunleiPublishPreflight === 'function') {
+      const xlPre = this.pool.validateXunleiPublishPreflight({
+        accountId: this._resolveEffectiveAccountId('xunlei', accountIdMap.xunlei),
+        provider: 'xunlei',
+        privateOnly,
+        createShare: true,
+        enforceKeywordDir: enforceXunleiKeywordDir !== false,
+        allowUnconfiguredXunleiKeyword,
+      });
+      if (!xlPre.ok) {
+        return {
+          ok: false,
+          partial: false,
+          code: xlPre.code || 'XUNLEI_KEYWORD_DIR_REQUIRED',
+          provider: 'xunlei',
+          xunleiKeywordDirVerified: false,
+          message: xlPre.message,
+          warnings: xlPre.warnings || [],
+          links: [],
+          trackResults: [],
+          targetResults: [],
+          perProvider: {},
+          errors: [{ provider: 'xunlei', code: xlPre.code, message: xlPre.message }],
+        };
+      }
+    }
 
     // 解析智能双模配置（支持单次覆盖参数，未传则读取 settings/preferences 表配置）
     const bridgeCfg = normalizeBridgeConfig({
@@ -1155,6 +1188,9 @@ export class CrossDiskBridgeEngine {
     let localDiskPeakBytes = 0;
     let googleBackupStatus = 'none';
     let googleBackupPath = '';
+    let trackALandedContext = null;
+    let reusedTrackASource = false;
+    let xunleiKeywordDirVerified = false;
     const cleanup = {
       localDir: '',
       localCleaned: true,
@@ -1201,11 +1237,34 @@ export class CrossDiskBridgeEngine {
         attachBrandKit,
         brandKitAssetIds,
         brandKitPlacement,
+        attachGeiliTokenDir,
+        geiliTokenDirName,
+        enforceXunleiKeywordDir,
+        allowUnconfiguredXunleiKeyword,
         privateOnly,
+        jobId: safeJobId,
       });
 
       if (relayRes.ok) {
         if (!resolvedTitle && relayRes.title) resolvedTitle = relayRes.title;
+        if (srcProvider === 'xunlei' && relayRes.xunleiKeywordDirVerified) {
+          xunleiKeywordDirVerified = true;
+        }
+        // P1-6：记录轨道 A 已落盘上下文，供轨道 B 直接零重复转存复用！
+        if (relayRes.accountId) {
+          trackALandedContext = {
+            accountId: relayRes.accountId,
+            savedDirId: relayRes.savedDirId || '',
+            savedDirPath: relayRes.savedDirPath || relayRes.remotePath || '',
+            savedFids: Array.isArray(relayRes.baseSavedFids)
+              ? relayRes.baseSavedFids
+              : Array.isArray(relayRes.savedFids)
+                ? relayRes.savedFids
+                : [],
+            savedPaths: Array.isArray(relayRes.savedPaths) ? relayRes.savedPaths : [],
+            brandKitUploadedFids: Array.isArray(relayRes.brandKitUploadedFids) ? relayRes.brandKitUploadedFids : [],
+          };
+        }
         if (Array.isArray(relayRes.brandKitAttached) && relayRes.brandKitAttached.length > 0) {
           brandKitAttached.push(...relayRes.brandKitAttached.map((a) => ({ ...a, provider: relayRes.provider, track: 'A_same_disk' })));
         }
@@ -1226,6 +1285,7 @@ export class CrossDiskBridgeEngine {
             provider: relayRes.provider,
             shareUrl: '',
             passcode: '',
+            clipboardToken: '',
             accountId: relayRes.accountId || '',
             status: 'saved_no_share',
             savedNoShare: true,
@@ -1245,8 +1305,10 @@ export class CrossDiskBridgeEngine {
             localDiskPeakBytes: 0,
             shareUrl: '',
             passcode: '',
+            clipboardToken: '',
             accountId: relayRes.accountId,
             remotePath: relayRes.remotePath || '',
+            xunleiKeywordDirVerified: Boolean(relayRes.xunleiKeywordDirVerified),
             code,
             message: msg,
             brandKitAttached: relayRes.brandKitAttached || [],
@@ -1269,7 +1331,9 @@ export class CrossDiskBridgeEngine {
             provider: relayRes.provider,
             shareUrl: relayRes.shareUrl,
             passcode: relayRes.passcode || '',
+            clipboardToken: relayRes.clipboardToken || '',
             accountId: relayRes.accountId || '',
+            remotePath: relayRes.remotePath || '',
             status: 'alive',
             alive: true,
           });
@@ -1281,6 +1345,9 @@ export class CrossDiskBridgeEngine {
             localDiskPeakBytes: 0,
             shareUrl: relayRes.shareUrl,
             passcode: relayRes.passcode || '',
+            clipboardToken: relayRes.clipboardToken || '',
+            remotePath: relayRes.remotePath || '',
+            xunleiKeywordDirVerified: Boolean(relayRes.xunleiKeywordDirVerified),
             accountId: relayRes.accountId,
             brandKitAttached: relayRes.brandKitAttached || [],
           });
@@ -1291,7 +1358,9 @@ export class CrossDiskBridgeEngine {
             progress: 100,
             shareUrl: relayRes.shareUrl,
             passcode: relayRes.passcode || '',
+            clipboardToken: relayRes.clipboardToken || '',
             accountId: relayRes.accountId || '',
+            remotePath: relayRes.remotePath || '',
             code: 'OK',
             message: '同盘秒转并建链成功',
           };
@@ -1338,9 +1407,15 @@ export class CrossDiskBridgeEngine {
         }
       } else {
         const srcPreferredId = this._resolveEffectiveAccountId(srcProvider, accountIdMap[srcProvider]);
+        const trackARow =
+          trackALandedContext?.accountId && typeof this.pool.getAccountRow === 'function'
+            ? this.pool.getAccountRow(trackALandedContext.accountId)
+            : null;
+        // P0-1 + P1-6：若轨道 A 已成功转存则直接复用轨道 A 账号；否则跨盘源端优先挑选 pool_role='bridge_only' 的过桥洗包专用号！
         const srcAccountRow =
-          this.pool.selectNextAccount(srcProvider, { preferredAccountId: srcPreferredId }) ||
-          (srcPreferredId ? this.pool.selectNextAccount(srcProvider, { preferredAccountId: '' }) : null);
+          trackARow ||
+          this.pool.selectNextAccount(srcProvider, { preferredAccountId: srcPreferredId, purpose: 'source_bridge' }) ||
+          (srcPreferredId ? this.pool.selectNextAccount(srcProvider, { preferredAccountId: '', purpose: 'source_bridge' }) : null);
         if (!srcAccountRow) {
           const msg = `跨盘桥接需要先在「号池节点」添加至少 1 个源网盘（${srcMeta.name}）账号以获取高速下载直链`;
           for (const t of crossDiskTargets) {
@@ -1361,107 +1436,151 @@ export class CrossDiskBridgeEngine {
           let tempDirRes = null;
           let transferRes = null;
 
+          this.pool?.registerActiveBridgeJob?.(safeJobId);
           try {
-            // B1. 在源盘创建临时目录 /HeyangPan_Bridge_Tmp/<jobId>/ 并转存源分享链（支持 selectedFids）
-            report({ progress: 18, stage: `bridge_source_transfer_${srcProvider}`, speedBps: 0 });
-            this._emitPulse({
-              type: 'bridge_source_transfer',
-              fromProvider: srcProvider,
-              toProvider: crossDiskTargets[0],
-              provider: srcProvider,
-              providers: [srcProvider, ...crossDiskTargets],
-              stage: 1,
-              speedBps: 0,
-              bytesPerSec: 0,
-              label: `跨盘拉取源盘临时区 · ${srcMeta.name}`,
-            });
+            let filesToBridge = [];
 
-            if (typeof srcClient.ensureDir === 'function') {
-              parentTempDirRes = await srcClient.ensureDir(
-                srcProvider === 'baidu' ? { dir: `/${BRIDGE_CLOUD_TEMP_ROOT}` } : { dirName: BRIDGE_CLOUD_TEMP_ROOT }
-              );
-              if (!parentTempDirRes.ok) {
-                throw Object.assign(new Error(parentTempDirRes.message || `创建源盘临时根目录 /${BRIDGE_CLOUD_TEMP_ROOT} 失败`), {
-                  code: parentTempDirRes.code || 'SOURCE_TEMP_DIR_FAILED',
-                });
-              }
-              tempDirRes = await srcClient.ensureDir(
+            // P1-6：优先直接复用轨道 A 已落盘结果，彻底消除同一源分享链在同盘+跨盘双轨中重复转存 2 次！
+            if (trackARow && trackALandedContext && typeof srcClient.listSavedFiles === 'function') {
+              const bkSet = new Set((trackALandedContext.brandKitUploadedFids || []).map(String));
+              const reuseListArg =
                 srcProvider === 'baidu'
-                  ? { dir: `/${cloudTempRelDir}` }
+                  ? {
+                      dir: trackALandedContext.savedDirPath || '/',
+                      savedPaths: trackALandedContext.savedPaths || [],
+                      savedFids: (trackALandedContext.savedFids || []).filter((id) => !bkSet.has(String(id))),
+                      cleanAds,
+                    }
                   : srcProvider === 'xunlei'
-                    ? { parentId: parentTempDirRes.id || parentTempDirRes.fid || '', dirName: safeJobId }
+                    ? {
+                        parentId: trackALandedContext.savedDirId || '',
+                        savedFids: (trackALandedContext.savedFids || []).filter((id) => !bkSet.has(String(id))),
+                        cleanAds,
+                      }
                     : srcProvider === 'aliyun' || srcProvider === 'caiyun'
                       ? {
-                          parentFileId: parentTempDirRes.file_id || parentTempDirRes.fid || (srcProvider === 'aliyun' ? 'root' : '/'),
-                          dirName: safeJobId,
+                          parentFileId: trackALandedContext.savedDirId || (srcProvider === 'aliyun' ? 'root' : '/'),
+                          savedFids: (trackALandedContext.savedFids || []).filter((id) => !bkSet.has(String(id))),
+                          cleanAds,
                         }
-                      : { pdirFid: parentTempDirRes.fid || '0', dirName: safeJobId }
-              );
-              if (!tempDirRes.ok) {
-                throw Object.assign(new Error(tempDirRes.message || `创建源盘临时目录 /${cloudTempRelDir} 失败`), {
-                  code: tempDirRes.code || 'SOURCE_TEMP_DIR_FAILED',
-                });
+                      : {
+                          pdirFid: trackALandedContext.savedDirId || '0',
+                          savedFids: (trackALandedContext.savedFids || []).filter((id) => !bkSet.has(String(id))),
+                          cleanAds,
+                        };
+              const reusedListed = await srcClient.listSavedFiles(reuseListArg).catch(() => null);
+              if (reusedListed?.ok && Array.isArray(reusedListed.files) && reusedListed.files.length > 0) {
+                filesToBridge = reusedListed.files.filter((f) => !bkSet.has(String(f.fid || f.fs_id || f.id || '')));
+                if (filesToBridge.length > 0) {
+                  reusedTrackASource = true;
+                  cleanup.sourceTempDir = trackALandedContext.savedDirPath || '';
+                  cleanup.sourceTempCleaned = true;
+                  totalSizeBytes = Number(reusedListed.totalBytes || filesToBridge.reduce((s, f) => s + Number(f.size || 0), 0));
+                }
               }
             }
 
-            const transferArg =
-              srcProvider === 'baidu'
-                ? { shareUrl: cleanUrl, passcode, toDir: tempDirRes?.dir || `/${cloudTempRelDir}`, selectedFids: normalizedSelectedFids }
-                : srcProvider === 'xunlei'
-                  ? { shareUrl: cleanUrl, passcode, toParentId: tempDirRes?.id || tempDirRes?.fid || '', cleanAds, selectedFids: normalizedSelectedFids }
-                  : srcProvider === 'aliyun' || srcProvider === 'caiyun'
-                    ? {
-                        shareUrl: cleanUrl,
-                        passcode,
-                        toParentFileId: tempDirRes?.file_id || tempDirRes?.fid || (srcProvider === 'aliyun' ? 'root' : '/'),
-                        cleanAds,
-                        selectedFids: normalizedSelectedFids,
-                      }
-                    : { shareUrl: cleanUrl, passcode, toPdirFid: tempDirRes?.fid || '0', cleanAds, selectedFids: normalizedSelectedFids };
-
-            transferRes = await srcClient.transferShareUrl(transferArg);
-            if (!transferRes.ok) {
-              throw Object.assign(new Error(transferRes.message || `${srcMeta.name} 源链转存至临时区失败`), {
-                code: transferRes.code || 'SOURCE_TRANSFER_FAILED',
+            // 仅当轨道 A 未执行（纯跨盘）或未复用成功时，才在源盘创建 /HeyangPan_Bridge_Tmp/<jobId>/ 执行一次性过桥转存
+            if (!reusedTrackASource) {
+              report({ progress: 18, stage: `bridge_source_transfer_${srcProvider}`, speedBps: 0 });
+              this._emitPulse({
+                type: 'bridge_source_transfer',
+                fromProvider: srcProvider,
+                toProvider: crossDiskTargets[0],
+                provider: srcProvider,
+                providers: [srcProvider, ...crossDiskTargets],
+                stage: 1,
+                speedBps: 0,
+                bytesPerSec: 0,
+                label: `跨盘拉取源盘临时区 · ${srcMeta.name}`,
               });
-            }
-            if (!resolvedTitle && transferRes.share_title) resolvedTitle = transferRes.share_title;
 
-            // B2. 递归列出源盘临时区全部文件（保留原始 relPath 相对子目录结构）
-            report({ progress: 26, stage: 'bridge_checking_quota', speedBps: 0 });
-            const listArg =
-              srcProvider === 'baidu'
-                ? {
-                    dir: tempDirRes?.dir || `/${cloudTempRelDir}`,
-                    savedPaths: transferRes.saved_paths || [],
-                    savedFids: transferRes.saved_fids || [],
-                    savedFidsInferred: Boolean(transferRes.saved_fids_inferred),
-                    cleanAds,
-                  }
-                : srcProvider === 'xunlei'
-                  ? { parentId: tempDirRes?.id || tempDirRes?.fid || '', savedFids: transferRes.saved_fids || [], cleanAds }
-                  : srcProvider === 'aliyun' || srcProvider === 'caiyun'
-                    ? {
-                        parentFileId: tempDirRes?.file_id || tempDirRes?.fid || (srcProvider === 'aliyun' ? 'root' : '/'),
-                        savedFids: transferRes.saved_fids || [],
-                        cleanAds,
-                      }
-                    : { pdirFid: tempDirRes?.fid || '0', savedFids: transferRes.saved_fids || [], cleanAds };
+              if (typeof srcClient.ensureDir === 'function') {
+                parentTempDirRes = await srcClient.ensureDir(
+                  srcProvider === 'baidu' ? { dir: `/${BRIDGE_CLOUD_TEMP_ROOT}` } : { dirName: BRIDGE_CLOUD_TEMP_ROOT }
+                );
+                if (!parentTempDirRes.ok) {
+                  throw Object.assign(new Error(parentTempDirRes.message || `创建源盘临时根目录 /${BRIDGE_CLOUD_TEMP_ROOT} 失败`), {
+                    code: parentTempDirRes.code || 'SOURCE_TEMP_DIR_FAILED',
+                  });
+                }
+                tempDirRes = await srcClient.ensureDir(
+                  srcProvider === 'baidu'
+                    ? { dir: `/${cloudTempRelDir}` }
+                    : srcProvider === 'xunlei'
+                      ? { parentId: parentTempDirRes.id || parentTempDirRes.fid || '', dirName: safeJobId }
+                      : srcProvider === 'aliyun' || srcProvider === 'caiyun'
+                        ? {
+                            parentFileId: parentTempDirRes.file_id || parentTempDirRes.fid || (srcProvider === 'aliyun' ? 'root' : '/'),
+                            dirName: safeJobId,
+                          }
+                        : { pdirFid: parentTempDirRes.fid || '0', dirName: safeJobId }
+                );
+                if (!tempDirRes.ok) {
+                  throw Object.assign(new Error(tempDirRes.message || `创建源盘临时目录 /${cloudTempRelDir} 失败`), {
+                    code: tempDirRes.code || 'SOURCE_TEMP_DIR_FAILED',
+                  });
+                }
+              }
 
-            const savedListRes = await srcClient.listSavedFiles(listArg);
-            if (!savedListRes.ok) {
-              throw Object.assign(new Error(savedListRes.message || '读取源盘临时区文件列表失败'), {
-                code: savedListRes.code || 'LIST_SAVED_FAILED',
-              });
-            }
-            const filesToBridge = Array.isArray(savedListRes.files) ? savedListRes.files : [];
-            if (filesToBridge.length === 0) {
-              throw Object.assign(new Error('源盘临时区未检测到可桥接的有效文件（可能全为广告文件或空目录）'), {
-                code: 'EMPTY_BRIDGE_FILES',
-              });
+              const transferArg =
+                srcProvider === 'baidu'
+                  ? { shareUrl: cleanUrl, passcode, toDir: tempDirRes?.dir || `/${cloudTempRelDir}`, cleanAds, selectedFids: normalizedSelectedFids }
+                  : srcProvider === 'xunlei'
+                    ? { shareUrl: cleanUrl, passcode, toParentId: tempDirRes?.id || tempDirRes?.fid || '', cleanAds, selectedFids: normalizedSelectedFids }
+                    : srcProvider === 'aliyun' || srcProvider === 'caiyun'
+                      ? {
+                          shareUrl: cleanUrl,
+                          passcode,
+                          toParentFileId: tempDirRes?.file_id || tempDirRes?.fid || (srcProvider === 'aliyun' ? 'root' : '/'),
+                          cleanAds,
+                          selectedFids: normalizedSelectedFids,
+                        }
+                      : { shareUrl: cleanUrl, passcode, toPdirFid: tempDirRes?.fid || '0', cleanAds, selectedFids: normalizedSelectedFids };
+
+              transferRes = await srcClient.transferShareUrl(transferArg);
+              if (!transferRes.ok) {
+                throw Object.assign(new Error(transferRes.message || `${srcMeta.name} 源链转存至临时区失败`), {
+                  code: transferRes.code || 'SOURCE_TRANSFER_FAILED',
+                });
+              }
+              if (!resolvedTitle && transferRes.share_title) resolvedTitle = transferRes.share_title;
+
+              report({ progress: 26, stage: 'bridge_checking_quota', speedBps: 0 });
+              const listArg =
+                srcProvider === 'baidu'
+                  ? {
+                      dir: tempDirRes?.dir || `/${cloudTempRelDir}`,
+                      savedPaths: transferRes.saved_paths || [],
+                      savedFids: transferRes.saved_fids || [],
+                      savedFidsInferred: Boolean(transferRes.saved_fids_inferred),
+                      cleanAds,
+                    }
+                  : srcProvider === 'xunlei'
+                    ? { parentId: tempDirRes?.id || tempDirRes?.fid || '', savedFids: transferRes.saved_fids || [], cleanAds }
+                    : srcProvider === 'aliyun' || srcProvider === 'caiyun'
+                      ? {
+                          parentFileId: tempDirRes?.file_id || tempDirRes?.fid || (srcProvider === 'aliyun' ? 'root' : '/'),
+                          savedFids: transferRes.saved_fids || [],
+                          cleanAds,
+                        }
+                      : { pdirFid: tempDirRes?.fid || '0', savedFids: transferRes.saved_fids || [], cleanAds };
+
+              const savedListRes = await srcClient.listSavedFiles(listArg);
+              if (!savedListRes.ok) {
+                throw Object.assign(new Error(savedListRes.message || '读取源盘临时区文件列表失败'), {
+                  code: savedListRes.code || 'LIST_SAVED_FAILED',
+                });
+              }
+              filesToBridge = Array.isArray(savedListRes.files) ? savedListRes.files : [];
+              if (filesToBridge.length === 0) {
+                throw Object.assign(new Error('源盘临时区未检测到可桥接的有效文件（可能全为广告文件或空目录）'), {
+                  code: 'EMPTY_BRIDGE_FILES',
+                });
+              }
+              totalSizeBytes = Number(savedListRes.totalBytes || filesToBridge.reduce((s, f) => s + Number(f.size || 0), 0));
             }
 
-            totalSizeBytes = Number(savedListRes.totalBytes || filesToBridge.reduce((s, f) => s + Number(f.size || 0), 0));
             totalFileCount = filesToBridge.length;
             const archiveBaseName = sanitizeFileName(resolvedTitle || `HeyangBridge_${safeJobId}`, safeJobId);
             const targetSpecs = crossDiskTargets.map((tp) => ({
@@ -1479,18 +1598,21 @@ export class CrossDiskBridgeEngine {
               totalSizeBytes,
               resolvedTitle,
               archiveBaseName,
+              jobId: safeJobId,
               useDedicatedRootDir: filesToBridge.length > 1,
               targetSpecs,
               createShareLinks: true,
               attachBrandKit,
               brandKitAssetIds,
               brandKitPlacement,
+              attachGeiliTokenDir,
+              geiliTokenDirName,
               privateOnly,
               bridgeCfg,
               effectiveTmpRoot,
               localJobDir,
               sourceIsOwned: false,
-              skipSourceTempCleanup: false,
+              skipSourceTempCleanup: reusedTrackASource,
               livePerProvider,
               aggregatedLinks,
               trackResults,
@@ -1509,6 +1631,7 @@ export class CrossDiskBridgeEngine {
             });
             if (pipeRes.googleBackupStatus) googleBackupStatus = pipeRes.googleBackupStatus;
             if (pipeRes.googleBackupPath) googleBackupPath = pipeRes.googleBackupPath;
+            if (pipeRes.xunleiKeywordDirVerified) xunleiKeywordDirVerified = true;
           } catch (err) {
             const code = err?.code || 'CROSS_DISK_BRIDGE_ERROR';
             const message = sanitizeDiagnosticMessage(err?.message || err || '跨盘桥接失败');
@@ -1528,16 +1651,21 @@ export class CrossDiskBridgeEngine {
               }
             }
           } finally {
-            // B6. 强制物理删除本次任务本地临时目录（绝不删除用户父目录）+ 自动清理源盘临时区（含变空的父目录 /HeyangPan_Bridge_Tmp）
+            // B6. 强制物理删除本次任务本地临时目录；若复用了轨道 A 发布区文件则严禁删除源盘，仅在创建过 /HeyangPan_Bridge_Tmp 时清理源盘过桥区
             report({ progress: 97, stage: 'bridge_cleaning_tmp', speedBps: 0 }, { force: true });
             cleanup.localCleaned = await removeDirForceWithRetry(localJobDir);
-            cleanup.sourceTempCleaned = await this._cleanupSourceCloudTemp(srcClient, srcProvider, {
-              parentTempDirRes,
-              tempDirRes,
-              savedFids: transferRes?.saved_fids || [],
-              savedPaths: transferRes?.saved_paths || [],
-              tempDirPath: `/${cloudTempRelDir}`,
-            });
+            if (reusedTrackASource) {
+              cleanup.sourceTempCleaned = true;
+            } else {
+              cleanup.sourceTempCleaned = await this._cleanupSourceCloudTemp(srcClient, srcProvider, {
+                parentTempDirRes,
+                tempDirRes,
+                savedFids: transferRes?.saved_fids || [],
+                savedPaths: transferRes?.saved_paths || [],
+                tempDirPath: `/${cloudTempRelDir}`,
+              });
+            }
+            this.pool?.unregisterActiveBridgeJob?.(safeJobId);
           }
         }
       }
@@ -1573,6 +1701,7 @@ export class CrossDiskBridgeEngine {
         preserveStructure: true,
         shareUrl: tr.shareUrl || '',
         passcode: tr.passcode || '',
+        clipboardToken: tr.clipboardToken || '',
         accountId: tr.accountId || '',
         coldBackup: Boolean(tr.coldBackup),
         remotePath: tr.remotePath || tr.remoteDir || '',
@@ -1616,6 +1745,8 @@ export class CrossDiskBridgeEngine {
     }
 
     const firstSuccessLink = aggregatedLinks[0] || null;
+    const quarkLink = aggregatedLinks.find((l) => l.provider === 'quark' && l.clipboardToken);
+    const xunleiLink = aggregatedLinks.find((l) => l.provider === 'xunlei' && l.clipboardToken);
     const summaryMsg = ok
       ? partial
         ? `部分目标同步成功：成功 ${succeededTracks.length}/${trackResults.length}（${errors.map((e) => `${getProviderMeta(e.provider)?.name || e.provider}：${e.message}`).join('；')}）`
@@ -1654,11 +1785,18 @@ export class CrossDiskBridgeEngine {
       crossDiskTargets,
       title: resolvedTitle || '跨盘同步资料',
       sizeBytes: totalSizeBytes,
+      totalBytes: totalSizeBytes,
+      below800MbWarning: Boolean(totalSizeBytes > 0 && totalSizeBytes < 800 * 1024 * 1024),
+      xunleiKeywordDirVerified,
+      quarkClipboardToken: String(quarkLink?.clipboardToken || ''),
+      xunleiClipboardToken: String(xunleiLink?.clipboardToken || ''),
+      reusedTrackASource,
       fileCount: totalFileCount,
       // 兼容单链消费方字段
       provider: firstSuccessLink?.provider || allTargets[0] || srcProvider,
       shareUrl: firstSuccessLink?.shareUrl || '',
       passcode: firstSuccessLink?.passcode || '',
+      clipboardToken: firstSuccessLink?.clipboardToken || '',
       accountId: firstSuccessLink?.accountId || '',
       // 聚合多盘链路与逐盘回执
       links: aggregatedLinks,
@@ -1689,6 +1827,7 @@ export class CrossDiskBridgeEngine {
     totalSizeBytes = 0,
     resolvedTitle = '',
     archiveBaseName = '',
+    jobId = '',
     useDedicatedRootDir = false,
     targetSpecs = [],
     excludeAccountIds = [],
@@ -1698,6 +1837,8 @@ export class CrossDiskBridgeEngine {
     attachBrandKit = undefined,
     brandKitAssetIds = null,
     brandKitPlacement = '',
+    attachGeiliTokenDir = undefined,
+    geiliTokenDirName = '',
     privateOnly = false,
     bridgeCfg,
     effectiveTmpRoot,
@@ -1755,6 +1896,7 @@ export class CrossDiskBridgeEngine {
           requiredBytes: totalSizeBytes,
           preferredAccountId,
           excludeIds: [...excludeSet],
+          purpose: createShareLinks && tp !== 'google_drive' ? 'publish_share' : 'any',
         });
         if (!cap.hasAccount) {
           const isSameBrandBlocked = sourceIsOwned && tp === srcProvider;
@@ -1793,10 +1935,11 @@ export class CrossDiskBridgeEngine {
         }
       }
 
+      const targetPurpose = createShareLinks && tp !== 'google_drive' ? 'publish_share' : 'any';
       const targetRow =
-        this.pool.selectNextAccount(tp, { preferredAccountId, excludeIds: [...excludeSet] }) ||
+        this.pool.selectNextAccount(tp, { preferredAccountId, excludeIds: [...excludeSet], purpose: targetPurpose }) ||
         (!spec.explicitAccountId && preferredAccountId
-          ? this.pool.selectNextAccount(tp, { preferredAccountId: '', excludeIds: [...excludeSet] })
+          ? this.pool.selectNextAccount(tp, { preferredAccountId: '', excludeIds: [...excludeSet], purpose: targetPurpose })
           : null);
       if (!targetRow || excludeSet.has(String(targetRow.id))) {
         const msg = `号池中暂无可用的 ${tMeta?.name || tp} 账号（请先在「号池节点」添加并探活就绪）`;
@@ -1833,6 +1976,11 @@ export class CrossDiskBridgeEngine {
             })
           : { shouldAttach: false, assets: [] };
 
+      const xunleiKeywordDir =
+        tp === 'xunlei' && createShareLinks && !effectivePrivateOnly && typeof this.pool?.resolveEffectiveXunleiKeywordDir === 'function'
+          ? this.pool.resolveEffectiveXunleiKeywordDir(targetRow)
+          : '';
+
       targetStates.push({
         provider: tp,
         resultKey,
@@ -1841,8 +1989,9 @@ export class CrossDiskBridgeEngine {
         client: targetClient,
         canZeroDisk,
         brandPlan,
+        xunleiKeywordDir,
         rootDirId: tp === 'aliyun' ? 'root' : tp === 'caiyun' ? '/' : tp === 'xunlei' ? '' : '0',
-        rootDirPath: tp === 'google_drive' ? 'HeyangPan_ColdBackup' : '/HeyangPan_Bridge',
+        rootDirPath: tp === 'google_drive' ? 'HeyangPan_ColdBackup' : `/${PUBLISHED_CLOUD_ROOT}`,
         shareRootDirId: '',
         shareRootDirFsId: '',
         shareRootDirPath: '',
@@ -2046,11 +2195,24 @@ export class CrossDiskBridgeEngine {
       .map((s) => sanitizeFileName(s, ''))
       .filter(Boolean);
 
-    // B3. 为每个目标盘准备基准目录（支持自定义目标目录；文件夹/多文件强制独立目录保留原结构）
+    const nowYm = `${new Date().getFullYear()}-${String(new Date().getMonth() + 1).padStart(2, '0')}`;
+    const fallbackJobSlug = sanitizeFileName(archiveBaseName || jobId || 'pub_item', 'pub_item');
+
+    // B3. 为每个目标盘准备基准目录（P0-2 + P1-5：对外发布统一落 /HeyangPan_Published/<YYYY-MM>/<slug>/，迅雷右豹号落 /<4字右豹目录>/<slug>/）
     const initTargetRoot = async (st) => {
-      const baseSegs = customBaseSegs.length > 0
-        ? customBaseSegs
-        : [st.provider === 'google_drive' ? 'HeyangPan_ColdBackup' : 'HeyangPan_Bridge'];
+      let baseSegs;
+      if (customBaseSegs.length > 0) {
+        baseSegs = customBaseSegs;
+      } else if (st.provider === 'google_drive') {
+        baseSegs = ['HeyangPan_ColdBackup'];
+      } else if (st.provider === 'xunlei' && st.xunleiKeywordDir) {
+        baseSegs = useDedicatedRootDir ? [st.xunleiKeywordDir] : [st.xunleiKeywordDir, fallbackJobSlug];
+      } else {
+        baseSegs = useDedicatedRootDir
+          ? [PUBLISHED_CLOUD_ROOT, nowYm]
+          : [PUBLISHED_CLOUD_ROOT, nowYm, fallbackJobSlug];
+      }
+
       let curDirId = st.rootDirId;
       let curDirPath = st.provider === 'google_drive' ? '' : '/';
       for (const seg of baseSegs) {
@@ -2273,6 +2435,8 @@ export class CrossDiskBridgeEngine {
 
       let targetAttached = [];
       let bkRes = null;
+      let geiliDirId = '';
+      let geiliDirFsId = '';
       if (this.brandKit && st.brandPlan?.shouldAttach) {
         bkRes = await this.brandKit.uploadPlanToRemoteDir({
           client: st.client,
@@ -2290,6 +2454,43 @@ export class CrossDiskBridgeEngine {
         if (targetAttached.length > 0) out.attached.push(...targetAttached);
         if (Array.isArray(bkRes.warnings) && bkRes.warnings.length > 0) {
           out.warnings.push(...bkRes.warnings);
+        }
+      }
+
+      // 利器 ④：给梨加速器右豹 PC 口令空目录一键夹带
+      if (
+        this.brandKit &&
+        createShareLinks &&
+        !privateOnly &&
+        tp !== 'google_drive' &&
+        typeof this.brandKit.ensureGeiliTokenDirInRemote === 'function'
+      ) {
+        const geiliRes = await this.brandKit.ensureGeiliTokenDirInRemote({
+          client: st.client,
+          provider: tp,
+          dirId: st.shareRootDirId || st.rootDirId,
+          dirPath: st.shareRootDirPath || st.rootDirPath,
+          override: attachGeiliTokenDir,
+          customDirName: geiliTokenDirName,
+          privateOnly,
+        });
+        if (geiliRes?.created && geiliRes.dirId) {
+          geiliDirId = String(geiliRes.dirId);
+          geiliDirFsId = geiliRes.fsId || geiliRes.dirId;
+          const geiliMeta = {
+            kind: 'geili_token_dir',
+            displayName: geiliRes.dirName,
+            fileName: geiliRes.dirName,
+            fid: geiliDirId,
+            remotePath: geiliRes.dirPath,
+            provider: tp,
+            track: 'B_cross_disk',
+            mode: 'remote_dir',
+          };
+          targetAttached.push(geiliMeta);
+          out.attached.push(geiliMeta);
+        } else if (geiliRes?.warning) {
+          out.warnings.push(geiliRes.warning);
         }
       }
 
@@ -2429,6 +2630,10 @@ export class CrossDiskBridgeEngine {
           shareFids = mainFids;
           shareFsIds = mainFsIds;
         }
+        if (geiliDirId) {
+          shareFids = [geiliDirId, ...shareFids];
+          shareFsIds = [geiliDirFsId || geiliDirId, ...shareFsIds];
+        }
       }
 
       let share = null;
@@ -2445,10 +2650,20 @@ export class CrossDiskBridgeEngine {
         });
         const resolvedShareUrl = String(shareRes?.share_url || shareRes?.shareUrl || shareRes?.url || '').trim();
         if (shareRes?.ok && resolvedShareUrl) {
-          share = { shareUrl: resolvedShareUrl, passcode: String(shareRes.passcode || cleanPwd || '') };
+          share = {
+            shareUrl: resolvedShareUrl,
+            passcode: String(shareRes.passcode || cleanPwd || ''),
+            clipboardToken: String(shareRes.clipboard_token || '').trim(),
+          };
         } else {
           const classified = classifySavedNoShareError(shareRes, st.meta?.name || tp);
           if (classified) {
+            if (classified.code === 'ALIYUN_SHARE_DAILY_LIMIT' && typeof this.pool?.tripCircuit === 'function') {
+              this.pool.tripCircuit(st.row.id, {
+                reason: classified.message || '阿里云盘触发每日公开分享建链上限，已自动冷却切换备用号',
+                cooldownMinutes: 360,
+              });
+            }
             savedNoShareReason = classified;
           } else {
             const msg = shareRes?.message || `${st.meta?.name || tp} 上传成功但未能创建公开分享链`;
@@ -2556,7 +2771,9 @@ export class CrossDiskBridgeEngine {
         provider: tp,
         shareUrl: share.shareUrl,
         passcode: share.passcode || '',
+        clipboardToken: share.clipboardToken || '',
         accountId: st.row.id || '',
+        remotePath: st.shareRootDirPath || st.rootDirPath || '',
         status: 'alive',
         alive: true,
       };
@@ -2572,9 +2789,12 @@ export class CrossDiskBridgeEngine {
         skippedExistingCount: st.skippedExistingCount || 0,
         shareUrl: share.shareUrl,
         passcode: share.passcode || '',
+        clipboardToken: share.clipboardToken || '',
+        xunleiKeywordDirVerified: tp === 'xunlei' ? Boolean(st.xunleiKeywordDir) : false,
         accountId: st.row.id,
         accountName: st.row.name || '',
         remoteDir: st.shareRootDirPath || st.rootDirPath,
+        remotePath: st.shareRootDirPath || st.rootDirPath,
         remotePaths: st.uploadedItems.map((it) => it.remotePath),
         brandKitAttached: targetAttached,
       };
@@ -3713,6 +3933,7 @@ export class CrossDiskBridgeEngine {
       if (fin.trackResult) trackResults.push(fin.trackResult);
     }
 
+    const xunleiKeywordDirVerified = finalizedList.some((f) => Boolean(f.trackResult?.xunleiKeywordDirVerified));
     return {
       targetStates,
       googleBackupStatus,
@@ -3721,6 +3942,7 @@ export class CrossDiskBridgeEngine {
       activeTransferMode,
       bridgeFallbackNotice,
       bridgeStrategy,
+      xunleiKeywordDirVerified,
       skipSourceTempCleanup: effectiveSkipSourceCleanup,
     };
   }
@@ -3875,6 +4097,10 @@ export class CrossDiskBridgeEngine {
     attachBrandKit = undefined,
     brandKitAssetIds = null,
     brandKitPlacement = '',
+    attachGeiliTokenDir = undefined,
+    geiliTokenDirName = '',
+    enforceXunleiKeywordDir = true,
+    allowUnconfiguredXunleiKeyword = false,
     privateOnly = false,
     bridgeCacheMode = '',
     bridgeDiskThresholdGb = undefined,
@@ -3977,6 +4203,40 @@ export class CrossDiskBridgeEngine {
     const wantShareLinks = createShareLinks !== false;
     const sourceIsOwned = true;
     const skipSourceTempCleanup = true;
+    let xunleiKeywordDirVerified = false;
+
+    if (
+      wantShareLinks &&
+      !privateOnly &&
+      targetProvidersList.includes('xunlei') &&
+      typeof this.pool?.validateXunleiPublishPreflight === 'function'
+    ) {
+      const xlSpec = targetSpecs.find((s) => s.provider === 'xunlei');
+      const xlPre = this.pool.validateXunleiPublishPreflight({
+        accountId: this._resolveEffectiveAccountId('xunlei', xlSpec?.preferredAccountId || xlSpec?.explicitAccountId || ''),
+        provider: 'xunlei',
+        privateOnly,
+        createShare: true,
+        enforceKeywordDir: enforceXunleiKeywordDir !== false,
+        allowUnconfiguredXunleiKeyword,
+      });
+      if (!xlPre.ok) {
+        return {
+          ok: false,
+          partial: false,
+          code: xlPre.code || 'XUNLEI_KEYWORD_DIR_REQUIRED',
+          provider: 'xunlei',
+          xunleiKeywordDirVerified: false,
+          message: xlPre.message,
+          warnings: xlPre.warnings || [],
+          links: [],
+          trackResults: [],
+          targetResults: [],
+          perProvider: {},
+          errors: [{ provider: 'xunlei', code: xlPre.code, message: xlPre.message }],
+        };
+      }
+    }
 
     const bridgeCfg = normalizeBridgeConfig({
       db: this.db,
@@ -4181,6 +4441,7 @@ export class CrossDiskBridgeEngine {
         totalSizeBytes,
         resolvedTitle,
         archiveBaseName,
+        jobId: safeJobId,
         useDedicatedRootDir,
         targetSpecs,
         excludeAccountIds: [cleanSourceAccountId],
@@ -4190,6 +4451,8 @@ export class CrossDiskBridgeEngine {
         attachBrandKit,
         brandKitAssetIds,
         brandKitPlacement,
+        attachGeiliTokenDir,
+        geiliTokenDirName,
         privateOnly,
         bridgeCfg,
         effectiveTmpRoot,
@@ -4214,6 +4477,7 @@ export class CrossDiskBridgeEngine {
       });
       if (pipeRes.googleBackupStatus) googleBackupStatus = pipeRes.googleBackupStatus;
       if (pipeRes.googleBackupPath) googleBackupPath = pipeRes.googleBackupPath;
+      if (pipeRes.xunleiKeywordDirVerified) xunleiKeywordDirVerified = true;
     } catch (err) {
       const code = err?.code || 'CROSS_DISK_BRIDGE_ERROR';
       const message = sanitizeDiagnosticMessage(err?.message || err || '自有网盘跨盘转存失败');
@@ -4272,10 +4536,14 @@ export class CrossDiskBridgeEngine {
           });
           const srcShareUrl = String(srcShareRes?.share_url || srcShareRes?.shareUrl || srcShareRes?.url || '').trim();
           if (srcShareRes?.ok && srcShareUrl) {
+            if (srcProvider === 'xunlei' && this.pool?.resolveEffectiveXunleiKeywordDir?.(srcAccountRow)) {
+              xunleiKeywordDirVerified = true;
+            }
             aggregatedLinks.unshift({
               provider: srcProvider,
               shareUrl: srcShareUrl,
               passcode: String(srcShareRes.passcode || cleanPwd || ''),
+              clipboardToken: String(srcShareRes.clipboard_token || '').trim(),
               accountId: cleanSourceAccountId,
               status: 'alive',
               alive: true,
@@ -4319,6 +4587,7 @@ export class CrossDiskBridgeEngine {
         preserveStructure: true,
         shareUrl: tr.shareUrl || '',
         passcode: tr.passcode || '',
+        clipboardToken: tr.clipboardToken || '',
         accountId: tr.accountId || liveSnap.accountId || '',
         accountName: tr.accountName || liveSnap.accountName || '',
         coldBackup: Boolean(tr.coldBackup),
@@ -4368,6 +4637,8 @@ export class CrossDiskBridgeEngine {
     }
 
     const firstSuccessLink = aggregatedLinks[0] || null;
+    const quarkLink = aggregatedLinks.find((l) => l.provider === 'quark' && l.clipboardToken);
+    const xunleiLink = aggregatedLinks.find((l) => l.provider === 'xunlei' && l.clipboardToken);
     const summaryMsg = ok
       ? partial
         ? `部分目标跨盘成功：成功 ${succeededTracks.length}/${trackResults.length}（${errors.map((e) => `${getProviderMeta(e.provider)?.name || e.provider}：${e.message}`).join('；')}）`
@@ -4424,6 +4695,12 @@ export class CrossDiskBridgeEngine {
       provider: firstSuccessLink?.provider || targetProvidersList[0] || srcProvider,
       shareUrl: firstSuccessLink?.shareUrl || '',
       passcode: firstSuccessLink?.passcode || '',
+      clipboardToken: String(
+        firstSuccessLink?.clipboardToken || quarkLink?.clipboardToken || xunleiLink?.clipboardToken || ''
+      ),
+      quarkClipboardToken: String(quarkLink?.clipboardToken || ''),
+      xunleiClipboardToken: String(xunleiLink?.clipboardToken || ''),
+      xunleiKeywordDirVerified: Boolean(xunleiKeywordDirVerified),
       accountId: firstSuccessLink?.accountId || '',
       links: aggregatedLinks,
       perProvider,

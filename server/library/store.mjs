@@ -21,8 +21,39 @@ import {
   parseShareUrlMultiDisk,
 } from '../cloud/link-checker.mjs';
 import { getProviderMeta } from '../cloud/registry.mjs';
-import { defaultHttpClient, readHttpResponse } from '../cloud/base.mjs';
+import {
+  PUBLISHED_CLOUD_ROOT,
+  buildPublishedCloudDir,
+  cleanResourceTitle,
+  defaultHttpClient,
+  readHttpResponse,
+  truncateNameByUtf8Bytes,
+} from '../cloud/base.mjs';
 import { inferResourceCategory } from '../relay/search-gateway.mjs';
+
+export const VIP_REVENUE_THRESHOLD_BYTES = 800 * 1024 * 1024; // 800 MiB（网盘 30%~35% 会员分成体积门槛）
+export const LARGE_COLLECTION_THRESHOLD_BYTES = 10 * 1024 * 1024 * 1024; // 10 GiB 高转化拉新大合集门槛
+
+/**
+ * P1-7 资料库标题归一化去重键生成：
+ * - 剥离引流噪音、尾部“夸克网盘下载链接/百度云盘分享”等平台尾巴、尾部自动短哈希（如 -9b8d1f61dd7a）；
+ * - 忽略书名号/括号/标点/空格与大小写差异，使同源重复标题稳定收敛至唯一键。
+ */
+export function normalizeLibraryTitleForDedupe(rawTitle = '') {
+  const raw = String(rawTitle || '').trim();
+  if (!raw) return '';
+  let s = cleanResourceTitle(raw);
+  if (s === '未命名资料包') s = raw;
+  s = s
+    .replace(
+      /(?:[\s\-_|【\[(（]*(?:夸克|百度|阿里|阿里云|迅雷|UC|移动|中国移动|123|天翼|蓝奏|115)?(?:网盘|云盘)?(?:免费|高清)?(?:下载|分享|获取|提取|转存)?(?:链接|地址|入口|合集链接)[\s\-_|】\])）]*)+$/gi,
+      ''
+    )
+    .replace(/(?:[-_][0-9a-f]{8,16})+$/gi, '')
+    .replace(/[《》〈〉【】\[\]()（）「」『』"'‘’“”、，。,.!！?？:：;；·\-_|/\\+\s]+/g, '')
+    .toLowerCase();
+  return s.length >= 2 ? s : raw.replace(/\s+/g, '').toLowerCase();
+}
 
 function normalizeStringArray(raw) {
   if (Array.isArray(raw)) return [...new Set(raw.map((s) => String(s || '').trim()).filter(Boolean))];
@@ -213,14 +244,23 @@ function parseSimpleCsv(csvText) {
 }
 
 export class LibraryStore {
-  constructor({ db, vault, pool, crossDiskBridge = null, httpClient = null, eventBus = null } = {}) {
+  constructor({ db, vault, pool, crossDiskBridge = null, pushTargets = null, httpClient = null, eventBus = null } = {}) {
     this.db = db;
     this.vault = vault;
     this.pool = pool;
     this.crossDiskBridge = crossDiskBridge;
+    this.pushTargets = pushTargets;
     this.httpClient = typeof httpClient === 'function' ? httpClient : defaultHttpClient;
     this.eventBus = eventBus;
     this._ensureCollectionSchema();
+  }
+
+  setPushTargets(pushTargets) {
+    this.pushTargets = pushTargets || null;
+  }
+
+  setPromoManager(promoManager) {
+    this.promoManager = promoManager || null;
   }
 
   /** 幂等迁移 library_items 大合集索引扩展列（兼容老库 0 破坏） */
@@ -251,6 +291,7 @@ export class LibraryStore {
       providerName: getProviderMeta(row.provider)?.name || row.provider,
       shareUrl: row.share_url || '',
       passcode: row.passcode || '',
+      clipboardToken: row.clipboard_token || '',
       accountId: row.account_id || '',
       status,
       savedNoShare,
@@ -283,7 +324,9 @@ export class LibraryStore {
       const links = linksByItem.get(row.id) || [];
       const deadCount = links.filter((l) => !l.savedNoShare && (l.status === 'dead' || l.isVoid)).length;
       const savedNoShareCount = links.filter((l) => l.savedNoShare || l.status === 'saved_no_share').length;
-      const aliveCount = links.filter((l) => l.status === 'alive' || l.status === 'needs_pwd' || l.alive === true).length;
+      const needsPwdCount = links.filter((l) => !l.savedNoShare && l.status === 'needs_pwd').length;
+      // P1-1：needs_pwd 未通过提取码核验前绝不计为 alive 存活绿灯
+      const aliveCount = links.filter((l) => l.status === 'alive' || l.alive === true).length;
       const healthyChannelCount = aliveCount + savedNoShareCount;
       const healthStatus =
         links.length === 0
@@ -294,7 +337,9 @@ export class LibraryStore {
               ? 'degraded'
               : deadCount > 0
                 ? 'dead'
-                : 'unchecked';
+                : needsPwdCount > 0
+                  ? 'needs_pwd'
+                  : 'unchecked';
 
       const meta = normalizeMetaObject(row.meta_json);
       const rawSubItems = safeJsonParse(row.sub_items_json, null);
@@ -304,6 +349,17 @@ export class LibraryStore {
       const sizeBytes = Math.max(0, Number(row.size_bytes || 0));
       const sizeText = sizeBytes > 0 ? formatShareBytesHuman(sizeBytes) : String(meta.sizeText || '').trim();
       const collectionCount = subItems.length;
+      const below800MbWarning = Boolean(sizeBytes > 0 && sizeBytes < VIP_REVENUE_THRESHOLD_BYTES);
+      const above800MbQualified = Boolean(sizeBytes >= VIP_REVENUE_THRESHOLD_BYTES);
+      const is10GbCollection = Boolean(sizeBytes >= LARGE_COLLECTION_THRESHOLD_BYTES);
+      const volumeTierHint =
+        sizeBytes <= 0
+          ? '体积待测活识别'
+          : is10GbCollection
+            ? '≥10GB 高转化拉新大合集（享 30%~35% 会员高分成）'
+            : above800MbQualified
+              ? '≥800MB 已达标 30%~35% 会员分成门槛'
+              : '低于 800MB：建议与同类资料拼包扩容至 >800MB 拉升 30%~35% 会员分成';
 
       return {
         id: row.id,
@@ -316,6 +372,10 @@ export class LibraryStore {
         localPath: row.local_path || '',
         sizeBytes,
         sizeText,
+        below800MbWarning,
+        above800MbQualified,
+        is10GbCollection,
+        volumeTierHint,
         fileCount: Number(row.file_count || 0),
         subItems,
         collectionCount,
@@ -330,6 +390,7 @@ export class LibraryStore {
         healthStatus,
         deadLinkCount: deadCount,
         aliveLinkCount: aliveCount,
+        needsPwdLinkCount: needsPwdCount,
         savedNoShareCount,
         providers: [...new Set(links.map((l) => l.provider))],
         createdAt: row.created_at,
@@ -474,6 +535,7 @@ export class LibraryStore {
     const parsedUrl = rawShareUrl ? parseShareUrlMultiDisk(rawShareUrl) : null;
     const provider = String(link.provider || (shareUrl ? detectNetdiskProvider(shareUrl) : '')).trim().toLowerCase();
     const passcode = String(link.passcode || link.pwd || link.password || link.extract_code || parsedUrl?.passcode || '').trim();
+    const clipboardToken = String(link.clipboardToken || link.clipboard_token || '').trim();
     if (!shareUrl && !(isSavedNoShare && provider)) return { id: null, added: false, updated: false };
 
     const remotePath = String(link.remotePath || link.remote_path || '').trim();
@@ -501,6 +563,13 @@ export class LibraryStore {
         let updated = false;
         const nextPasscode = !String(existing.passcode || '').trim() && passcode ? passcode : existing.passcode;
         if (nextPasscode !== existing.passcode) updated = true;
+        const nextClipToken =
+          clipboardToken && clipboardToken !== String(existing.clipboard_token || '')
+            ? clipboardToken
+            : String(existing.clipboard_token || '');
+        if (nextClipToken !== String(existing.clipboard_token || '')) updated = true;
+        const nextRemotePath = !String(existing.remote_path || '').trim() && remotePath ? remotePath : String(existing.remote_path || '');
+        if (nextRemotePath !== String(existing.remote_path || '')) updated = true;
         const canUpgradeStatus =
           (!existing.status || existing.status === 'unknown' || existing.status === 'unchecked') &&
           status &&
@@ -514,8 +583,10 @@ export class LibraryStore {
             : existing.alive;
         if (updated) {
           this.db.db
-            .prepare('UPDATE library_links SET passcode = ?, status = ?, alive = ?, updated_at = ? WHERE id = ?')
-            .run(nextPasscode, nextStatus, nextAlive, ts, existing.id);
+            .prepare(
+              'UPDATE library_links SET passcode = ?, clipboard_token = ?, remote_path = ?, status = ?, alive = ?, updated_at = ? WHERE id = ?'
+            )
+            .run(nextPasscode, nextClipToken, nextRemotePath, nextStatus, nextAlive, ts, existing.id);
         }
         return { id: existing.id, added: false, updated };
       }
@@ -535,8 +606,8 @@ export class LibraryStore {
     this.db.db
       .prepare(
         `INSERT INTO library_links (
-          id, item_id, provider, share_url, passcode, account_id, status, alive, is_void, last_reason, remote_path, created_at, updated_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+          id, item_id, provider, share_url, passcode, clipboard_token, account_id, status, alive, is_void, last_reason, remote_path, created_at, updated_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
       )
       .run(
         id,
@@ -544,6 +615,7 @@ export class LibraryStore {
         provider || 'unknown',
         shareUrl,
         passcode,
+        clipboardToken,
         String(link.accountId || link.account_id || '').trim(),
         isSavedNoShare ? 'saved_no_share' : status,
         isSavedNoShare ? null : (link.alive === undefined || link.alive === null ? null : link.alive ? 1 : 0),
@@ -592,6 +664,21 @@ export class LibraryStore {
       }
     }
     return index;
+  }
+
+  /** 按规范化标题在资料库中定位已有条目 ID（P1-7 根治重复入库产生多行重复标题） */
+  findItemIdByNormalizedTitle(rawTitle = '') {
+    const key = normalizeLibraryTitleForDedupe(rawTitle);
+    if (!key || key.length < 2) return null;
+    const rows = this.db.db
+      .prepare('SELECT id, title, size_bytes, is_demo, created_at FROM library_items ORDER BY is_demo ASC, size_bytes DESC, created_at ASC')
+      .all();
+    for (const r of rows) {
+      if (normalizeLibraryTitleForDedupe(r.title) === key) {
+        return r.id;
+      }
+    }
+    return null;
   }
 
   /** 按规范化 URL 或分享码在全库查找已存在条目 ID */
@@ -1118,6 +1205,9 @@ export class LibraryStore {
         }
         if (matchedItemId) break;
       }
+      if (!matchedItemId && title) {
+        matchedItemId = this.findItemIdByNormalizedTitle(title);
+      }
 
       if (matchedItemId) {
         const mergeRes = this.mergeIntoExistingItem(matchedItemId, {
@@ -1285,6 +1375,7 @@ export class LibraryStore {
     );
 
     let aliveCount = 0;
+    let needsPwdCount = 0;
     let deadCount = 0;
     let unknownCount = 0;
     let sourceDeletedCount = 0;
@@ -1298,7 +1389,24 @@ export class LibraryStore {
       const aliveVal = p.alive === null || p.alive === undefined ? null : p.alive ? 1 : 0;
       updateStmt.run(p.status, aliveVal, p.is_void ? 1 : 0, Number(p.http_status || 0), String(p.reason || ''), ts, ts, r.id);
 
-      if (p.status === 'alive' || p.status === 'needs_pwd') aliveCount++;
+      // 若测活顺带探测到了真实文件大小且主条目 size_bytes 仍为 0，自动回填修复 size_bytes=0
+      if (Number(p.sizeBytes || 0) > 0) {
+        try {
+          const itemRow = this.db.db.prepare('SELECT size_bytes, file_count, meta_json FROM library_items WHERE id = ?').get(r.item_id);
+          if (itemRow && Number(itemRow.size_bytes || 0) <= 0) {
+            const nextMeta = normalizeMetaObject(itemRow.meta_json);
+            nextMeta.sizeText = p.sizeText || formatShareBytesHuman(p.sizeBytes);
+            this.db.db
+              .prepare('UPDATE library_items SET size_bytes = ?, file_count = MAX(file_count, ?), meta_json = ?, updated_at = ? WHERE id = ?')
+              .run(Number(p.sizeBytes), Number(p.fileCount || 0), JSON.stringify(nextMeta), ts, r.item_id);
+          }
+        } catch {
+          // ignore size backfill failure
+        }
+      }
+
+      if (p.status === 'alive' || p.alive === true) aliveCount++;
+      else if (p.status === 'needs_pwd') needsPwdCount++;
       else if (p.status === 'dead') {
         deadCount++;
         if (p.sourceDeleted || p.reason === 'source_file_deleted_or_empty') sourceDeletedCount++;
@@ -1331,6 +1439,7 @@ export class LibraryStore {
       ok: true,
       checkedCount: rows.length,
       aliveCount,
+      needsPwdCount,
       deadCount,
       sourceDeletedCount,
       unknownCount,
@@ -1412,14 +1521,245 @@ export class LibraryStore {
   }
 
   /**
-   * 死链补链（真实测活 + 本地原件直传 / 同盘秒转 / 异构跨盘桥接恢复并落库）：
-   * 1. 若尚未测活且未显式指定 targetProviders，先真实测活本条目的全部链接并更新状态；
-   * 2. 存在本地源文件 → 优先通过号池直传并生成新分享链；
-   * 3. 存在同盘存活备用链 → 同盘号池秒转存换新链；
-   * 4. 存在异构网盘存活链且挂载跨盘桥接引擎 → 通过 CrossDiskBridgeEngine 流式跨盘桥接补链；
-   * 5. 均不可行时返回清晰缺失诊断，绝不伪造补链成功。
+   * 利器 ①：吞链同盘 0 流量秒级自愈辅助器
+   * 当仅公开分享链被平台审核吞掉（文件仍躺在我方号池云盘目录内）时：
+   * 1. 通过 remotePath 或 meta.sourceEntries 在原账号盘内定位真实存活文件；
+   * 2. 在 /HeyangPan_Published/<YYYY-MM>/（迅雷为 /<4字右豹目录>/）新建带微改名版号的干净目录，0 流量移动/复制或直接以盘内文件重建新公开链；
+   * 3. 全程 0 下载/0 上传流量，秒级复活！
    */
-  async healItem(id, { targetProviders = [], autoCheck = true } = {}) {
+  async _trySameDiskZeroTrafficSelfHeal(item, provider, deadForProvider = []) {
+    if (!this.pool) return null;
+    const candidateLinks = deadForProvider.filter((l) => l.lastReason !== 'source_file_deleted_or_empty');
+    const meta = item.meta || {};
+    let targetRow = null;
+    let remotePathHint = '';
+
+    for (const dl of candidateLinks) {
+      if (dl.accountId) {
+        const r = this.pool.getAccountRow?.(dl.accountId);
+        if (r && r.enabled && r.credential_enc && String(r.provider).toLowerCase() === provider) {
+          targetRow = r;
+          remotePathHint = String(dl.remotePath || '').trim();
+          break;
+        }
+      }
+      if (!remotePathHint && dl.remotePath) remotePathHint = String(dl.remotePath).trim();
+    }
+
+    if (!targetRow && meta.sourceAccountId) {
+      const r = this.pool.getAccountRow?.(String(meta.sourceAccountId));
+      if (r && r.enabled && r.credential_enc && String(r.provider).toLowerCase() === provider) {
+        targetRow = r;
+      }
+    }
+    if (!targetRow) {
+      targetRow = this.pool.selectNextAccount?.(provider, { purpose: 'publish_share', ignoreSpaceCheck: true }) || null;
+    }
+    if (!targetRow) return null;
+
+    const client = this.pool._createClientForRow?.(targetRow);
+    if (!client || typeof client.listDir !== 'function' || typeof client.createShareLink !== 'function') {
+      return null;
+    }
+
+    const listProviderDir = async (dirId, dirPath) => {
+      if (provider === 'baidu') return client.listDir({ dir: dirPath || '/', page: 1, num: 200 });
+      if (provider === 'xunlei') return client.listDir({ parentId: dirId || '', limit: 200 });
+      if (provider === 'aliyun' || provider === 'caiyun') {
+        return client.listDir({ parentFileId: dirId || (provider === 'aliyun' ? 'root' : '/'), limit: 200, pageSize: 200 });
+      }
+      return client.listDir({ pdirFid: dirId || '0', page: 1, size: 200 });
+    };
+
+    let foundEntries = [];
+    let resolvedOldDirPath = '';
+
+    if (remotePathHint) {
+      const normPath = `/${remotePathHint.replace(/\\/g, '/').replace(/^\/+|\/+$/g, '')}`;
+      if (provider === 'baidu') {
+        const listed = await listProviderDir('', normPath).catch(() => null);
+        if (listed?.ok && Array.isArray(listed.files) && listed.files.length > 0) {
+          foundEntries = listed.files;
+          resolvedOldDirPath = normPath;
+        } else {
+          // remotePath 本身可能是单文件完整路径，查其父目录定位该文件
+          const slashIdx = normPath.lastIndexOf('/');
+          const parentDir = slashIdx > 0 ? normPath.slice(0, slashIdx) : '/';
+          const baseName = normPath.slice(slashIdx + 1);
+          const parentListed = await listProviderDir('', parentDir).catch(() => null);
+          const exact = (parentListed?.files || []).find((f) => String(f.file_name || f.server_filename || '') === baseName);
+          if (exact) {
+            foundEntries = [exact];
+            resolvedOldDirPath = parentDir;
+          }
+        }
+      } else {
+        const segments = normPath.split('/').filter(Boolean);
+        let curId = provider === 'aliyun' ? 'root' : provider === 'caiyun' ? '/' : provider === 'xunlei' ? '' : '0';
+        let matchedEntry = null;
+        let okWalk = segments.length > 0;
+        for (let i = 0; i < segments.length; i += 1) {
+          const listed = await listProviderDir(curId, '').catch(() => null);
+          if (!listed?.ok || !Array.isArray(listed.files)) {
+            okWalk = false;
+            break;
+          }
+          const hit = listed.files.find((f) => String(f.file_name || f.name || '').trim() === segments[i]);
+          if (!hit) {
+            okWalk = false;
+            break;
+          }
+          matchedEntry = hit;
+          curId = String(hit.fid || hit.file_id || hit.id || '');
+        }
+        if (okWalk && matchedEntry) {
+          if (matchedEntry.dir) {
+            const sub = await listProviderDir(curId, '').catch(() => null);
+            if (sub?.ok && Array.isArray(sub.files) && sub.files.length > 0) {
+              foundEntries = sub.files;
+              resolvedOldDirPath = normPath;
+            }
+          } else {
+            foundEntries = [matchedEntry];
+            resolvedOldDirPath = normPath;
+          }
+        }
+      }
+    }
+
+    // 兜底检查 meta.sourceEntries 中记录的自有盘 fid
+    if (foundEntries.length === 0 && String(meta.sourceAccountId || '') === targetRow.id && Array.isArray(meta.sourceEntries) && meta.sourceEntries.length > 0) {
+      const fids = meta.sourceEntries
+        .map((e) => String(e?.fid ?? e?.fileId ?? e?.id ?? e?.fs_id ?? '').trim())
+        .filter(Boolean);
+      if (fids.length > 0) {
+        foundEntries = fids.map((fid, idx) => ({
+          fid,
+          fs_id: /^\d+$/.test(fid) ? Number(fid) : fid,
+          id: fid,
+          file_id: fid,
+          file_name: String(meta.sourceEntries[idx]?.name || item.title || `item_${idx + 1}`),
+          path: String(meta.sourceEntries[idx]?.path || ''),
+        }));
+      }
+    }
+
+    if (foundEntries.length === 0) return null;
+
+    // 新建干净发布目录 + 微改名标题防同特征秒吞，执行 0 流量同盘移入/复制重建公开链
+    const healTag = Date.now().toString(36).slice(-4);
+    const cleanTitle = cleanResourceTitle(item.title) || item.title;
+    const microRenamedTitle = `${truncateNameByUtf8Bytes(cleanTitle, 80, { preserveExt: false, fallback: '精选资料' })}_精选版_${healTag}`;
+    const effXlKwDir = provider === 'xunlei' ? (this.pool.resolveEffectiveXunleiKeywordDir?.(targetRow) || '') : '';
+    const freshPublishPath = buildPublishedCloudDir({
+      provider,
+      xunleiKeywordDir: effXlKwDir,
+      slug: microRenamedTitle,
+      jobId: `heal_${healTag}`,
+    });
+
+    let shareFids = foundEntries.map((f) => String(f.fid || f.file_id || f.id || f.fs_id || '')).filter(Boolean);
+    let shareFsIds = foundEntries.map((f) => f.fs_id ?? f.fid ?? f.file_id ?? f.id).filter((x) => x !== undefined && x !== null && x !== '');
+    let finalRemotePath = resolvedOldDirPath || remotePathHint || freshPublishPath;
+
+    if (typeof client.ensureDir === 'function') {
+      const freshDirRes = await client
+        .ensureDir(provider === 'baidu' ? { dir: freshPublishPath } : { dirName: freshPublishPath.replace(/^\/+|\/+$/g, '') })
+        .catch(() => null);
+      if (freshDirRes?.ok) {
+        const freshDirId = String(freshDirRes.fid || freshDirRes.file_id || freshDirRes.id || '').trim();
+        const freshDirPath = String(freshDirRes.dir || freshDirRes.path || freshPublishPath);
+        if (typeof client.copyFiles === 'function') {
+          const cp = await client
+            .copyFiles({
+              fids: shareFids,
+              fileIds: shareFids,
+              paths: foundEntries.map((f) => f.path).filter(Boolean),
+              targetDirId: freshDirId,
+              toPdirFid: freshDirId,
+              toParentId: freshDirId,
+              targetDirPath: freshDirPath,
+            })
+            .catch(() => null);
+          if (cp?.ok) {
+            finalRemotePath = freshDirPath;
+            if (Array.isArray(cp.copied_fids) && cp.copied_fids.length > 0) {
+              shareFids = cp.copied_fids.map(String);
+              shareFsIds = cp.copied_fids;
+            } else if (freshDirId && !['0', '/', 'root'].includes(freshDirId)) {
+              shareFids = [freshDirId];
+              shareFsIds = [freshDirRes.fs_id || freshDirId];
+            }
+          }
+        } else if (typeof client.moveFiles === 'function' && shareFids.length > 0) {
+          const mv = await client
+            .moveFiles({
+              fids: shareFids,
+              fileIds: shareFids,
+              paths: foundEntries.map((f) => f.path).filter(Boolean),
+              targetDirId: freshDirId,
+              toPdirFid: freshDirId,
+              toParentId: freshDirId,
+              targetDirPath: freshDirPath,
+            })
+            .catch(() => null);
+          if (mv?.ok) {
+            finalRemotePath = freshDirPath;
+            // 若单文件还支持微改名防哈希标题关联吞链，温和附加精选后缀（保持原扩展名不变！）
+            if (foundEntries.length === 1 && !foundEntries[0].dir && typeof client.renameFile === 'function') {
+              const origName = String(foundEntries[0].file_name || foundEntries[0].name || '').trim();
+              const dotIdx = origName.lastIndexOf('.');
+              const ext = dotIdx > 0 ? origName.slice(dotIdx) : '';
+              const stem = dotIdx > 0 ? origName.slice(0, dotIdx) : origName;
+              const nextFileName = `${truncateNameByUtf8Bytes(cleanResourceTitle(stem) || stem, 90, { preserveExt: false })}_${healTag}${ext}`;
+              await client
+                .renameFile({
+                  fid: shareFids[0],
+                  fileId: shareFids[0],
+                  path: `${freshDirPath}/${origName}`,
+                  fileName: nextFileName,
+                })
+                .catch(() => null);
+            }
+            if (freshDirId && !['0', '/', 'root'].includes(freshDirId) && foundEntries.length > 1) {
+              shareFids = [freshDirId];
+              shareFsIds = [freshDirRes.fs_id || freshDirId];
+            }
+          }
+        }
+      }
+    }
+
+    if (shareFids.length === 0) return null;
+    const shareRes = await client.createShareLink({
+      fids: shareFids,
+      fsIds: shareFsIds,
+      fileIds: shareFids,
+      title: microRenamedTitle,
+    });
+    const newUrl = String(shareRes?.share_url || shareRes?.shareUrl || '').trim();
+    if (!shareRes?.ok || !newUrl) return null;
+
+    return {
+      ok: true,
+      provider,
+      accountId: targetRow.id,
+      shareUrl: newUrl,
+      passcode: String(shareRes.passcode || ''),
+      clipboardToken: String(shareRes.clipboard_token || ''),
+      remotePath: finalRemotePath,
+    };
+  }
+
+  /**
+   * 死链补链（利器 ① 同盘 0 流量秒级自愈 + 本地原件直传 / 同盘秒转 / 异构跨盘桥接恢复 + 自动回推 so.heyangai.com）：
+   * 0. 文件仍在盘、仅分享链被吞 → 0 流量同盘新建干净目录微改名秒级重建公开链；
+   * 1. 存在本地源文件 → 通过号池直传并生成新分享链；
+   * 2. 存在同盘存活备用链 → 同盘号池秒转存换新链；
+   * 3. 存在异构网盘存活链且挂载跨盘桥接引擎 → 通过 CrossDiskBridgeEngine 流式跨盘桥接补链；
+   * 4. 自愈成功后若已启用 so.heyangai.com (heyang_pan_hub) 推送目标，自动回推更新聚合站链接！
+   */
+  async healItem(id, { targetProviders = [], autoCheck = true, autoPushHub = true } = {}) {
     let item = this.getItem(id);
     if (!item) return { ok: false, code: 'ITEM_NOT_FOUND', message: '资料不存在' };
 
@@ -1455,6 +1795,33 @@ export class LibraryStore {
     const failed = [];
 
     for (const provider of providersToHeal) {
+      // 方案 0（利器 ①）：吞链同盘 0 流量秒级自愈（文件仍在盘内，仅公开链被吞）
+      const deadForProv = deadLinks.filter((l) => l.provider === provider);
+      const selfHealed = await this._trySameDiskZeroTrafficSelfHeal(item, provider, deadForProv).catch(() => null);
+      if (selfHealed?.ok && selfHealed.shareUrl) {
+        this.db.db.prepare('DELETE FROM library_links WHERE item_id = ? AND provider = ? AND (status = ? OR is_void = 1)').run(item.id, provider, 'dead');
+        this.addLinkToItem(item.id, {
+          provider,
+          shareUrl: selfHealed.shareUrl,
+          passcode: selfHealed.passcode,
+          clipboardToken: selfHealed.clipboardToken,
+          accountId: selfHealed.accountId,
+          remotePath: selfHealed.remotePath,
+          status: 'alive',
+          alive: true,
+        });
+        healed.push({
+          provider,
+          via: 'same_disk_cloud_self_heal',
+          zeroTraffic: true,
+          shareUrl: selfHealed.shareUrl,
+          passcode: selfHealed.passcode,
+          clipboardToken: selfHealed.clipboardToken,
+          remotePath: selfHealed.remotePath,
+        });
+        continue;
+      }
+
       // 方案 1：本机源文件直传补链
       if (item.localPath && fs.existsSync(item.localPath)) {
         const up = await this.pool.uploadLocalFile({
@@ -1469,19 +1836,35 @@ export class LibraryStore {
             provider,
             shareUrl: up.share.shareUrl,
             passcode: up.share.passcode,
+            clipboardToken: up.share.clipboardToken || '',
             accountId: up.accountId,
+            remotePath: up.remotePath || '',
             status: 'alive',
             alive: true,
           });
-          healed.push({ provider, via: 'local_reupload', shareUrl: up.share.shareUrl, passcode: up.share.passcode });
+          healed.push({
+            provider,
+            via: 'local_reupload',
+            shareUrl: up.share.shareUrl,
+            passcode: up.share.passcode,
+            clipboardToken: up.share.clipboardToken || '',
+          });
           continue;
         }
         failed.push({ provider, reason: up.message || '本地直传补链失败' });
         continue;
       }
 
-      // 方案 2：同盘存活备用链秒转存换新链
-      const aliveSame = item.links.find((l) => l.provider === provider && (l.status === 'alive' || l.status === 'needs_pwd' || l.alive === true) && !l.isVoid);
+      // 方案 2：同盘存活备用链秒转存换新链（P1-1 + P2-5：仅使用真正已核验 alive 的存活链，或带有效提取码且未报 wrong_passcode 的备用链）
+      const isWrongPwdReason = (reason = '') =>
+        reason === 'wrong_passcode' || reason === 'passcode_incorrect';
+      const aliveSame = item.links.find(
+        (l) =>
+          l.provider === provider &&
+          !l.isVoid &&
+          !isWrongPwdReason(l.lastReason) &&
+          (l.status === 'alive' || l.alive === true || (l.status === 'needs_pwd' && Boolean(l.passcode)))
+      );
       if (aliveSame) {
         const rel = await this.pool.relayShareUrl({
           shareUrl: aliveSame.shareUrl,
@@ -1495,20 +1878,32 @@ export class LibraryStore {
             provider,
             shareUrl: rel.shareUrl,
             passcode: rel.passcode,
+            clipboardToken: rel.clipboardToken || '',
             accountId: rel.accountId,
+            remotePath: rel.remotePath || '',
             status: 'alive',
             alive: true,
           });
-          healed.push({ provider, via: 'same_disk_relay', shareUrl: rel.shareUrl, passcode: rel.passcode });
+          healed.push({
+            provider,
+            via: 'same_disk_relay',
+            shareUrl: rel.shareUrl,
+            passcode: rel.passcode,
+            clipboardToken: rel.clipboardToken || '',
+          });
           continue;
         }
         failed.push({ provider, reason: rel.message || '号池同盘转存补链失败' });
         continue;
       }
 
-      // 方案 3：跨盘流式桥接恢复（从其他存活网盘桥接到当前死链网盘）
+      // 方案 3：跨盘流式桥接恢复（从其他存活网盘桥接到当前死链网盘，排除 wrong_passcode 链接）
       const aliveOther = item.links.find(
-        (l) => l.provider !== provider && (l.status === 'alive' || l.status === 'needs_pwd' || l.alive === true) && !l.isVoid
+        (l) =>
+          l.provider !== provider &&
+          !l.isVoid &&
+          !isWrongPwdReason(l.lastReason) &&
+          (l.status === 'alive' || l.alive === true || (l.status === 'needs_pwd' && Boolean(l.passcode)))
       );
       if (aliveOther && this.crossDiskBridge) {
         const bridged = await this.crossDiskBridge.bridgeShareToTargets({
@@ -1526,7 +1921,9 @@ export class LibraryStore {
             provider,
             shareUrl: newLink.shareUrl,
             passcode: newLink.passcode || '',
+            clipboardToken: newLink.clipboardToken || '',
             accountId: newLink.accountId || '',
+            remotePath: newLink.remotePath || '',
             status: 'alive',
             alive: true,
           });
@@ -1536,19 +1933,36 @@ export class LibraryStore {
             fromProvider: aliveOther.provider,
             shareUrl: newLink.shareUrl,
             passcode: newLink.passcode || '',
+            clipboardToken: newLink.clipboardToken || '',
           });
           continue;
         }
         failed.push({ provider, reason: bridged.message || '跨盘桥接补链失败' });
       } else {
-        failed.push({ provider, reason: '缺少本地副本或其他存活网盘源链，请补充本地文件或先从冷备取回后重试' });
+        failed.push({ provider, reason: '缺少盘内原文件、本地副本或其他存活网盘源链，请补充本地文件或先从冷备取回后重试' });
       }
     }
 
+    let hubSyncResult = null;
     if (healed.length > 0) {
       this.db.db.prepare('UPDATE library_items SET updated_at = ? WHERE id = ?').run(nowIso(), item.id);
       if (this.eventBus) {
         this.eventBus.emit('library.update', { action: 'healed', itemId: item.id, healedCount: healed.length });
+      }
+      // 自愈后自动回推 so.heyangai.com 聚合搜盘站（若用户已配置并启用 heyang_pan_hub 推送目标）
+      if (autoPushHub !== false && this.pushTargets && typeof this.pushTargets.listTargets === 'function') {
+        try {
+          const hubTargets = this.pushTargets
+            .listTargets()
+            .filter((t) => t.enabled && (t.preset === 'heyang_pan_hub' || /so\.heyangai\.com/i.test(String(t.endpoint || ''))));
+          if (hubTargets.length > 0) {
+            hubSyncResult = await this.pushTargets.pushLibraryItem(item.id, {
+              targetIds: hubTargets.map((t) => t.id),
+            });
+          }
+        } catch (err) {
+          hubSyncResult = { ok: false, message: String(err?.message || err) };
+        }
       }
     }
 
@@ -1558,20 +1972,27 @@ export class LibraryStore {
       checkedCount: checkReport?.checkedCount || 0,
       healed,
       failed,
+      ...(hubSyncResult ? { hubSync: hubSyncResult } : {}),
       message:
         healed.length > 0
-          ? `已成功补链 ${healed.length} 条（${healed.map((h) => `${h.provider}:${h.via}`).join(', ')}）`
+          ? `已成功自愈补链 ${healed.length} 条（${healed.map((h) => `${h.provider}:${h.via}`).join(', ')}）${hubSyncResult?.ok ? ' · 已同步回推聚合站' : ''}`
           : failed.map((f) => `${f.provider}: ${f.reason}`).join('；') || '补链失败',
       item: this.getItem(item.id),
     };
   }
 
-  /** 一键生成高转化爆款多盘成品推广文案（支持小红书/QQ群/微信朋友圈/知乎/B站/贴吧/微博 7 平台差异化话术与结构化卖点） */
+  /**
+   * 一键生成高转化爆款多盘成品推广文案（支持 9 大平台 + 微信/通用排版）：
+   * - 优先委托 PromoAndAutoPostManager.renderPromo，确保小红书/B站/抖音/闲鱼 100% 零裸链与闲鱼版权/站外引流敏感词硬拦截；
+   * - 即使独立未挂载 promoManager 时，内置渲染分支亦同步执行零裸链引导与闲鱼合规硬拦截。
+   */
   generatePromoCopy({ itemIds = [], style = 'clean', platform = '', tone = '', footer = '', customPrompt = '' } = {}) {
     let items = this.listItems({ limit: 200 }).items;
     if (Array.isArray(itemIds) && itemIds.length > 0) {
       const allow = new Set(itemIds);
       items = items.filter((i) => allow.has(i.id));
+    } else {
+      items = items.slice(0, 5);
     }
 
     const rawPlat = String(platform || style || 'community').trim().toLowerCase();
@@ -1580,28 +2001,178 @@ export class LibraryStore {
         ? 'xiaohongshu'
         : rawPlat === 'qq' || rawPlat === 'qq_group' || rawPlat === 'community'
           ? 'qq_group'
-          : rawPlat === 'wechat' || rawPlat === 'moments' || rawPlat === 'wx'
-            ? 'wechat'
-            : rawPlat === 'zhihu'
-              ? 'zhihu'
-              : rawPlat === 'bilibili' || rawPlat === 'bili'
-                ? 'bilibili'
-                : rawPlat === 'tieba'
-                  ? 'tieba'
-                  : rawPlat === 'weibo'
-                    ? 'weibo'
-                    : 'clean';
+          : rawPlat === 'qq_channel' || rawPlat === 'channel'
+            ? 'qq_channel'
+            : rawPlat === 'wechat' || rawPlat === 'moments' || rawPlat === 'wx'
+              ? 'wechat'
+              : rawPlat === 'zhihu'
+                ? 'zhihu'
+                : rawPlat === 'bilibili' || rawPlat === 'bili'
+                  ? 'bilibili'
+                  : rawPlat === 'tieba'
+                    ? 'tieba'
+                    : rawPlat === 'weibo'
+                      ? 'weibo'
+                      : rawPlat === 'douyin' || rawPlat === 'dy' || rawPlat === 'tiktok'
+                        ? 'douyin'
+                        : rawPlat === 'xianyu' || rawPlat === 'xy' || rawPlat === 'goofish'
+                          ? 'xianyu'
+                          : 'clean';
 
     const PLATFORM_LABELS = {
       xiaohongshu: '小红书种草笔记',
       qq_group: 'QQ群 / 社群转化公告',
+      qq_channel: '腾讯频道结构化帖',
       wechat: '微信朋友圈 / 公众号排版',
       zhihu: '知乎深度推荐',
-      bilibili: 'B站简介 / 置顶评论',
+      bilibili: 'B站安全置顶 / CC字幕引导',
       tieba: '百度贴吧防吞楼版',
       weibo: '微博话题分发',
+      douyin: '抖音中文口令直达版',
+      xianyu: '闲鱼 0.01元两人小刀合规版',
       clean: '精致通用推广文案',
     };
+
+    const STUDIO_DELEGATE_PLATFORMS = new Set([
+      'xiaohongshu',
+      'bilibili',
+      'douyin',
+      'xianyu',
+      'qq_group',
+      'qq_channel',
+      'tieba',
+      'weibo',
+      'zhihu',
+    ]);
+
+    if (this.promoManager && typeof this.promoManager.renderPromo === 'function' && STUDIO_DELEGATE_PLATFORMS.has(normPlat)) {
+      const baseTpl = this.promoManager.listTemplates?.({ platform: normPlat })?.templates?.[0] || null;
+      const customNote = [String(customPrompt || '').trim(), String(footer || '').trim()].filter(Boolean).join('\n');
+      const customTemplate =
+        baseTpl && customNote
+          ? {
+              ...baseTpl,
+              footerText: normPlat === 'xianyu' ? `${customNote}\n${baseTpl.footerText || ''}`.trim() : customNote,
+            }
+          : null;
+      const delegated = this.promoManager.renderPromo({
+        platform: normPlat,
+        items,
+        ...(customTemplate ? { customTemplate } : {}),
+      });
+      if (!delegated?.ok) {
+        return {
+          ...delegated,
+          ok: false,
+          style: style || normPlat,
+          platform: normPlat,
+          platformName: delegated?.platformName || PLATFORM_LABELS[normPlat] || normPlat,
+          itemCount: items.length,
+          copyBlocks: [],
+          text: '',
+        };
+      }
+      const copyBlocks = items.map((item) => {
+        const single = this.promoManager.renderPromo({
+          platform: normPlat,
+          items: [item],
+          ...(customTemplate ? { customTemplate } : {}),
+        });
+        return {
+          itemId: item.id,
+          title: item.title,
+          platform: normPlat,
+          platformName: delegated.platformName || PLATFORM_LABELS[normPlat] || '推广文案',
+          tone: tone || '',
+          text: String(single?.text || delegated.text || '').trim(),
+        };
+      });
+      return {
+        ok: true,
+        style: style || normPlat,
+        platform: normPlat,
+        platformName: delegated.platformName || PLATFORM_LABELS[normPlat] || '推广文案',
+        itemCount: items.length,
+        copyBlocks,
+        text: String(delegated.text || '').trim(),
+      };
+    }
+
+    // 独立直调兜底：即使未挂载 promoManager，对闲鱼执行同等版权+站外引流敏感词硬拦截，对小红书/B站/抖音/闲鱼保持 0 裸链
+    if (normPlat === 'xianyu') {
+      const complianceCfg = this.db?.getPreference?.('complianceFilter') || {};
+      const xianyuContactRe =
+        /(微信|威信|薇信|微信号|加微|加v|加V|\bv[*·•._\-~|/\\]*x\b|\bw[*·•._\-~|/\\]*x\b|v信|we[*·•._\-~|/\\]*chat|qq号?|\bq[*·•._\-~|/\\]*q\b|企鹅号?|扣扣|加q|加群|微信群|qq群|公众号|私信加|站外交易|转账发你)/gi;
+      const xianyuFilmRe =
+        /(电视剧|院线电影|微短剧|短剧全集|短剧合集|热门短剧|爽剧|全\d{2,3}集|第[一二三四五六七八九十\d]+季|未删减版|蓝光原盘|高清剧集|动漫全集|番剧全集|韩剧|美剧|日剧|泰剧|Netflix|爱奇艺独播|腾讯视频独播|优酷独播|芒果TV)/i;
+      const dramaBlacklist = Array.isArray(complianceCfg.microDramaBlacklist) && complianceCfg.microDramaBlacklist.length > 0
+        ? complianceCfg.microDramaBlacklist
+        : ['拦婚赴安', '顶级沦陷', '顶级差距'];
+      const xianyuCopyrightOn =
+        complianceCfg.blockXianyuCopyright !== undefined
+          ? Boolean(complianceCfg.blockXianyuCopyright)
+          : complianceCfg.xianyuCopyrightBlock !== undefined
+            ? Boolean(complianceCfg.xianyuCopyrightBlock)
+            : true;
+
+      for (const item of items) {
+        const rawCheck = `${item.title || ''} ${item.summary || ''} ${footer || ''} ${customPrompt || ''}`;
+        const deobf = rawCheck
+          .normalize('NFKC')
+          .replace(/[\u00ad\u034f\u061c\u180b-\u180e\u200b-\u200f\u202a-\u202e\u2060-\u206f\ufeff\ufe00-\ufe0f]/g, '')
+          .replace(/([\u4e00-\u9fff])[\s*·•._\-~|/\\+➕]+(?=[\u4e00-\u9fffA-Za-z])/g, '$1');
+        const compactDrama = deobf.replace(/[《》〈〉【】\[\]()（）"'‘’“”\s*·•._\-~|/\\+]+/g, '').toLowerCase();
+        if (complianceCfg.blockMicroDramaBlacklist !== false) {
+          const hitDrama = dramaBlacklist.find((d) => {
+            const tok = String(d || '').replace(/[《》\s·\-_]+/g, '').toLowerCase();
+            return tok && compactDrama.includes(tok);
+          });
+          if (hitDrama) {
+            return {
+              ok: false,
+              blocked: true,
+              code: 'XIANYU_COPYRIGHT_BLOCKED',
+              platform: 'xianyu',
+              platformName: PLATFORM_LABELS.xianyu,
+              blockedItemTitle: item.title,
+              blockedWords: [`《${hitDrama}》`],
+              message: `闲鱼版权/合规硬拦截：命中广电下架微短剧黑名单《${hitDrama}》！`,
+              copyBlocks: [],
+              text: '',
+            };
+          }
+        }
+        if (xianyuCopyrightOn && (String(item.category || '').toLowerCase() === 'video_series' || xianyuFilmRe.test(deobf))) {
+          return {
+            ok: false,
+            blocked: true,
+            code: 'XIANYU_COPYRIGHT_BLOCKED',
+            platform: 'xianyu',
+            platformName: PLATFORM_LABELS.xianyu,
+            blockedItemTitle: item.title,
+            blockedWords: ['影视/微短剧版权硬拦'],
+            message: '闲鱼版权/合规硬拦截：闲鱼严禁上架违规短剧或受版权保护的影视资源！',
+            copyBlocks: [],
+            text: '',
+          };
+        }
+        const contactHits = [...new Set((deobf.match(xianyuContactRe) || []).map((w) => w.trim()).filter(Boolean))];
+        if (contactHits.length > 0) {
+          return {
+            ok: false,
+            blocked: true,
+            code: 'XIANYU_SENSITIVE_WORD_BLOCKED',
+            platform: 'xianyu',
+            platformName: PLATFORM_LABELS.xianyu,
+            blockedItemTitle: item.title,
+            blockedWords: contactHits,
+            message: `闲鱼站外引流敏感词硬拦截：检测到违规词（${contactHits.join('、')}）！`,
+            copyBlocks: [],
+            text: '',
+          };
+        }
+      }
+    }
 
     const CATEGORY_META = {
       courseware: { label: '系统实战课件', hook: '别再东拼西凑找零散教程了！这套系统化整理好的全套干货直接省下你 90% 的踩坑时间', tags: ['学习干货', '效率提升', '实用教程'] },
@@ -1674,8 +2245,20 @@ export class LibraryStore {
           ? tagList.map((t) => `#${t}#`).join(' ')
           : tagList.map((t) => `#${t}`).join(' ');
 
+      const tokenLines = activeLinks
+        .map((l) => {
+          const pname = getProviderMeta(l.provider)?.name || l.provider;
+          const cleanTok = String(l.clipboardToken || '').replace(/https?:\/\/\S+/gi, '').trim();
+          return cleanTok ? `▸ ${pname}口令：${cleanTok}` : '';
+        })
+        .filter(Boolean);
+
       let bodyText = '';
       if (normPlat === 'xiaohongshu') {
+        const safeGuideLines =
+          tokenLines.length > 0
+            ? tokenLines
+            : [`▸ 已同步 ${providerNames.join(' / ') || '多网盘'}：请查看【置顶评论区】第一条，或按主页指引回复关键词「${String(item.title || '').slice(0, 8)}」领取口令`];
         bodyText = [
           `强烈建议先收藏！终于把《${item.title}》整套高清归档整理好了`,
           '',
@@ -1684,11 +2267,48 @@ export class LibraryStore {
           '【为什么强烈推荐这一版】',
           ...highlights.slice(0, 4).map((h, hi) => `${hi + 1}. ${h}`),
           '',
-          '【多网盘领取通道】',
-          ...linkLines,
+          '【口令 / 置顶评论领取方式】',
+          ...safeGuideLines,
           '',
-          '小贴士：建议先点转存到自己网盘再在线看或下载，防止后续和谐失效！需要其他合集欢迎评论区留言~',
+          '小贴士：复制中文口令打开网盘 App 自动弹窗转存，无需手敲网址！需要其他合集欢迎评论区留言~',
           hashtags,
+        ].join('\n');
+      } else if (normPlat === 'bilibili') {
+        const biliGuideLines =
+          tokenLines.length > 0
+            ? [...tokenLines, '▸ 亦可查看本视频【置顶评论】第一条或开启播放器右下角【CC 字幕】获取通道指引']
+            : [`▸ 已备好 ${providerNames.join(' / ') || '多网盘'} 高速备份：请查看本视频【置顶评论】第一条或开启【CC 字幕】获取完整口令`];
+        bodyText = [
+          `【本期配套/精选合集】${item.title}`,
+          catInfo.hook,
+          '',
+          ...highlights.slice(0, 3).map((h) => `✔ ${h}`),
+          '',
+          '【领取指引（防吞零裸链）】',
+          ...biliGuideLines,
+          '',
+          footer ? String(footer).replace(/https?:\/\/\S+/gi, '').trim() : '整理不易，觉得有帮助请一键三连支持持续更新！',
+          hashtags,
+        ].join('\n');
+      } else if (normPlat === 'douyin') {
+        const dyLines =
+          tokenLines.length > 0
+            ? tokenLines
+            : [`▸ 已整理至 ${providerNames.join(' / ') || '夸克 / 迅雷'}：请查看评论区置顶口令，复制后打开网盘 App 自动弹窗直达`];
+        bodyText = [
+          `【${item.title}】`,
+          catInfo.hook,
+          '',
+          ...dyLines,
+          '长按复制整段中文口令，打开夸克或迅雷 App 自动弹窗直达转存！',
+          hashtags,
+        ].join('\n');
+      } else if (normPlat === 'xianyu') {
+        bodyText = [
+          `【0.01元两人小刀秒发】${item.title} 全套整理版`,
+          '玩法说明：标价即实付，支持【0.01 元两人小刀】互助秒成团！拍下后系统在闲鱼聊天框 24 小时全自动秒发网盘学习包。',
+          ...highlights.slice(0, 3).map((h) => `· ${h}`),
+          '【免责声明】本店仅提供公开效率工具与个人学习资料整理检索服务，标价 0.01 元仅为人工收集整理耗时补贴，资料版权归原作者所有，严禁用于商业用途；拍下即默认知悉，闲鱼聊天框自动发货。',
         ].join('\n');
       } else if (normPlat === 'qq_group') {
         bodyText = [
@@ -1731,19 +2351,6 @@ export class LibraryStore {
           ...linkLines,
           '',
           footer ? String(footer).trim() : '以上内容均已核验目录完整性与链接存活状态，欢迎点赞收藏防迷路。',
-          hashtags,
-        ].join('\n');
-      } else if (normPlat === 'bilibili') {
-        bodyText = [
-          `【本期配套/精选合集】${item.title}`,
-          catInfo.hook,
-          '',
-          ...highlights.slice(0, 3).map((h) => `✔ ${h}`),
-          '',
-          '网盘直达通道（建议先一键转存）：',
-          ...linkLines,
-          '',
-          footer ? String(footer).trim() : '整理不易，觉得有帮助请一键三连支持持续更新！',
           hashtags,
         ].join('\n');
       } else if (normPlat === 'tieba') {

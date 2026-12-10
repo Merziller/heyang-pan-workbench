@@ -25,6 +25,7 @@ export const DEFAULT_PREFERENCES = Object.freeze({
   bridgeCacheMode: 'smart', // 'smart' | 'staged_disk' | 'zero_disk'
   bridgeDiskThresholdGb: 50, // 默认 50 GB（允许 0.5 ~ 2000 GB）
   bridgeTempDir: '', // 空表示使用 <dataDir>/tmp-bridge
+  xunleiKeywordDir: '', // 迅雷右豹 4 字专属关键词目录全局默认值（账号级可单独覆盖）
   hotFolder: {
     enabled: false,
     dir: '',
@@ -49,6 +50,9 @@ export const DEFAULT_PREFERENCES = Object.freeze({
     enabled: true,
     blockAdult: true,
     blockPiracy: true,
+    blockMicroDramaBlacklist: true,
+    blockXianyuCopyright: true,
+    microDramaBlacklist: ['拦婚赴安', '顶级沦陷', '顶级差距'],
     customKeywords: [],
   },
   agent: {
@@ -129,6 +133,8 @@ export const DEFAULT_PREFERENCES = Object.freeze({
     applyOnLocalIngest: true,
     skipGoogleColdBackup: true,
     replaceSamePrefix: false,
+    geiliTokenDirEnabled: false,
+    geiliTokenDirName: '',
   },
 });
 
@@ -202,6 +208,8 @@ export class PanDatabase {
         provider TEXT NOT NULL,
         name TEXT NOT NULL,
         role TEXT NOT NULL DEFAULT 'promo',
+        pool_role TEXT NOT NULL DEFAULT 'publish_share',
+        xunlei_keyword_dir TEXT NOT NULL DEFAULT '',
         tier INTEGER NOT NULL DEFAULT 1,
         weight INTEGER NOT NULL DEFAULT 10,
         current_weight INTEGER NOT NULL DEFAULT 0,
@@ -213,7 +221,7 @@ export class PanDatabase {
         quota_used_bytes INTEGER NOT NULL DEFAULT 0,
         quota_free_bytes INTEGER NOT NULL DEFAULT 0,
         min_free_bytes INTEGER NOT NULL DEFAULT 5368709120,
-        temp_dir TEXT NOT NULL DEFAULT '/HeyangPan_Temp',
+        temp_dir TEXT NOT NULL DEFAULT '/HeyangPan_Bridge_Tmp',
         temp_ttl_hours INTEGER NOT NULL DEFAULT 24,
         circuit_open_until TEXT DEFAULT NULL,
         fail_count INTEGER NOT NULL DEFAULT 0,
@@ -251,6 +259,7 @@ export class PanDatabase {
         provider TEXT NOT NULL,
         share_url TEXT NOT NULL,
         passcode TEXT NOT NULL DEFAULT '',
+        clipboard_token TEXT NOT NULL DEFAULT '',
         account_id TEXT NOT NULL DEFAULT '',
         status TEXT NOT NULL DEFAULT 'unknown',
         alive INTEGER DEFAULT NULL,
@@ -405,11 +414,26 @@ export class PanDatabase {
       CREATE INDEX IF NOT EXISTS idx_brand_kit_order ON brand_kit_assets(enabled, sort_order, created_at);
     `);
 
-    // 幂等列迁移：老库自动补齐 library_links.remote_path（用于记录已存盘待实名建链的云端目录路径）
+    // 幂等列迁移：老库自动补齐 remote_path / clipboard_token / pool_role / xunlei_keyword_dir
     try {
       const linkCols = this.db.prepare('PRAGMA table_info(library_links)').all();
       if (!linkCols.some((c) => c.name === 'remote_path')) {
         this.db.exec("ALTER TABLE library_links ADD COLUMN remote_path TEXT NOT NULL DEFAULT '';");
+      }
+      if (!linkCols.some((c) => c.name === 'clipboard_token')) {
+        this.db.exec("ALTER TABLE library_links ADD COLUMN clipboard_token TEXT NOT NULL DEFAULT '';");
+      }
+    } catch {
+      // ignore if already migrated
+    }
+
+    try {
+      const poolCols = this.db.prepare('PRAGMA table_info(pool_accounts)').all();
+      if (!poolCols.some((c) => c.name === 'pool_role')) {
+        this.db.exec("ALTER TABLE pool_accounts ADD COLUMN pool_role TEXT NOT NULL DEFAULT 'publish_share';");
+      }
+      if (!poolCols.some((c) => c.name === 'xunlei_keyword_dir')) {
+        this.db.exec("ALTER TABLE pool_accounts ADD COLUMN xunlei_keyword_dir TEXT NOT NULL DEFAULT '';");
       }
     } catch {
       // ignore if already migrated
@@ -461,7 +485,19 @@ export class PanDatabase {
     const rows = this.db.prepare('SELECT key, value_json FROM preferences').all();
     const result = structuredClone(DEFAULT_PREFERENCES);
     for (const row of rows) {
-      result[row.key] = safeJsonParse(row.value_json, result[row.key]);
+      const parsed = safeJsonParse(row.value_json, result[row.key]);
+      if (
+        parsed &&
+        typeof parsed === 'object' &&
+        !Array.isArray(parsed) &&
+        result[row.key] &&
+        typeof result[row.key] === 'object' &&
+        !Array.isArray(result[row.key])
+      ) {
+        result[row.key] = { ...result[row.key], ...parsed };
+      } else {
+        result[row.key] = parsed;
+      }
     }
     return result;
   }

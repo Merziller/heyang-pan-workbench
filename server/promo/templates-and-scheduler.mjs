@@ -14,6 +14,7 @@ import { buildCredentialHint } from '../cloud/vault.mjs';
 import { getProviderMeta } from '../cloud/registry.mjs';
 import { defaultHttpClient, delay, readHttpResponse, sanitizeDiagnosticMessage, trimTrailingSlash } from '../cloud/base.mjs';
 import { computeDingtalkSign, computeFeishuSign } from '../notify/notifier.mjs';
+import { evaluateXianyuCopyrightCompliance, stripComplianceObfuscation } from '../relay/compliance-filter.mjs';
 
 export const PROMO_PLATFORMS = Object.freeze([
   { id: 'qq_group', name: 'QQ 群' },
@@ -23,7 +24,49 @@ export const PROMO_PLATFORMS = Object.freeze([
   { id: 'qq_channel', name: '腾讯频道' },
   { id: 'bilibili', name: 'B站' },
   { id: 'xiaohongshu', name: '小红书' },
+  { id: 'douyin', name: '抖音' },
+  { id: 'xianyu', name: '闲鱼' },
 ]);
+
+/** 闲鱼站外引流高危敏感词硬拦截正则（结合 stripComplianceObfuscation 防零宽字符与中插标点变体绕过） */
+export const XIANYU_SENSITIVE_CONTACT_RE =
+  /(微信|威信|薇信|微信号|加微|加v|加V|\bv[*·•._\-~|/\\]*x\b|\bw[*·•._\-~|/\\]*x\b|v信|we[*·•._\-~|/\\]*chat|qq号?|\bq[*·•._\-~|/\\]*q\b|企鹅号?|扣扣|加q|加群|微信群|qq群|公众号|私信加|站外交易|转账发你)/gi;
+
+export const XIANYU_MANDATORY_DISCLAIMER =
+  '【免责声明】本店仅提供公开效率工具与个人学习资料整理检索服务，标价 0.01 元仅为人工收集整理耗时补贴，资料版权归原作者所有，严禁用于商业用途；拍下即默认知悉，闲鱼聊天框自动发货。';
+
+/** 校验闲鱼商品文案安全性（站外联系方式敏感词 + 影视/微短剧版权双重硬拦截） */
+export function validateXianyuPromoSafety({ item = null, textToCheck = '', complianceConfig = {} } = {}) {
+  if (item) {
+    const copyrightCheck = evaluateXianyuCopyrightCompliance(item, complianceConfig);
+    if (!copyrightCheck.allowed) {
+      return {
+        ok: false,
+        blocked: true,
+        code: 'XIANYU_COPYRIGHT_BLOCKED',
+        blockedWords: copyrightCheck.matchedRules.map((r) => r.label),
+        message: copyrightCheck.message,
+      };
+    }
+  }
+  const combinedRaw = `${item?.title || ''} ${item?.summary || ''} ${textToCheck || ''}`;
+  const { clean, deobfuscated } = stripComplianceObfuscation(combinedRaw);
+  const rawHits = [
+    ...(clean.match(XIANYU_SENSITIVE_CONTACT_RE) || []),
+    ...(deobfuscated.match(XIANYU_SENSITIVE_CONTACT_RE) || []),
+  ];
+  const hits = [...new Set(rawHits.map((w) => w.trim()).filter(Boolean))];
+  if (hits.length > 0) {
+    return {
+      ok: false,
+      blocked: true,
+      code: 'XIANYU_SENSITIVE_WORD_BLOCKED',
+      blockedWords: hits,
+      message: `闲鱼站外引流敏感词硬拦截：检测到违规词（${hits.join('、')}），发布将触发闲鱼风控禁言扣分！请先删除微信/QQ等站外引导词。`,
+    };
+  }
+  return { ok: true, blocked: false, code: 'OK', blockedWords: [], message: '' };
+}
 
 export const AUTOPOST_BOT_PLATFORMS = Object.freeze([
   { id: 'onebot_qq', name: 'OneBot v11 / NapCat QQ 群机器人' },
@@ -131,34 +174,68 @@ export const BUILTIN_PROMO_TEMPLATES = Object.freeze([
   {
     id: 'tpl_builtin_bilibili',
     platform: 'bilibili',
-    name: 'B站 · 视频简介与置顶评论版',
-    linkStyle: 'bullet',
+    name: 'B站 · 置顶评论与CC字幕合规引导版',
+    linkStyle: 'bili_safe_guide',
     hashtags: ['学习资料', '实用工具', '效率干货'],
-    footerText: '本期配套课件与工具已整理在上方网盘，一键三连支持持续更新！',
+    footerText: '本期配套课件与工具通道已置顶在评论区一楼及右上角 CC 字幕指引，一键三连防迷路！',
     blocks: [
       { id: 'title', label: '资源标题', enabled: true },
       { id: 'catalog', label: '资源目录信息', enabled: true },
-      { id: 'links', label: '多网盘链接区块', enabled: true },
-      { id: 'passcode_tip', label: '提取码核对提示', enabled: true },
+      { id: 'links', label: '置顶评论/CC字幕合规引导', enabled: true },
       { id: 'footer', label: '工作室引流尾注', enabled: true },
       { id: 'hashtags', label: '话题标签', enabled: true },
+      { id: 'passcode_tip', label: '提取码核对提示', enabled: false },
       { id: 'summary', label: '亮点简介', enabled: false },
     ],
   },
   {
     id: 'tpl_builtin_xiaohongshu',
     platform: 'xiaohongshu',
-    name: '小红书 · 清晰分点种草笔记版',
-    linkStyle: 'card',
+    name: '小红书 · 口令/评论区零裸链防限流版',
+    linkStyle: 'xhs_safe_guide',
     hashtags: ['学习干货', '职场办公', '效率神器', '宝藏资料'],
-    footerText: '已整理好全套高清目录，需要的小伙伴记得先收藏防迷路。',
+    footerText: '已整理好全套高清目录，需要的小伙伴先点赞收藏，按上方口令或置顶评论区领~',
     blocks: [
       { id: 'title', label: '资源标题', enabled: true },
       { id: 'summary', label: '亮点简介', enabled: true },
       { id: 'catalog', label: '资源目录信息', enabled: true },
-      { id: 'links', label: '多网盘链接区块', enabled: true },
+      { id: 'links', label: '口令/置顶评论安全引导', enabled: true },
       { id: 'footer', label: '工作室引流尾注', enabled: true },
       { id: 'hashtags', label: '话题标签', enabled: true },
+      { id: 'passcode_tip', label: '提取码核对提示', enabled: false },
+    ],
+  },
+  {
+    id: 'tpl_builtin_douyin',
+    platform: 'douyin',
+    name: '抖音 · 夸克/迅雷中文口令自动跳转版',
+    linkStyle: 'douyin_clipboard_token',
+    hashtags: ['效率神器', '实用工具', '干货分享', '宝藏资源'],
+    footerText: '长按复制整段中文口令，打开夸克或迅雷 App 自动弹窗直达转存，无需手敲网址！',
+    blocks: [
+      { id: 'title', label: '资源标题', enabled: true },
+      { id: 'summary', label: '亮点简介', enabled: true },
+      { id: 'catalog', label: '资源目录信息', enabled: true },
+      { id: 'links', label: '中文剪贴板口令直达区', enabled: true },
+      { id: 'footer', label: '口令使用引导', enabled: true },
+      { id: 'hashtags', label: '话题标签', enabled: true },
+      { id: 'passcode_tip', label: '提取码核对提示', enabled: false },
+    ],
+  },
+  {
+    id: 'tpl_builtin_xianyu',
+    platform: 'xianyu',
+    name: '闲鱼 · 0.01元两人小刀合规秒发版',
+    linkStyle: 'xianyu_knife',
+    hashtags: ['学习资料', '效率模板', '自动发货'],
+    footerText: XIANYU_MANDATORY_DISCLAIMER,
+    blocks: [
+      { id: 'title', label: '商品标题', enabled: true },
+      { id: 'summary', label: '资料卖点与两人小刀说明', enabled: true },
+      { id: 'catalog', label: '目录规格清单', enabled: true },
+      { id: 'links', label: '0.01元小刀与自动发货说明', enabled: true },
+      { id: 'footer', label: '合规免责声明', enabled: true },
+      { id: 'hashtags', label: '搜索标签', enabled: false },
       { id: 'passcode_tip', label: '提取码核对提示', enabled: false },
     ],
   },
@@ -224,6 +301,35 @@ export class PromoAndAutoPostManager {
         ts,
         ts
       );
+    }
+
+    // 幂等升级老库中未手动改名过的旧版小红书/B站违规模板（移除正文直塞网盘裸链旧样式）
+    try {
+      if (this.db.getPreference('promoSafeTemplatesV2Migrated') !== true) {
+        const xhsBuiltin = BUILTIN_PROMO_TEMPLATES.find((t) => t.id === 'tpl_builtin_xiaohongshu');
+        const biliBuiltin = BUILTIN_PROMO_TEMPLATES.find((t) => t.id === 'tpl_builtin_bilibili');
+        if (xhsBuiltin) {
+          this.db.db
+            .prepare(
+              `UPDATE promo_templates
+               SET name = ?, blocks_json = ?, footer_text = ?, link_style = ?, updated_at = ?
+               WHERE id = 'tpl_builtin_xiaohongshu' AND is_builtin = 1 AND link_style = 'card'`
+            )
+            .run(xhsBuiltin.name, JSON.stringify(xhsBuiltin.blocks), xhsBuiltin.footerText, xhsBuiltin.linkStyle, ts);
+        }
+        if (biliBuiltin) {
+          this.db.db
+            .prepare(
+              `UPDATE promo_templates
+               SET name = ?, blocks_json = ?, footer_text = ?, link_style = ?, updated_at = ?
+               WHERE id = 'tpl_builtin_bilibili' AND is_builtin = 1 AND link_style = 'bullet'`
+            )
+            .run(biliBuiltin.name, JSON.stringify(biliBuiltin.blocks), biliBuiltin.footerText, biliBuiltin.linkStyle, ts);
+        }
+        this.db.setPreference('promoSafeTemplatesV2Migrated', true);
+      }
+    } catch {
+      // ignore on read-only db
     }
   }
 
@@ -347,6 +453,31 @@ export class PromoAndAutoPostManager {
     const baseTags = normalizeHashtagList([...(tpl.hashtags || []), ...(extraHashtags || [])]);
     const platId = tpl.platform || platform || 'qq_group';
     const linkStyle = tpl.linkStyle || 'bullet';
+    const complianceCfg = this.db?.getPreference?.('complianceFilter') || {};
+
+    // 利器 ⑥：闲鱼渠道前置硬拦截（影视/微短剧版权 + 微信/QQ/vx 站外引流敏感词）
+    if (platId === 'xianyu') {
+      for (const item of items) {
+        const safety = validateXianyuPromoSafety({
+          item,
+          textToCheck: `${tpl.footerText || ''} ${(extraHashtags || []).join(' ')}`,
+          complianceConfig: complianceCfg,
+        });
+        if (!safety.ok) {
+          return {
+            ok: false,
+            blocked: true,
+            code: safety.code,
+            platform: 'xianyu',
+            platformName: '闲鱼',
+            blockedItemTitle: item.title,
+            blockedWords: safety.blockedWords,
+            message: safety.message,
+            text: '',
+          };
+        }
+      }
+    }
 
     const renderedItems = items.map((item, idx) => {
       const activeLinks = (item.links || []).filter((l) => l.status !== 'dead' && !l.isVoid && l.status !== 'saved_no_share' && Boolean(String(l.shareUrl || '').trim()));
@@ -357,24 +488,31 @@ export class PromoAndAutoPostManager {
         ...(item.tags || []),
         ...(CATEGORY_HASHTAGS[item.category] || CATEGORY_HASHTAGS.other),
       ]).slice(0, 6);
+      const tokenLinks = activeLinks.filter((l) => String(l.clipboardToken || '').trim());
 
       for (const blk of blocks) {
         if (blk.id === 'title') {
           if (platId === 'zhihu' || platId === 'qq_channel') {
             parts.push(`### ${items.length > 1 ? `${idx + 1}. ` : ''}${item.title}`);
-          } else if (platId === 'xiaohongshu') {
+          } else if (platId === 'xianyu') {
+            parts.push(`【0.01元两人小刀秒发】${item.title} 全套整理版`);
+          } else if (platId === 'xiaohongshu' || platId === 'douyin') {
             parts.push(`【${item.title}】`);
           } else {
             parts.push(`${items.length > 1 ? `${idx + 1}. ` : ''}【${item.title}】`);
           }
         } else if (blk.id === 'summary') {
           const fallbackHook =
-            item.summary ||
-            (platId === 'xiaohongshu'
-              ? '强烈建议先收藏！全套高清整理归档、已去广告清洗，多网盘高速通道直接领~'
-              : platId === 'zhihu'
-                ? '已系统整理目录结构并同步多网盘容灾备份，建议转存后按章节高效查阅。'
-                : '高清完整归档，已清洗杂乱广告文件，多网盘高速直达，建议先一键转存防失效！');
+            platId === 'xianyu'
+              ? `${item.summary ? `${item.summary}\n` : ''}玩法说明：标价即实付，支持【0.01 元两人小刀】互助秒成团！拍下后系统在闲鱼聊天框 24 小时全自动秒发网盘学习包，无需等待人工回复。`
+              : platId === 'xiaohongshu'
+                ? `${item.summary ? `${item.summary}\n` : ''}【为什么强烈推荐这一版】全套高清整理归档、已去广告清洗、保留清晰原目录结构，零废话干货合集~`
+                : item.summary ||
+                  (platId === 'douyin'
+                    ? '熬夜整理好的全套干货合集，目录干净无捆绑，复制口令打开网盘 App 自动弹窗转存！'
+                    : platId === 'zhihu'
+                      ? '已系统整理目录结构并同步多网盘容灾备份，建议转存后按章节高效查阅。'
+                      : '高清完整归档，已清洗杂乱广告文件，多网盘高速直达，建议先一键转存防失效！');
           parts.push(platId === 'zhihu' ? `> ${fallbackHook}` : fallbackHook);
         } else if (blk.id === 'catalog') {
           const metaParts = [];
@@ -385,7 +523,72 @@ export class PromoAndAutoPostManager {
             parts.push(`▸ 资源规格：${metaParts.join(' ｜ ')}`);
           }
         } else if (blk.id === 'links') {
-          if (activeLinks.length === 0) {
+          if (linkStyle === 'xhs_safe_guide') {
+            // 小红书合规零裸链引导：优先输出中文剪贴板口令（不含 https:// 网址），无口令时引导置顶评论区/个人简介关键词
+            const providerNames = activeLinks.map((l) => getProviderMeta(l.provider)?.name || l.provider);
+            const cleanTokens = tokenLinks
+              .map((l) => ({
+                pname: getProviderMeta(l.provider)?.name || l.provider,
+                tok: String(l.clipboardToken || '').replace(/https?:\/\/\S+/gi, '').trim(),
+              }))
+              .filter((x) => x.tok);
+            if (cleanTokens.length > 0) {
+              parts.push(
+                [
+                  '▸ 免输网址口令直达（复制口令打开对应网盘 App 自动弹窗）：',
+                  ...cleanTokens.map((x) => `  · ${x.pname}口令：${x.tok}`),
+                  '▸ 备用入口：见【置顶评论区一楼】或主页合集置顶帖',
+                ].join('\n')
+              );
+            } else {
+              const pwdNotes = activeLinks
+                .filter((l) => String(l.passcode || '').trim())
+                .map((l) => `提取码：${String(l.passcode).trim()}`);
+              const pwdTail = pwdNotes.length > 0 ? `（${pwdNotes.join(' / ')}）` : '';
+              parts.push(
+                `▸ 领取方式：已同步整理至${providerNames.length > 0 ? `（${providerNames.join(' / ')}）` : '多网盘'}${pwdTail}，防吞防限流完整口令已固定在【笔记下方置顶评论区】或评论区留言“求资料”直发`
+              );
+            }
+          } else if (linkStyle === 'bili_safe_guide') {
+            // B站合规零裸链引导：引导置顶评论区蓝链 / 中文口令 / CC字幕，简介正文绝不塞网盘裸链防退稿限流
+            const providerNames = activeLinks.map((l) => getProviderMeta(l.provider)?.name || l.provider);
+            parts.push(
+              [
+                `▸ 配套资料通道：已同步备份至 ${providerNames.length > 0 ? providerNames.join(' / ') : '夸克 / 百度 / 迅雷'} 多网盘`,
+                '▸ 领取位置：请直接查看【视频下方置顶评论区一楼蓝链/口令】或开启【视频右上角 CC 字幕指引】一键转存',
+              ].join('\n')
+            );
+          } else if (linkStyle === 'douyin_clipboard_token') {
+            // 抖音：夸克/迅雷中文剪贴板口令自动跳转模板（0 裸网址防吞评）
+            const cleanTokens = tokenLinks
+              .map((l) => ({
+                pname: getProviderMeta(l.provider)?.name || l.provider,
+                tok: String(l.clipboardToken || '').replace(/https?:\/\/\S+/gi, '').trim(),
+              }))
+              .filter((x) => x.tok);
+            if (cleanTokens.length > 0) {
+              parts.push(
+                [
+                  '▸ 中文口令一键直达（复制整行打开 App 自动弹窗）：',
+                  ...cleanTokens.map((x) => `  【${x.pname}口令】${x.tok}`),
+                ].join('\n')
+              );
+            } else {
+              const providerNames = activeLinks.map((l) => getProviderMeta(l.provider)?.name || l.provider);
+              parts.push(
+                `▸ 通道就绪：已上传 ${providerNames.length > 0 ? providerNames.join(' / ') : '夸克 / 迅雷'}（请先在工坊生成中文剪贴板口令，或引导粉丝群/置顶评论口令卡领取）`
+              );
+            }
+          } else if (linkStyle === 'xianyu_knife') {
+            // 闲鱼：0.01 元两人小刀 + 自动发货说明（严禁在商品详情贴外链或微信号）
+            const providerNames = activeLinks.map((l) => getProviderMeta(l.provider)?.name || l.provider);
+            parts.push(
+              [
+                `▸ 发货网盘：支持 ${providerNames.length > 0 ? providerNames.join(' / ') : '夸克 / 百度 / 迅雷'} 高速转存`,
+                '▸ 发货时效：参与【0.01 元两人小刀】或直接拍下后，闲鱼对话框内系统全自动秒发，全天 24H 在线无需问在不在',
+              ].join('\n')
+            );
+          } else if (activeLinks.length === 0) {
             parts.push('· 暂无可用分享链接');
           } else {
             const lines = activeLinks.map((l) => {
@@ -399,7 +602,7 @@ export class PromoAndAutoPostManager {
             });
             parts.push(lines.join('\n'));
           }
-        } else if (blk.id === 'passcode_tip' && passcodes.length > 0) {
+        } else if (blk.id === 'passcode_tip' && passcodes.length > 0 && !['xhs_safe_guide', 'bili_safe_guide', 'douyin_clipboard_token', 'xianyu_knife'].includes(linkStyle)) {
           parts.push(`提取码速查：${passcodes.join(' ｜ ')}`);
         } else if (blk.id === 'hashtags' && autoTags.length > 0) {
           const formattedTags =
@@ -407,20 +610,47 @@ export class PromoAndAutoPostManager {
               ? autoTags.map((t) => `#${t}#`).join(' ')
               : autoTags.map((t) => `#${t}`).join(' ');
           parts.push(formattedTags);
-        } else if (blk.id === 'footer' && tpl.footerText) {
-          parts.push(tpl.footerText);
+        } else if (blk.id === 'footer') {
+          const effFooter = platId === 'xianyu'
+            ? (String(tpl.footerText || '').includes('免责声明') ? tpl.footerText : `${tpl.footerText ? `${tpl.footerText}\n` : ''}${XIANYU_MANDATORY_DISCLAIMER}`)
+            : tpl.footerText;
+          if (effFooter) parts.push(effFooter);
         }
       }
       return parts.filter(Boolean).join('\n');
     });
 
     const text = renderedItems.join('\n\n────────────────\n\n');
+    if (platId === 'xianyu') {
+      const postCheck = validateXianyuPromoSafety({ textToCheck: text, complianceConfig: complianceCfg });
+      if (!postCheck.ok) {
+        return {
+          ok: false,
+          blocked: true,
+          code: postCheck.code,
+          platform: 'xianyu',
+          platformName: '闲鱼',
+          blockedWords: postCheck.blockedWords,
+          message: postCheck.message,
+          text: '',
+        };
+      }
+    }
+    const hasRawUrlOnStrictPlat =
+      (platId === 'xiaohongshu' || platId === 'bilibili' || platId === 'douyin') &&
+      /https?:\/\/[^\s]+/i.test(text);
+
     return {
       ok: true,
       templateId: tpl.id || '',
       platform: platId,
       platformName: PROMO_PLATFORMS.find((p) => p.id === platId)?.name || platId,
       itemCount: items.length,
+      ...(hasRawUrlOnStrictPlat
+        ? {
+            complianceWarning: '检测到当前自定义模板在小红书/B站/抖音正文中输出了裸网盘链接，易触发平台限流吞帖，建议切换为内置口令/置顶评论合规引导模板。',
+          }
+        : {}),
       text,
     };
   }

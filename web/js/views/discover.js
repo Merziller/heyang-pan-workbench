@@ -7,6 +7,7 @@ import { esc, delegate, toast, toastError, busy, panTag, statusBadge, checkbox, 
 import { CATEGORIES, FILTER_PANS, PANS, BRIDGE_MODES, catInfo, normResult, apiPanId, panInfo, pick, linkStatus, safeHttpUrl, sanitizeText, getReadyTargetGroups, buildTargetAccountIds, fmtBytes, fmtDateShort, transferModeInfo, normalizeBridgeSettings, formatBridgeStrategyText } from '../domain.js';
 import { openSourcesModal } from '../sources.js';
 import { getBrandKitSummary } from '../brand-kit.js';
+import { ensureXunleiPublishReady } from '../monetize.js';
 import { openShareInspectorModal, summarizeSelectedFiles, LARGE_SHARE_BYTES } from '../share-inspector.js';
 import { parseExternalLinksInput } from '../external-import.js';
 
@@ -1144,6 +1145,7 @@ export default {
             attachBrandKit: effectiveAttachBk,
             saveToLibrary: true,
             cleanAds: true,
+            enforceXunleiKeywordDir: true,
             async: plan.hasCross || picked.length > 3,
           };
           if (bridgeCacheMode && ['smart', 'staged_disk', 'zero_disk'].includes(bridgeCacheMode)) {
@@ -1154,6 +1156,14 @@ export default {
           }
           if (targetAccountIds && Object.keys(targetAccountIds).length) {
             reqBody.targetAccountIds = targetAccountIds;
+          }
+          const xlGuard = await ensureXunleiPublishReady({
+            targets: targetProviders,
+            targetAccountIds: reqBody.targetAccountIds || {},
+          });
+          if (!xlGuard.proceed) return;
+          if (xlGuard.allowUnconfiguredXunleiKeyword) {
+            reqBody.allowUnconfiguredXunleiKeyword = true;
           }
           const res = await post('/discover/relay', reqBody, { timeout: 300000, allowFail: true });
           showRelayResult(res, picked, plan);
@@ -1606,8 +1616,8 @@ export default {
           const relayBtn = m.querySelector('[data-ext-relay]');
 
           const isAliveStatus = (st) => {
-            const cls = linkStatus(st).cls;
-            return cls === 'ok' || String(st || '').toLowerCase() === 'needs_pwd';
+            if (String(st || '').toLowerCase() === 'needs_pwd') return false;
+            return linkStatus(st).cls === 'ok';
           };
 
           const getSelectedCoreItems = () => parsedItems.filter((it) => it.isCore && selectedIds.has(it.id));
@@ -1994,10 +2004,19 @@ export default {
               attachBrandKit: Boolean(localAttachBk),
               saveToLibrary: true,
               cleanAds: true,
+              enforceXunleiKeywordDir: true,
               async: true,
             };
             if (targetAccountIds && Object.keys(targetAccountIds).length) {
               reqBody.targetAccountIds = targetAccountIds;
+            }
+            const xlGuard = await ensureXunleiPublishReady({
+              targets: targetProviders,
+              targetAccountIds: reqBody.targetAccountIds || {},
+            });
+            if (!xlGuard.proceed) return;
+            if (xlGuard.allowUnconfiguredXunleiKeyword) {
+              reqBody.allowUnconfiguredXunleiKeyword = true;
             }
             try {
               const res = await post('/discover/relay', reqBody, { timeout: 60000, allowFail: true });

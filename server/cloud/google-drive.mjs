@@ -29,6 +29,59 @@ import {
 } from './base.mjs';
 
 /**
+ * 区分 rclone 良性 NOTICE 告警（如共享 Google Drive client_id 退役提示）与真正的致命错误：
+ * - 将 NOTICE 行剥离到 notices[]，避免截断或掩盖后面的真实错误，更严禁把纯 NOTICE 误标红为账号异常！
+ */
+export function classifyRcloneStderr(rawStderr = '', fallbackMessage = '') {
+  const lines = String(rawStderr || '')
+    .split(/\r?\n/)
+    .map((l) => l.trim())
+    .filter(Boolean);
+  const notices = [];
+  const errors = [];
+  let inNoticeContinuation = false;
+
+  for (const line of lines) {
+    const isTimestampedNotice = /^(?:\d{4}\/\d{2}\/\d{2}\s+\d{2}:\d{2}:\d{2}\s+)?NOTICE\s*:/i.test(line);
+    const isTimestampedOther = /^\d{4}\/\d{2}\/\d{2}\s+\d{2}:\d{2}:\d{2}\s+(?:ERROR|CRITICAL|FATAL|Failed)\b/i.test(line);
+    const hasFatalKeyword = /\b(?:ERROR|CRITICAL|FATAL|Failed to|invalid_grant|oauth2:|token expired|access_denied|permission denied)\b/i.test(line);
+
+    if (isTimestampedNotice && !hasFatalKeyword) {
+      notices.push(line);
+      inNoticeContinuation = true;
+      continue;
+    }
+    if (inNoticeContinuation && !isTimestampedOther && !hasFatalKeyword && !/^\d{4}\/\d{2}\/\d{2}\s/.test(line)) {
+      notices.push(line);
+      continue;
+    }
+    inNoticeContinuation = false;
+    errors.push(line);
+  }
+
+  const noticeSummary = notices.join(' ').slice(0, 320);
+  const cleanError = errors.join(' | ').trim();
+  const isNoticeOnly = notices.length > 0 && errors.length === 0;
+  return {
+    notices,
+    errors,
+    noticeSummary,
+    cleanError: cleanError || (isNoticeOnly ? '' : String(fallbackMessage || '').trim()),
+    effectiveErrorMessage: cleanError || String(fallbackMessage || '').trim(),
+    isNoticeOnly,
+  };
+}
+
+/** 判断一条历史错误信息是否仅包含 rclone 良性 NOTICE（无真实鉴权/IO 错误） */
+export function isBenignRcloneNoticeOnly(rawMessage = '') {
+  const text = String(rawMessage || '').trim();
+  if (!text) return false;
+  if (!/\bNOTICE\s*:/i.test(text)) return false;
+  const cls = classifyRcloneStderr(text);
+  return cls.isNoticeOnly;
+}
+
+/**
  * Windows 上 Node.js 默认 execFile 会向子进程传递打开的 stdin 管道，导致 rclone 等待 stdin EOF 卡死直至超时。
  * 统一改为 spawn + stdio:['ignore','pipe','pipe']，彻底根治 rclone lsjson/about/link/mkdir 等命令卡死问题。
  */
@@ -59,10 +112,15 @@ function execFileAsync(file, args = [], opts = {}) {
         } catch {
           // ignore
         }
-        const e = new Error(`Command timed out after ${opts.timeout}ms: ${file}`);
+        const rawStderr = Buffer.concat(errChunks).toString('utf8');
+        const cls = classifyRcloneStderr(rawStderr, `Command timed out after ${opts.timeout}ms: ${file}`);
+        const e = new Error(cls.effectiveErrorMessage);
         e.killed = true;
+        e.timedOut = true;
         e.stdout = Buffer.concat(outChunks).toString('utf8');
-        e.stderr = Buffer.concat(errChunks).toString('utf8');
+        e.stderr = cls.cleanError;
+        e.rawStderr = rawStderr;
+        e.rcloneNotice = cls.noticeSummary;
         finish(e);
       }, Number(opts.timeout));
     }
@@ -71,14 +129,18 @@ function execFileAsync(file, args = [], opts = {}) {
     child.on('error', (err) => finish(err));
     child.on('close', (code) => {
       const stdout = Buffer.concat(outChunks).toString('utf8');
-      const stderr = Buffer.concat(errChunks).toString('utf8');
+      const rawStderr = Buffer.concat(errChunks).toString('utf8');
+      const cls = classifyRcloneStderr(rawStderr, `Command failed with exit code ${code}`);
       if (code === 0) {
-        finish(null, { stdout, stderr });
+        finish(null, { stdout, stderr: cls.cleanError, rawStderr, rcloneNotice: cls.noticeSummary });
       } else {
-        const e = new Error(stderr.trim() || `Command failed with exit code ${code}`);
+        const e = new Error(cls.effectiveErrorMessage);
         e.code = code;
         e.stdout = stdout;
-        e.stderr = stderr;
+        e.stderr = cls.cleanError;
+        e.rawStderr = rawStderr;
+        e.rcloneNotice = cls.noticeSummary;
+        e.isNoticeOnly = cls.isNoticeOnly;
         finish(e);
       }
     });
@@ -729,11 +791,13 @@ export class GoogleDriveColdBackupProvider extends BaseNetdiskProvider {
     }
     const cfg = this._resolveConfig();
     try {
-      const { stdout } = await this.execFileFn(
+      const execRes = await this.execFileFn(
         env.binary,
         this._withConfigArgs(['about', `${env.configuredRemote}:`, '--json'], cfg.configPath),
         { shell: false, windowsHide: true, timeout: this.timeoutMs }
       );
+      const stdout = execRes?.stdout ?? '';
+      const noticeCls = classifyRcloneStderr(execRes?.rawStderr ?? execRes?.stderr ?? '');
       const data = JSON.parse(String(stdout || '{}'));
       const total = Number(data.total || 0);
       const used = Number(data.used || 0);
@@ -754,14 +818,49 @@ export class GoogleDriveColdBackupProvider extends BaseNetdiskProvider {
         use_capacity: used,
         free_capacity: free,
         trashed: Number(data.trashed || 0),
+        ...(noticeCls.noticeSummary ? { rcloneNotice: sanitizeDiagnosticMessage(noticeCls.noticeSummary) } : {}),
       };
     } catch (err) {
+      const cls = classifyRcloneStderr(err?.rawStderr ?? err?.stderr ?? '', err?.message || 'rclone about 查询失败');
+      // P1-9：若 stderr 仅含 rclone NOTICE（如共享 client_id 提示）或 about 偶发慢响应，尝试轻量 lsjson 二次核验连通性，绝不误标红！
+      if (cls.isNoticeOnly || err?.timedOut) {
+        try {
+          const probeRes = await this.execFileFn(
+            env.binary,
+            this._withConfigArgs(['lsjson', '--max-depth', '1', `${env.configuredRemote}:`], cfg.configPath),
+            { shell: false, windowsHide: true, timeout: Math.max(12000, this.timeoutMs) }
+          );
+          JSON.parse(String(probeRes?.stdout || '[]'));
+          return {
+            ok: true,
+            code: 'OK',
+            mode: 'rclone',
+            authMode: 'rclone',
+            provider: 'google_drive',
+            authenticated: true,
+            quotaFallback: true,
+            preserveExistingQuota: true,
+            remote: env.configuredRemote,
+            version: env.version,
+            total: 0,
+            used: 0,
+            free: 0,
+            total_capacity: 0,
+            use_capacity: 0,
+            free_capacity: 0,
+            ...(cls.noticeSummary ? { rcloneNotice: sanitizeDiagnosticMessage(cls.noticeSummary) } : {}),
+          };
+        } catch {
+          // 二次连通性探测仍失败则继续返回真实错误（已剥离 NOTICE 噪音）
+        }
+      }
       return {
         ok: false,
-        code: 'RCLONE_ABOUT_FAILED',
+        code: cls.isNoticeOnly ? 'RCLONE_NOTICE_ONLY' : 'RCLONE_ABOUT_FAILED',
         mode: 'rclone',
         provider: 'google_drive',
-        message: sanitizeDiagnosticMessage(err?.stderr || err?.message || 'rclone about 查询失败'),
+        ...(cls.noticeSummary ? { rcloneNotice: sanitizeDiagnosticMessage(cls.noticeSummary) } : {}),
+        message: sanitizeDiagnosticMessage(cls.effectiveErrorMessage || 'rclone about 查询失败'),
       };
     }
   }
@@ -1482,13 +1581,15 @@ export class GoogleDriveColdBackupProvider extends BaseNetdiskProvider {
             private_only_compatible: true,
           });
         } else {
+          const cls = classifyRcloneStderr(stderrBuf, `rclone copy 失败 exit=${code}`);
           resolve({
             ok: false,
             code: 'RCLONE_COPY_FAILED',
             mode: 'rclone',
             provider: 'google_drive',
             exit_code: code,
-            message: sanitizeDiagnosticMessage(stderrBuf || `rclone copy 失败 exit=${code}`),
+            ...(cls.noticeSummary ? { rcloneNotice: sanitizeDiagnosticMessage(cls.noticeSummary) } : {}),
+            message: sanitizeDiagnosticMessage(cls.effectiveErrorMessage || `rclone copy 失败 exit=${code}`),
           });
         }
       });

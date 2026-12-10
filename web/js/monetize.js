@@ -3,8 +3,9 @@
  * 透明合规的第三方官方网盘拉新渠道引导弹窗：纯本地静态二维码资产（零外链依赖），三套皮肤 × 明暗 6 形态适配。
  * Copyright © 2026 绍兴市柯桥区禾杨智绘软件开发工作室（禾杨智绘） & Merziller（子墨）
  */
+import { post, put, patch } from './api.js';
 import { icon } from './icons.js';
-import { esc, openModal, toast, copyText, badge } from './ui.js';
+import { esc, openModal, toast, toastError, busy, copyText, badge } from './ui.js';
 
 export const YOUBAO_INFO = Object.freeze({
   inviteCode: '83814994',
@@ -167,5 +168,127 @@ export function openMonetizeModal(ctx = null) {
         }
       });
     },
+  });
+}
+
+/**
+ * 迅雷发链前硬拦预检（P1-5 防 0 计费）：
+ * - 若目标网盘不含 xunlei 或已配置右豹 4 字专属关键词目录，直接返回 { proceed: true }；
+ * - 若未配置右豹 4 字关键词目录，弹窗硬拦提示：支持当场填写保存并继续，或勾选「本次确认为非右豹测试，仍继续」显式放行。
+ */
+export async function ensureXunleiPublishReady({ targets = [], targetAccountIds = {} } = {}) {
+  const normTargets = (Array.isArray(targets) ? targets : []).map((t) => String(t || '').trim().toLowerCase());
+  if (!normTargets.includes('xunlei')) {
+    return { proceed: true, allowUnconfiguredXunleiKeyword: false };
+  }
+  const xlAccountId = String(targetAccountIds?.xunlei || '').trim();
+  try {
+    const pre = await post(
+      '/pool/xunlei-preflight',
+      { accountId: xlAccountId && xlAccountId !== 'auto' ? xlAccountId : '' },
+      { timeout: 10000, allowFail: true, raw: true }
+    ).catch((err) => err?.payload || { ok: false, code: 'PREFLIGHT_ERROR', message: err?.message });
+    if (pre && pre.ok) {
+      return {
+        proceed: true,
+        allowUnconfiguredXunleiKeyword: false,
+        keywordDir: pre.keywordDir || '',
+      };
+    }
+    if (pre && pre.code && pre.code !== 'XUNLEI_KEYWORD_DIR_REQUIRED') {
+      toast('迅雷号池预检未通过', pre.message || '请先在号池检查迅雷账号状态', 'warn', 4500);
+      return { proceed: false, allowUnconfiguredXunleiKeyword: false };
+    }
+  } catch {
+    // 若网络抖动，继续走弹窗确认保障不漏拦
+  }
+
+  return new Promise((resolve) => {
+    let settled = false;
+    const finish = (val) => {
+      if (settled) return;
+      settled = true;
+      resolve(val);
+    };
+
+    openModal({
+      title: '迅雷拉新防 0 计费保护 · 未配置右豹 4 字专属关键词目录',
+      icon: 'alert',
+      wide: true,
+      body: `
+        <div class="stack">
+          <div class="notice warn">
+            ${icon('alert')}
+            <div>
+              <b>重要防白跑提醒：</b>迅雷网盘走右豹拉新结算时，分享资源<b>必须存放在右豹审核通过的「4 字专属关键词目录」内</b>（如 <code class="mono">/禾杨智库/</code>），否则用户转存和开通会员将<b>全部 0 计费</b>！
+              <div class="tiny muted mt-s">附迅雷实战提示：迅雷非会员单号每日上传上限约 1GB；若上传报人机校验过期（X-Captcha-Token），前往「04 号池节点」重扫一次即可自动续期。</div>
+            </div>
+          </div>
+
+          <label class="field">
+            <span>方式一（推荐）：立即填写并保存右豹 4 字专属关键词目录</span>
+            <input class="input mono" name="xlKeywordDirInput" maxlength="32" placeholder="例如：禾杨智库（填写您在右豹后台绑定的 4 字目录名）" autofocus />
+            <span class="tiny muted">保存后将自动把迅雷对外分享资源归入该专属目录下，后续发迅雷永久生效无需再填。</span>
+          </label>
+
+          <div class="panel">
+            <div class="panel-body tight">
+              <label class="row" style="gap:8px;cursor:pointer;user-select:none">
+                <input type="checkbox" data-xl-override-check />
+                <span class="small"><b>本次确认为非右豹测试，仍继续</b>（不绑定专属关键词目录，仅发布到普通目录）</span>
+              </label>
+            </div>
+          </div>
+        </div>`,
+      foot: `
+        <button type="button" class="btn ghost" data-close>取消发送</button>
+        <button type="button" class="btn secondary" data-xl-override-go disabled>${icon('arrowRight', 'sm')}仅作普通测试继续</button>
+        <button type="button" class="btn primary" data-xl-save-go>${icon('check', 'sm')}保存关键词目录并继续</button>`,
+      onMount: (m, close) => {
+        const kwInput = m.querySelector('input[name="xlKeywordDirInput"]');
+        const ovCheck = m.querySelector('[data-xl-override-check]');
+        const ovBtn = m.querySelector('[data-xl-override-go]');
+        const saveBtn = m.querySelector('[data-xl-save-go]');
+
+        ovCheck?.addEventListener('change', () => {
+          if (ovBtn) ovBtn.disabled = !ovCheck.checked;
+        });
+
+        ovBtn?.addEventListener('click', () => {
+          if (!ovCheck?.checked) return;
+          finish({ proceed: true, allowUnconfiguredXunleiKeyword: true });
+          close();
+        });
+
+        const saveAndGo = () => busy(saveBtn, async () => {
+          const kw = String(kwInput?.value || '').replace(/[\\/]/g, '').trim();
+          if (!kw) {
+            toast('请填写右豹专属关键词目录名', '例如您在右豹后台申请的 4 字中文关键词', 'warn');
+            kwInput?.focus();
+            return;
+          }
+          try {
+            await put('/preferences', { xunleiKeywordDir: kw });
+            if (xlAccountId && xlAccountId !== 'auto') {
+              await patch(`/pool/accounts/${encodeURIComponent(xlAccountId)}`, { xunleiKeywordDir: kw }).catch(() => {});
+            }
+            toast('右豹专属关键词目录已保存', `迅雷分享将自动落入 /${kw}/`, 'ok', 2600);
+            finish({ proceed: true, allowUnconfiguredXunleiKeyword: false, keywordDir: kw });
+            close();
+          } catch (err) {
+            toastError(err, '保存右豹关键词目录失败');
+          }
+        });
+
+        saveBtn?.addEventListener('click', saveAndGo);
+        kwInput?.addEventListener('keydown', (e) => {
+          if (e.key === 'Enter') {
+            e.preventDefault();
+            saveAndGo();
+          }
+        });
+      },
+      onClose: () => finish({ proceed: false, allowUnconfiguredXunleiKeyword: false }),
+    });
   });
 }

@@ -168,12 +168,14 @@ export function isAccountReady(a) {
   return isAccountOnline(a);
 }
 
-/** 从号池总览聚合全部「已登录在线」的目标网盘分组（支持同盘多账号、合计余量与空间偏低柔和提示） */
-export function getReadyTargetGroups(poolOverview) {
+/** 从号池总览聚合全部「已登录在线」的目标网盘分组（默认仅包含对外发链号 publish_share，过滤跨盘过桥洗包小号 bridge_only） */
+export function getReadyTargetGroups(poolOverview, { includeBridgeOnly = false } = {}) {
   const accounts = Array.isArray(poolOverview?.accounts) ? poolOverview.accounts : [];
   const byPan = new Map();
   for (const a of accounts) {
     if (!isAccountOnline(a)) continue;
+    const poolRole = String(a.poolRole || a.pool_role || 'publish_share').toLowerCase();
+    if (!includeBridgeOnly && poolRole === 'bridge_only') continue;
     const pid = panId(pick(a, 'provider', 'pan', 'type'));
     if (!pid) continue;
     if (!byPan.has(pid)) byPan.set(pid, []);
@@ -608,6 +610,7 @@ export function formatStageText(stage, fallback = '') {
     scanning: '扫描本地文件与品类识别中',
     cleaning_ads: '正在清洗广告与引流垃圾文件',
     merging_video: 'FFmpeg 多集视频合成中',
+    repackaging_anti_swallow: '防吞重打包（加密压缩 / 使用说明）生成中',
     packing_zip: '正在打包归档 ZIP',
     verifying_and_cleaning_local: '全目标校验通过，安全清理本地源中',
     source_relay: '源盘云端秒转至临时中转区',
