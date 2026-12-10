@@ -3,7 +3,7 @@
  * 微信：Merziller | QQ：1411574209 | 邮箱：k26789228@gmail.com
  *
  * 【真 AI Agent Function Calling 运行时 (server/agent/runtime.mjs)】
- * 1. 默认连接本机免费 Magpie http://127.0.0.1:3425/v1（自动探测可用模型如 gptfree-pool/gpt-6-luna 或首选），
+ * 1. 支持本机网关 Magpie http://127.0.0.1:3425/v1（自由选用挂载的任意免费号池或付费模型，严格锁模执行），
  *    同时支持切换 https://api.heyangai.com/v1 与 BYOK（API Key 经 AES-256-GCM 加密入库）；
  * 2. 自动剥离 <escape>...</escape> 伪标签与分离 <think>...</think> 推理链；
  * 3. 双模真实工具调用：优先原生 OpenAI `tools` Function Calling；上游不支持时自动优雅降级为严格 JSON ReAct 工具调度循环；
@@ -242,16 +242,16 @@ export const AGENT_TOOL_TOPOLOGY_MAP = Object.freeze({
 export const AGENT_PRESETS = Object.freeze({
   magpie: {
     id: 'magpie',
-    label: '本机免费 Magpie (:3425)',
+    label: '本机网关 Magpie (:3425)',
     baseUrl: 'http://127.0.0.1:3425/v1',
-    defaultModel: 'gptfree-pool/gpt-6-luna',
+    defaultModel: '',
     requiresApiKey: false,
   },
   heyangai: {
     id: 'heyangai',
     label: '禾杨智绘官方网关 (api.heyangai.com)',
     baseUrl: 'https://api.heyangai.com/v1',
-    defaultModel: 'gpt-4o-mini',
+    defaultModel: '',
     requiresApiKey: true,
   },
   byok: {
@@ -266,14 +266,11 @@ export const AGENT_PRESETS = Object.freeze({
 const SILENT_TOOLS_DROP_RE =
   /(未提供|没有提供|未返回.{0,14}(?:工具|接口)|暂不可调用|无法调用|不能调用|不支持调用|没有.{0,14}(?:工具|接口|权限|能力)|无法访问.{0,14}(?:工具|接口)|工具接口未|当前环境未|可执行接口|cannot\s+call|do\s+not\s+have\s+(?:access|the\s+tool)|no\s+tool(?:s)?\s+available|tool\s+is\s+not\s+available)/i;
 
-/** 判断当前网关/模型是否属于会静默丢弃 OpenAI tools 字段的免费代理池 */
-export function shouldPreferReactMode({ providerPreset = '', baseUrl = '', model = '' } = {}) {
-  const preset = String(providerPreset || '').trim().toLowerCase();
-  const url = String(baseUrl || '').trim().toLowerCase();
+/** 判断当前模型标识是否属于已知纯文本号池（仅对 gptfree-pool/ 等纯文本池默认使用 ReAct，其他模型一律默认走原生 OpenAI tools） */
+export function shouldPreferReactMode({ model = '' } = {}) {
   const mdl = String(model || '').trim().toLowerCase();
-  if (preset === 'magpie') return true;
-  if (/127\.0\.0\.1:3425|localhost:3425/.test(url)) return true;
-  if (/gptfree-pool|free-pool|web-pool/.test(mdl)) return true;
+  if (!mdl) return false;
+  if (/(?:^|\/)(?:gptfree-pool|free-pool|web-pool)(?:\/|$)/i.test(mdl)) return true;
   return false;
 }
 
@@ -2810,8 +2807,8 @@ export class PanAgentRuntime {
       const saved = existingProfiles[key] && typeof existingProfiles[key] === 'object' ? existingProfiles[key] : null;
       if (saved) {
         out[key] = {
-          baseUrl: String(saved.baseUrl ?? def.baseUrl).trim(),
-          model: String(saved.model ?? (key === 'magpie' ? '' : def.defaultModel)).trim(),
+          baseUrl: trimTrailingSlash(String(saved.baseUrl ?? def.baseUrl).trim()),
+          model: String(saved.model ?? '').trim(),
           apiKeyEnc: String(saved.apiKeyEnc || ''),
           apiKeyMasked: String(saved.apiKeyMasked || saved.apiKeyHint || ''),
           availableModels: normModels(saved.availableModels),
@@ -2820,7 +2817,7 @@ export class PanAgentRuntime {
         };
       } else if (key === legacyPreset && (raw.baseUrl || raw.model || raw.apiKeyEnc)) {
         out[key] = {
-          baseUrl: String(raw.baseUrl || def.baseUrl).trim(),
+          baseUrl: trimTrailingSlash(String(raw.baseUrl ?? def.baseUrl).trim()),
           model: String(raw.model || '').trim(),
           apiKeyEnc: String(raw.apiKeyEnc || ''),
           apiKeyMasked: String(raw.apiKeyMasked || raw.apiKeyHint || ''),
@@ -2830,8 +2827,8 @@ export class PanAgentRuntime {
         };
       } else {
         out[key] = {
-          baseUrl: def.baseUrl,
-          model: key === 'magpie' ? '' : def.defaultModel,
+          baseUrl: trimTrailingSlash(def.baseUrl),
+          model: '',
           apiKeyEnc: '',
           apiKeyMasked: '',
           availableModels: [],
@@ -2852,7 +2849,7 @@ export class PanAgentRuntime {
     const publicProfiles = {};
     for (const [k, slot] of Object.entries(rawProfiles)) {
       publicProfiles[k] = {
-        baseUrl: slot.baseUrl || AGENT_PRESETS[k].baseUrl,
+        baseUrl: slot.baseUrl || '',
         model: slot.model || '',
         hasApiKey: Boolean(slot.apiKeyEnc),
         apiKeyHint: slot.apiKeyMasked || '',
@@ -2865,7 +2862,7 @@ export class PanAgentRuntime {
 
     return {
       providerPreset: activePreset,
-      baseUrl: activeSlot.baseUrl || AGENT_PRESETS[activePreset].baseUrl || AGENT_PRESETS.magpie.baseUrl,
+      baseUrl: activeSlot.baseUrl || '',
       model: activeSlot.model || '',
       hasApiKey: Boolean(activeSlot.apiKeyEnc),
       apiKeyHint: activeSlot.apiKeyMasked || '',
@@ -2925,11 +2922,10 @@ export class PanAgentRuntime {
     }
 
     const prevSlot = profiles[presetKey];
-    let nextBaseUrl =
+    const nextBaseUrl =
       patch.baseUrl !== undefined
         ? String(patch.baseUrl).trim()
-        : prevSlot.baseUrl || preset.baseUrl;
-    if (!nextBaseUrl && preset.baseUrl) nextBaseUrl = preset.baseUrl;
+        : prevSlot.baseUrl || '';
 
     let apiKeyEnc = prevSlot.apiKeyEnc || '';
     let apiKeyMasked = prevSlot.apiKeyMasked || '';
@@ -2962,7 +2958,7 @@ export class PanAgentRuntime {
 
     const updated = {
       providerPreset: presetKey,
-      baseUrl: finalSlot.baseUrl || AGENT_PRESETS.magpie.baseUrl,
+      baseUrl: finalSlot.baseUrl,
       model: finalSlot.model,
       apiKeyEnc: finalSlot.apiKeyEnc,
       apiKeyHint: finalSlot.apiKeyMasked,
@@ -2988,7 +2984,7 @@ export class PanAgentRuntime {
     if (apiKey) {
       headers.Authorization = /^Bearer\s+/i.test(apiKey) ? apiKey : `Bearer ${apiKey}`;
     } else if (/127\.0\.0\.1|localhost/i.test(rawConfig.baseUrl || '')) {
-      // 本机 Magpie 等免鉴权代理兼容占位
+      // 本机免鉴权网关兼容占位（未配置密钥时使用）
       headers.Authorization = 'Bearer magpie-local-free';
     }
     return headers;
@@ -3009,13 +3005,14 @@ export class PanAgentRuntime {
     const presetMeta = AGENT_PRESETS[targetPreset];
 
     const effectiveBaseUrl = trimTrailingSlash(
-      String(overrideConfig?.baseUrl !== undefined ? overrideConfig.baseUrl : slot.baseUrl || presetMeta.baseUrl || '').trim()
+      String(overrideConfig?.baseUrl !== undefined ? overrideConfig.baseUrl : slot.baseUrl || '').trim()
     );
     const effectiveModel = String(overrideConfig?.model !== undefined ? overrideConfig.model : slot.model || '').trim();
-    const rawApiKey = typeof overrideConfig?.apiKey === 'string' && overrideConfig.apiKey.trim()
+    const clearKey = overrideConfig?.clearApiKey === true;
+    const rawApiKey = !clearKey && typeof overrideConfig?.apiKey === 'string' && overrideConfig.apiKey.trim()
       ? overrideConfig.apiKey.trim()
       : '';
-    const effectiveApiKeyEnc = rawApiKey ? '' : (overrideConfig?.apiKeyEnc || slot.apiKeyEnc || '');
+    const effectiveApiKeyEnc = clearKey || rawApiKey ? '' : (overrideConfig?.apiKeyEnc || slot.apiKeyEnc || '');
 
     const persistSlotResult = (okFlag, modelsArr) => {
       if (!persistToSlot) return this.getConfig();
@@ -3027,9 +3024,15 @@ export class PanAgentRuntime {
         connected: Boolean(okFlag),
         lastTestedAt: testedAt,
       };
+      const activeSlot = profiles[activePreset] || profiles.magpie;
       this.db.setPreference('agent', {
         ...current,
         providerPreset: activePreset,
+        baseUrl: activeSlot.baseUrl,
+        model: activeSlot.model,
+        apiKeyEnc: activeSlot.apiKeyEnc,
+        apiKeyHint: activeSlot.apiKeyMasked,
+        apiKeyMasked: activeSlot.apiKeyMasked,
         profiles,
       });
       return this.getConfig();
@@ -3087,11 +3090,19 @@ export class PanAgentRuntime {
           ? parsed.json.models
           : [];
       const models = [...new Set(rawList.map((m) => String(m?.id || m?.name || m || '').trim()).filter(Boolean))];
-      const preferred =
-        effectiveModel ||
-        (targetPreset === 'magpie'
-          ? models.find((id) => id === 'gptfree-pool/gpt-6-luna') || models.find((id) => /gpt-6-luna|free/i.test(id)) || models[0] || AGENT_PRESETS.magpie.defaultModel
-          : models[0] || presetMeta.defaultModel || '');
+      const modelExists = effectiveModel ? models.includes(effectiveModel) : null;
+      let probeMessage = '';
+      if (!effectiveModel) {
+        probeMessage = models.length
+          ? `网关已连通，拉取到 ${models.length} 个模型，请手动点选一个模型后再保存`
+          : '网关已连通，但未返回可用模型列表，请手动输入模型名称后再保存';
+      } else if (models.length > 0 && !modelExists) {
+        probeMessage = `网关已连通（共 ${models.length} 个模型），但当前模型 "${effectiveModel}" 不在返回列表中，请核对模型名或从列表重新点选`;
+      } else if (models.length === 0) {
+        probeMessage = `网关已连通，但未返回模型列表；已原样保留当前配置模型 "${effectiveModel}"`;
+      } else {
+        probeMessage = `网关已连通，模型 "${effectiveModel}" 可用`;
+      }
 
       const cfg = persistSlotResult(true, models);
       return {
@@ -3102,11 +3113,13 @@ export class PanAgentRuntime {
         baseUrl: effectiveBaseUrl,
         models,
         availableModels: models,
-        selectedModel: preferred,
+        selectedModel: effectiveModel,
+        modelExists,
         connected: true,
         lastTestedAt: cfg.profiles[targetPreset]?.lastTestedAt || '',
         profiles: cfg.profiles,
         config: cfg,
+        message: probeMessage,
       };
     } catch (err) {
       const cfg = persistSlotResult(false, []);
@@ -3118,7 +3131,7 @@ export class PanAgentRuntime {
         baseUrl: effectiveBaseUrl,
         models: [],
         availableModels: [],
-        selectedModel: effectiveModel || (targetPreset === 'magpie' ? AGENT_PRESETS.magpie.defaultModel : ''),
+        selectedModel: effectiveModel,
         connected: false,
         lastTestedAt: cfg.profiles[targetPreset]?.lastTestedAt || '',
         profiles: cfg.profiles,
@@ -3223,18 +3236,34 @@ export class PanAgentRuntime {
       return { ok: false, code: 'EMPTY_MESSAGE', message: '消息内容不能为空' };
     }
 
-    const rawCfg = this.db.getPreference('agent') || {};
-    const baseUrl = trimTrailingSlash(rawCfg.baseUrl || AGENT_PRESETS.magpie.baseUrl);
-    const headers = this._getAuthHeaders(rawCfg);
-    const maxSteps = Math.max(1, Math.min(12, Number(rawCfg.maxSteps || 6)));
-    const temperature = Number(rawCfg.temperature ?? 0.2);
+    // 统一配置唯一真相源：100% 从 getConfig() / profiles[activePreset] 读取当前激活槽位配置，严禁再读扁平顶层字段
+    const cfg = this.getConfig();
+    const activePreset = cfg.providerPreset;
+    const rawPref = this.db.getPreference('agent') || {};
+    const rawProfiles = this._resolveRawProfiles(rawPref);
+    const activeRawSlot = rawProfiles[activePreset] || {};
+    const activePublicSlot = cfg.profiles?.[activePreset] || {};
 
-    // 解析真实可用模型
-    let activeModel = String(overrideModel || rawCfg.model || '').trim();
-    if (!activeModel) {
-      const probed = await this.probeModelGateway({ overrideConfig: rawCfg });
-      activeModel = probed.selectedModel || AGENT_PRESETS.magpie.defaultModel;
+    const baseUrl = trimTrailingSlash(activePublicSlot.baseUrl || '');
+    const activeModel = String(overrideModel || activePublicSlot.model || '').trim();
+
+    if (!baseUrl || !activeModel) {
+      const errMsg = '当前通道尚未填写接口地址或选定具体模型，请先前往『06 系统设置 → AI 领航副驾驶』选择模型并保存';
+      return {
+        ok: false,
+        code: 'MODEL_NOT_CONFIGURED',
+        message: errMsg,
+        error: errMsg,
+        trace: [],
+      };
     }
+
+    const headers = this._getAuthHeaders({
+      baseUrl,
+      apiKeyEnc: String(activeRawSlot.apiKeyEnc || ''),
+    });
+    const maxSteps = Math.max(1, Math.min(12, Number(cfg.maxSteps || 6)));
+    const temperature = Number(cfg.temperature ?? 0.2);
 
     // 创建或复用会话
     let sid = String(sessionId || '').trim();
@@ -3294,7 +3323,7 @@ export class PanAgentRuntime {
 
     const toolNames = this._tools.map((t) => t.name);
     const preferReact = shouldPreferReactMode({
-      providerPreset: rawCfg.providerPreset,
+      providerPreset: activePreset,
       baseUrl,
       model: activeModel,
     });
@@ -3306,6 +3335,7 @@ export class PanAgentRuntime {
       .reverse();
 
     let useNativeTools = !preferReact;
+    let toolsRejectRetried = false;
     let silentDropRetried = false;
     let reactNudgeRetried = false;
 
@@ -3362,18 +3392,23 @@ export class PanAgentRuntime {
             tools: useNativeTools ? openAiTools : null,
           });
         } catch (err) {
-          const errMsg = `无法连接 AI 模型网关 (${baseUrl})：${String(err?.message || err)}。请在「模型设置」确认本机 Magpie (:3425) 已启动或切换到 api.heyangai.com / BYOK。`;
+          const errMsg = `无法连接当前通道的模型网关 (${baseUrl})：${String(err?.message || err)}。请前往「06 系统设置 → AI 领航副驾驶」确认接口地址、服务状态或切换模型通道。`;
           this._emit({ sessionId: sid, type: 'error', message: errMsg });
           return { ok: false, sessionId: sid, model: activeModel, error: errMsg, trace };
         }
 
-        // 降级路径 A：上游返回 400/422/500 明确拒绝 tools 参数 -> 自动切严格 JSON ReAct 重试
-        if (!res.ok && useNativeTools && (res.status === 400 || res.status === 422 || res.status === 500)) {
-          const errBody = String(res.text || '').toLowerCase();
-          if (/tool|function|unsupported|not supported|invalid/i.test(errBody) || res.status === 400) {
+        // 降级路径 A：仅当上游 400/422/500 错误消息明确指向不支持 tools/tool_choice/function_calling 时才切严格 JSON ReAct 重试 1 次（排除通用 invalid_request_error 误判）
+        if (!res.ok && useNativeTools && !toolsRejectRetried && (res.status === 400 || res.status === 422 || res.status === 500)) {
+          const rawErrMsg = res.json?.error?.message ?? res.json?.message ?? res.text ?? '';
+          const rawErrCode = res.json?.error?.code ?? res.json?.code ?? '';
+          const errDetail = `${rawErrCode} ${rawErrMsg}`.toLowerCase();
+          const mentionsToolParam = /(?:^|[^a-z0-9])(?:tools|tool_choice|tool[_\s-]?use|tool[_\s-]?calling|function[_\s-]?calling|functions)(?:$|[^a-z0-9])/i.test(errDetail);
+          const indicatesUnsupported = /(?:unsupported|not[\s_]+support(?:ed)?|doesn'?t[\s_]+support|does[\s_]+not[\s_]+support|no\s+endpoints?\s+found\s+that\s+support|(?:unknown|unrecognized|unexpected|invalid|disallowed|unsupported)\s+(?:request\s+)?(?:field|param(?:eter)?|argument|property|key|option)|extra[\s_]+(?:inputs|fields)[\s_]+(?:are[\s_]+)?not[\s_]+permitted|not[\s_]+(?:permitted|allowed)|disabled|unavailable|不支持|不兼容|未开启工具|禁用|不允许)/i.test(errDetail);
+          if (mentionsToolParam && indicatesUnsupported) {
+            toolsRejectRetried = true;
             useNativeTools = false;
             messages[0] = { role: 'system', content: reactSystemPrompt };
-            this._emit({ sessionId: sid, type: 'thinking', step: step + 1, message: '模型不支持原生 tools 字段，已自动切换为严格 JSON ReAct 工具模式' });
+            this._emit({ sessionId: sid, type: 'thinking', step: step + 1, message: '模型不支持原生 tools 参数，已自动切换为严格 JSON ReAct 工具模式重试' });
             step--;
             continue;
           }

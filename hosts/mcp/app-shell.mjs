@@ -347,7 +347,7 @@ export function buildMcpAppHtml({ port = 43120 } = {}) {
     <section class="card" id="panel-agent" style="display:none">
       <div class="card-title">
         <span>真 AI Agent 领航驾驶舱</span>
-        <span class="brand-sub">支持本机免费 Magpie :3425 / BYOK</span>
+        <span class="brand-sub">支持本机网关 Magpie :3425 / 禾杨 AI / BYOK</span>
       </div>
       <div class="row">
         <input class="input" id="agentInput" placeholder="下达指令，例如：巡检全部网盘空间与失效链接，并清理临时转存区" />

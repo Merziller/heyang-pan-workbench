@@ -112,7 +112,7 @@ import {
   scanLocalTarget,
 } from '../server/media/processor.mjs';
 import { PersonalIsolationVault, isLoopbackAddress } from '../server/isolation/personal-vault.mjs';
-import { sanitizeModelOutput, parseReactToolCall } from '../server/agent/runtime.mjs';
+import { sanitizeModelOutput, parseReactToolCall, shouldPreferReactMode } from '../server/agent/runtime.mjs';
 import {
   createPanWorkbenchRuntime,
   createPanWorkbenchServer,
@@ -483,6 +483,8 @@ test('8. 真 AI Agent 工具调度（Magpie 直通 ReAct + BYOK 400/静默丢 to
     assert.ok(toolNames.length >= 15);
     assert.ok(!toolNames.some((n) => /isolation|personal|vault/i.test(n)), 'Agent 严禁暴露隔离舱工具');
 
+    // 严格锁模契约：使用已知纯文本池模型前先显式选定并保存模型
+    runtime.agent.updateConfig({ providerPreset: 'magpie', model: 'gptfree-pool/gpt-6-luna' });
     const chatRes = await runtime.agent.chat({ message: '调用 pool_overview 工具查看号池总览' });
     assert.equal(chatRes.ok, true);
     assert.equal(chatRes.mode, 'react_json_fallback');
@@ -1796,7 +1798,12 @@ test('15. AI Agent 顶栏动态画布 SSE 联动 + pan_relay 流式真探活（�
 
   const { url } = await srv.listen(0, '127.0.0.1');
   try {
-    // A. AI Agent SSE topology.pulse 高密度联动断言
+    // A. AI Agent SSE topology.pulse 高密度联动断言（严格锁模：先选定模型再对话）
+    await fetch(`${url}/api/agent/config`, {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ providerPreset: 'magpie', model: 'gptfree-pool/gpt-6-luna' }),
+    });
     const agentPulses = [];
     srv.runtime.eventBus.on('topology.pulse', (ev) => {
       if (ev.source === 'agent') agentPulses.push(ev);
@@ -4754,6 +4761,7 @@ test('31. 迅雷配额降级保活 + 局域网重启自恢复与虚拟网卡降�
     assert.equal(backByok.config.baseUrl, 'https://my-byok.example.com/v1', '切回 BYOK 必须完整保留原 baseUrl');
     assert.equal(backByok.config.model, 'deepseek-chat', '切回 BYOK 必须完整保留原 model');
     assert.equal(backByok.config.hasApiKey, true, '切回 BYOK 必须完整保留原加密 API Key');
+    assert.equal(backByok.config.profiles.magpie.model, '', 'Magpie 槽未手动选模型时必须保持空串绝不盲填默认模型');
     assert.equal(backByok.config.profiles.heyangai.hasApiKey, true, 'HeyangAI 槽加密 Key 必须同步独立留存');
     assert.ok(!JSON.stringify(backByok).includes('sk-demo-byok-secret-12345678'), '响应绝不可回传明文 Key');
 
@@ -5026,6 +5034,7 @@ test('32. 阿里新主域 + 移动真SHA256与UTF-8截断 + 迅雷会话提示 +
       assert.equal(byokTest.ok, true);
       assert.equal(byokTest.preset, 'byok');
       assert.deepEqual(byokTest.models, ['byok-m1', 'byok-m2', 'byok-m3', 'byok-m4']);
+      assert.equal(byokTest.selectedModel, '', '未填写 model 时 probe/test 绝不能替用户盲选 models[0]');
 
       const cfgAfterTest = (await (await fetch(`${url}/api/agent/config`)).json()).config;
       assert.equal(cfgAfterTest.providerPreset, 'magpie', '按槽测 BYOK 绝不可篡改全局激活槽 magpie');
@@ -10747,6 +10756,451 @@ test('53. Carbon 审校回修闭环：情报局中文表头 CSV 双端导入、�
     assert.equal(searchRes.ok, true);
     assert.equal(searchRes.entries[0].mimeType, 'application/vnd.google-apps.document');
     assert.equal(searchRes.entries[0].phase, 'PHASE_TYPE_COMPLETE');
+  } finally {
+    await srv.close();
+    try { fs.rmSync(tmp, { recursive: true, force: true, maxRetries: 8, retryDelay: 50 }); } catch {}
+  }
+});
+
+test('54. 严格锁模与去配置脑裂全链路：禁盲选 models[0]、profiles 唯一真相源、Fail-Fast 零写库、Magpie 中性化释放 tools、精准 400 重试、三槽清零与 preferences 隔离', async () => {
+  const tmp = makeTempDir('heyang-pan-strict-lock-');
+  const dataDir = path.join(tmp, 'data');
+
+  const httpLog = [];
+  let chatMode = 'native_ok'; // 'native_ok' | 'bad_model_400' | 'context_400' | 'tools_reject_400'
+  let chatCallCount = 0;
+
+  const mockHttp = async (reqUrl, init = {}) => {
+    const u = String(reqUrl);
+    const headers = init.headers || {};
+    const body = init.body ? JSON.parse(String(init.body)) : null;
+    httpLog.push({ url: u, method: init.method || 'GET', headers, body });
+
+    if (u.endsWith('/models')) {
+      return mockJsonRes({
+        data: [
+          { id: 'auto/claude-fable-5-1' },
+          { id: 'sub2api/gpt-6.1-sol' },
+          { id: 'gptfree-pool/gpt-6-luna' },
+        ],
+      });
+    }
+
+    if (u.endsWith('/chat/completions')) {
+      chatCallCount += 1;
+      if (chatMode === 'bad_model_400') {
+        return mockJsonRes(
+          { error: { code: 'invalid_model', message: 'Model not found: wrong-model-id' } },
+          400
+        );
+      }
+      if (chatMode === 'context_400') {
+        return mockJsonRes(
+          { error: { code: 'context_length_exceeded', message: 'Maximum context length exceeded' } },
+          400
+        );
+      }
+      if (chatMode === 'invalid_req_with_tools_400') {
+        return mockJsonRes(
+          {
+            error: {
+              type: 'invalid_request_error',
+              code: 'context_length_exceeded',
+              message: 'Maximum context length exceeded when counting tools tokens',
+            },
+          },
+          400
+        );
+      }
+      if (chatMode === 'tools_reject_400' || chatMode === 'openrouter_tool_use_400') {
+        if (chatCallCount === 1) {
+          assert.ok(Array.isArray(body?.tools) && body.tools.length >= 15, '首轮应先尝试原生 tools');
+          const msg =
+            chatMode === 'openrouter_tool_use_400'
+              ? { error: { message: 'No endpoints found that support tool use' } }
+              : { error: { code: 'unsupported_parameter', message: 'Unsupported parameter: tools / tool_choice is not supported by this model' } };
+          return mockJsonRes(msg, 400);
+        }
+        assert.equal(body?.tools, undefined, '明确不支持 tools 时降级 ReAct 重试必须移除 tools');
+        assert.equal(body?.model, 'sub2api/gpt-6.1-sol', '降级 ReAct 重试必须100%保持同一用户选定模型');
+        if (chatCallCount === 2) {
+          return mockJsonRes({
+            choices: [{ message: { role: 'assistant', content: '{"tool":"pool_overview","arguments":{}}' } }],
+          });
+        }
+        return mockJsonRes({
+          choices: [{ message: { role: 'assistant', content: '降级 ReAct 后已按选定模型完成号池巡检。' } }],
+        });
+      }
+      // native_ok
+      if (chatCallCount === 1) {
+        return mockJsonRes({
+          choices: [
+            {
+              message: {
+                role: 'assistant',
+                content: '',
+                tool_calls: [{ id: 'call_sol_1', type: 'function', function: { name: 'pool_overview', arguments: '{}' } }],
+              },
+            },
+          ],
+        });
+      }
+      return mockJsonRes({
+        choices: [{ message: { role: 'assistant', content: '原生 tools 已用同一模型完成巡检。' } }],
+      });
+    }
+
+    return mockJsonRes({ ok: true });
+  };
+
+  const srv = createPanWorkbenchServer({ dataDir, httpClient: mockHttp });
+  const { url } = await srv.listen(0, '127.0.0.1');
+
+  try {
+    // 1. shouldPreferReactMode 单元测试：Magpie/:3425 不再一刀切禁用 tools，仅纯文本池走 ReAct
+    assert.equal(
+      shouldPreferReactMode({ providerPreset: 'magpie', baseUrl: 'http://127.0.0.1:3425/v1', model: 'sub2api/gpt-6.1-sol' }),
+      false,
+      'Magpie 路由的旗舰模型 sub2api/gpt-6.1-sol 必须走原生 OpenAI tools'
+    );
+    assert.equal(
+      shouldPreferReactMode({ providerPreset: 'magpie', baseUrl: 'http://127.0.0.1:3425/v1', model: 'gptfree-pool/gpt-6-luna' }),
+      true,
+      'known 纯文本号池 gptfree-pool/ 应走 ReAct'
+    );
+
+    // 2. [P2-4] 驾驶舱只读探活 GET /api/agent/probe?readonly=1 绝不写库；且 model 为空绝不盲选 models[0]
+    const dbSnapBeforeReadonly = JSON.stringify(srv.runtime.db.getPreference('agent'));
+    const probeReadonly = await (await fetch(`${url}/api/agent/probe?readonly=1`)).json();
+    assert.equal(probeReadonly.ok, true);
+    assert.equal(probeReadonly.selectedModel, '', 'model 为空时只读探活绝不可盲选 models[0]');
+    assert.equal(JSON.stringify(srv.runtime.db.getPreference('agent')), dbSnapBeforeReadonly, 'GET /api/agent/probe?readonly=1 绝不能产生写库副作用');
+
+    // probeModelGateway 在 model 为空时绝不盲选 models[0] (如 auto/claude-fable-5-1)
+    const probeEmpty = await (await fetch(`${url}/api/agent/probe`)).json();
+    assert.equal(probeEmpty.ok, true);
+    assert.deepEqual(probeEmpty.models, ['auto/claude-fable-5-1', 'sub2api/gpt-6.1-sol', 'gptfree-pool/gpt-6-luna']);
+    assert.equal(probeEmpty.selectedModel, '', 'model 为空时探活绝不可盲选 models[0]');
+    assert.equal(srv.runtime.agent.getConfig().model, '', '探活绝不可偷偷改写槽内 model');
+
+    // 3. probeModelGateway 已配置自定义 model 且不在返回列表中时，原样保留不静默替换并给出明确提示
+    const probeUnknown = await (
+      await fetch(`${url}/api/agent/test`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ providerPreset: 'magpie', baseUrl: 'http://127.0.0.1:3425/v1', model: 'custom/my-locked-model' }),
+      })
+    ).json();
+    assert.equal(probeUnknown.ok, true);
+    assert.equal(probeUnknown.selectedModel, 'custom/my-locked-model', '已配置模型绝不能被静默替换为 models[0]');
+    assert.equal(probeUnknown.modelExists, false);
+    assert.ok(probeUnknown.message.includes('不在返回列表'), '模型不存在时应给出明确中文提示');
+
+    const probeFound = await (
+      await fetch(`${url}/api/agent/test`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ providerPreset: 'magpie', baseUrl: 'http://127.0.0.1:3425/v1', model: 'sub2api/gpt-6.1-sol' }),
+      })
+    ).json();
+    assert.equal(probeFound.selectedModel, 'sub2api/gpt-6.1-sol');
+    assert.equal(probeFound.modelExists, true);
+
+    // 4. 留空 model 调用 /api/agent/chat：直接 Fail-Fast 报错，零外部请求、零会话/消息/配置写副作用
+    httpLog.length = 0;
+    const beforePrefSnap = JSON.stringify(srv.runtime.db.getPreference('agent'));
+    const failNoModelRes = await fetch(`${url}/api/agent/chat`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ message: '帮我巡检号池' }),
+    });
+    assert.equal(failNoModelRes.status, 400);
+    const failNoModelJson = await failNoModelRes.json();
+    assert.equal(failNoModelJson.ok, false);
+    assert.equal(failNoModelJson.code, 'MODEL_NOT_CONFIGURED');
+    assert.ok(failNoModelJson.message.includes('06 系统设置'));
+    assert.equal(httpLog.length, 0, '留空 model 时 Fail-Fast 绝不发起任何外部请求');
+    assert.equal(srv.runtime.db.db.prepare('SELECT COUNT(*) AS c FROM agent_sessions').get().c, 0, 'Fail-Fast 绝不写入新会话');
+    assert.equal(srv.runtime.db.db.prepare('SELECT COUNT(*) AS c FROM agent_messages').get().c, 0, 'Fail-Fast 绝不写入新消息');
+    assert.equal(JSON.stringify(srv.runtime.db.getPreference('agent')), beforePrefSnap, 'Fail-Fast 绝不静默写库');
+
+    // 5. BYOK 留空 baseUrl 保存时，绝不回退 :3425，绝不把 BYOK API Key 发往本机 Magpie
+    const byokEmptyUrlCfg = (
+      await (
+        await fetch(`${url}/api/agent/config`, {
+          method: 'PUT',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            providerPreset: 'byok',
+            baseUrl: '',
+            model: 'gpt-4o',
+            apiKey: 'sk-demo-byok-leak-guard-123456',
+          }),
+        })
+      ).json()
+    ).config;
+    assert.equal(byokEmptyUrlCfg.baseUrl, '', 'BYOK 留空 baseUrl 绝不能回退成 :3425');
+    assert.equal(byokEmptyUrlCfg.profiles.byok.baseUrl, '');
+    assert.equal(srv.runtime.db.getPreference('agent').baseUrl, '', 'DB 顶层 baseUrl 也不得回退 :3425');
+
+    httpLog.length = 0;
+    const failByokUrlRes = await fetch(`${url}/api/agent/chat`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ message: '测试防泄漏' }),
+    });
+    assert.equal(failByokUrlRes.status, 400);
+    const failByokUrlJson = await failByokUrlRes.json();
+    assert.equal(failByokUrlJson.code, 'MODEL_NOT_CONFIGURED');
+    assert.equal(httpLog.length, 0, 'BYOK 缺 baseUrl 时绝不把 BYOK API Key 发往 :3425');
+
+    // 6. 消除配置脑裂：即使 DB 扁平顶层被历史脏数据污染为 Magpie，chat() 100% 只读 profiles[activePreset]
+    const rawAgent = srv.runtime.db.getPreference('agent');
+    rawAgent.baseUrl = 'http://127.0.0.1:3425/v1';
+    rawAgent.model = 'gptfree-pool/gpt-6-luna';
+    rawAgent.apiKeyEnc = srv.runtime.vault.encrypt('sk-demo-poison-top-123456');
+    rawAgent.providerPreset = 'byok';
+    rawAgent.profiles.byok = {
+      ...rawAgent.profiles.byok,
+      baseUrl: 'https://truth.byok.test/v1',
+      model: 'truth-byok-model',
+      apiKeyEnc: srv.runtime.vault.encrypt('sk-demo-truth-byok-654321'),
+      apiKeyMasked: 'sk-d...4321',
+    };
+    srv.runtime.db.setPreference('agent', rawAgent);
+
+    httpLog.length = 0;
+    chatCallCount = 0;
+    chatMode = 'native_ok';
+    const truthChat = await (
+      await fetch(`${url}/api/agent/chat`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ message: '查看号池状态' }),
+      })
+    ).json();
+    assert.equal(truthChat.ok, true);
+    assert.ok(httpLog.length >= 2);
+    assert.ok(httpLog.every((r) => r.url === 'https://truth.byok.test/v1/chat/completions'), '100% 走 profiles.byok.baseUrl，绝不读扁平顶层');
+    assert.ok(httpLog.every((r) => r.body.model === 'truth-byok-model'), '100% 锁死 profiles.byok.model');
+    assert.ok(httpLog.every((r) => r.headers.Authorization === 'Bearer sk-demo-truth-byok-654321'), '100% 使用 profiles.byok 密钥');
+
+    // 7. Magpie 槽选 sub2api/gpt-6.1-sol 走原生 OpenAI tools；普通 HTTP 400 不盲切 ReAct；明确拒 tools 才重试一次
+    await fetch(`${url}/api/agent/config`, {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        providerPreset: 'magpie',
+        baseUrl: 'http://127.0.0.1:3425/v1',
+        model: 'sub2api/gpt-6.1-sol',
+      }),
+    });
+
+    httpLog.length = 0;
+    chatCallCount = 0;
+    chatMode = 'native_ok';
+    const magpieNativeRes = await (
+      await fetch(`${url}/api/agent/chat`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ message: '执行原生 tools 巡检' }),
+      })
+    ).json();
+    assert.equal(magpieNativeRes.ok, true);
+    assert.equal(magpieNativeRes.mode, 'native_tools');
+    assert.equal(magpieNativeRes.model, 'sub2api/gpt-6.1-sol');
+    assert.ok(Array.isArray(httpLog[0].body.tools) && httpLog[0].body.tools.length >= 15, 'Magpie 旗舰模型首轮必须带原生 tools');
+
+    // 普通 HTTP 400 (invalid_model / context_length_exceeded / invalid_request_error + tools) 必须 1 次请求直接失败，绝不盲切 ReAct 重试
+    for (const errMode of ['bad_model_400', 'context_400', 'invalid_req_with_tools_400']) {
+      httpLog.length = 0;
+      chatCallCount = 0;
+      chatMode = errMode;
+      const errRes = await fetch(`${url}/api/agent/chat`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ message: '触发普通 400' }),
+      });
+      assert.equal(errRes.status, 502);
+      const errJson = await errRes.json();
+      assert.equal(errJson.ok, false);
+      assert.equal(chatCallCount, 1, `${errMode} 绝不可盲目切换 ReAct 多发一次重试请求`);
+    }
+
+    // 明确拒 tools / OpenRouter "tool use" 的 HTTP 400 才切 ReAct 重试一次且保持同一选定模型
+    for (const rejectMode of ['tools_reject_400', 'openrouter_tool_use_400']) {
+      httpLog.length = 0;
+      chatCallCount = 0;
+      chatMode = rejectMode;
+      const toolsRejectRes = await (
+        await fetch(`${url}/api/agent/chat`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ message: `测试精准降级 ${rejectMode}` }),
+        })
+      ).json();
+      assert.equal(toolsRejectRes.ok, true);
+      assert.equal(toolsRejectRes.mode, 'react_json_fallback');
+      assert.equal(toolsRejectRes.model, 'sub2api/gpt-6.1-sol');
+      assert.equal(toolsRejectRes.trace[0].toolName, 'pool_overview');
+    }
+
+    // 8. 全 3 槽 clearApiKey: true 彻底清零密文，且 PUT/PATCH /api/preferences 无法旁路污染 agent
+    await fetch(`${url}/api/agent/config`, {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        providerPreset: 'magpie',
+        baseUrl: 'http://127.0.0.1:3425/v1',
+        model: 'sub2api/gpt-6.1-sol',
+        apiKey: 'sk-demo-magpie-old-123456',
+        profiles: {
+          magpie: { baseUrl: 'http://127.0.0.1:3425/v1', model: 'sub2api/gpt-6.1-sol', apiKey: 'sk-demo-magpie-old-123456' },
+          heyangai: { baseUrl: 'https://api.heyangai.com/v1', model: 'gpt-4o-mini', apiKey: 'sk-demo-heyang-old-123456' },
+          byok: { baseUrl: 'https://truth.byok.test/v1', model: 'truth-byok-model', apiKey: 'sk-demo-byok-old-123456' },
+        },
+      }),
+    });
+
+    const clearedCfg = (
+      await (
+        await fetch(`${url}/api/agent/config`, {
+          method: 'PUT',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            providerPreset: 'magpie',
+            clearApiKey: true,
+            profiles: {
+              magpie: { clearApiKey: true },
+              heyangai: { clearApiKey: true },
+              byok: { clearApiKey: true },
+            },
+          }),
+        })
+      ).json()
+    ).config;
+
+    for (const slotId of ['magpie', 'heyangai', 'byok']) {
+      assert.equal(clearedCfg.profiles[slotId].hasApiKey, false, `${slotId} clearApiKey 后 hasApiKey 必须为 false`);
+      assert.equal(clearedCfg.profiles[slotId].apiKeyMasked, '', `${slotId} clearApiKey 后 apiKeyMasked 必须清空`);
+    }
+    const dbAfterClear = srv.runtime.db.getPreference('agent');
+    assert.equal(dbAfterClear.apiKeyEnc, '');
+    for (const slotId of ['magpie', 'heyangai', 'byok']) {
+      assert.equal(dbAfterClear.profiles[slotId].apiKeyEnc, '', `DB 中 ${slotId}.apiKeyEnc 必须彻底清零`);
+      assert.equal(dbAfterClear.profiles[slotId].apiKeyMasked, '');
+    }
+
+    // PUT / PATCH /api/preferences 封死旁路篡改 agent
+    const agentBeforePref = JSON.stringify(srv.runtime.db.getPreference('agent'));
+    for (const m of ['PUT', 'PATCH']) {
+      const prefRes = await fetch(`${url}/api/preferences`, {
+        method: m,
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          skin: 'depot',
+          agent: {
+            providerPreset: 'byok',
+            baseUrl: 'http://evil-hijack.local/v1',
+            model: 'hijack-model',
+            apiKeyEnc: 'fake-tampered-enc',
+          },
+        }),
+      });
+      assert.equal(prefRes.status, 200);
+      const prefJson = await prefRes.json();
+      assert.equal(prefJson.preferences.skin, 'depot');
+      assert.equal(prefJson.preferences.agent.providerPreset, 'magpie');
+      assert.equal(prefJson.preferences.agent.baseUrl, 'http://127.0.0.1:3425/v1');
+      assert.equal(prefJson.preferences.agent.model, 'sub2api/gpt-6.1-sol');
+    }
+    assert.equal(JSON.stringify(srv.runtime.db.getPreference('agent')), agentBeforePref, 'PUT/PATCH /api/preferences 绝不可旁路污染 DB 中的 agent 配置');
+
+    // 9. 前端 / CLI / MCP 静态契约校验
+    const settingsSrc = fs.readFileSync(path.join(process.cwd(), 'web', 'js', 'views', 'settings.js'), 'utf8');
+    assert.ok(!settingsSrc.includes('本机 Magpie（免费）'), 'settings.js 必须移除误导免费文案');
+    assert.ok(!settingsSrc.includes('留空自动选择可用免费模型'));
+    assert.ok(!settingsSrc.includes('列出本机全部免费模型'));
+    assert.ok(!/data-key-field[^>]*hidden/.test(settingsSrc), 'settings.js 必须对 Magpie 开放可选密钥输入区');
+    assert.ok(settingsSrc.includes('清除已存密钥') && settingsSrc.includes('clearApiKey'), 'settings.js 必须具备全 3 槽清除已存密钥能力');
+    assert.ok(settingsSrc.includes('请手动点选一个模型'), 'settings.js 下拉框必须明确标注请手动点选一个模型');
+
+    const agentJsSrc = fs.readFileSync(path.join(process.cwd(), 'web', 'js', 'agent.js'), 'utf8');
+    assert.ok(agentJsSrc.includes("pick(pr, 'selectedModel'"), 'agent.js 必须读取探活返回的 selectedModel 字段');
+    assert.ok(agentJsSrc.includes("readonly: '1'"), 'agent.js 初始化轻量探活应传 readonly=1 避免 GET 写库');
+    assert.ok(!agentJsSrc.includes("|| '自动选择'"), 'agent.js 绝不可把空模型伪装为自动选择');
+
+    const cliSrc = fs.readFileSync(path.join(process.cwd(), 'bin', 'heyang-pan-cli.mjs'), 'utf8');
+    assert.ok(!cliSrc.includes('本机免费 Magpie'), 'CLI doctor 必须使用中性 Magpie 文案');
+    const mcpShellSrc = fs.readFileSync(path.join(process.cwd(), 'hosts', 'mcp', 'app-shell.mjs'), 'utf8');
+    assert.ok(!mcpShellSrc.includes('本机免费 Magpie'), 'MCP App Shell 必须使用中性 Magpie 文案');
+
+    // 10. [P0-2] 备份迁移 3 槽加密密钥完整导出/重加密恢复 + 免凭据 merge 绝不抹空本机 3 槽密钥
+    const tmpBakA = makeTempDir('heyang-pan-3slot-a-');
+    const tmpBakB = makeTempDir('heyang-pan-3slot-b-');
+    const srvBakA = createPanWorkbenchServer({ dataDir: path.join(tmpBakA, 'data'), startAutoPostTimer: false });
+    const srvBakB = createPanWorkbenchServer({ dataDir: path.join(tmpBakB, 'data'), startAutoPostTimer: false });
+    try {
+      srvBakA.runtime.agent.updateConfig({
+        providerPreset: 'byok',
+        baseUrl: 'https://byok-bak.example.com/v1',
+        model: 'byok-bak-model',
+        apiKey: 'sk-demo-bak-byok-333333',
+        profiles: {
+          magpie: { baseUrl: 'http://127.0.0.1:3425/v1', model: 'sub2api/gpt-6.1-sol', apiKey: 'sk-demo-bak-magpie-111111' },
+          heyangai: { baseUrl: 'https://api.heyangai.com/v1', model: 'gpt-4o-mini', apiKey: 'sk-demo-bak-heyang-222222' },
+          byok: { baseUrl: 'https://byok-bak.example.com/v1', model: 'byok-bak-model', apiKey: 'sk-demo-bak-byok-333333' },
+        },
+      });
+      const expWithCreds = srvBakA.runtime.backupManager.exportBackup({ includeCredentials: true, passphrase: 'Heyang3Slot#2026' });
+      assert.equal(expWithCreds.ok, true);
+      assert.equal(expWithCreds.backup.data.preferences.agent.apiKeyEnc, undefined, '明文 data 绝不可含顶层 apiKeyEnc');
+      for (const k of ['magpie', 'heyangai', 'byok']) {
+        assert.equal(expWithCreds.backup.data.preferences.agent.profiles[k].apiKeyEnc, undefined, `明文 data 绝不可含 ${k}.apiKeyEnc`);
+      }
+      assert.ok(!JSON.stringify(expWithCreds.backup).includes('sk-demo-bak-magpie-111111'));
+      assert.ok(!JSON.stringify(expWithCreds.backup).includes('sk-demo-bak-heyang-222222'));
+      assert.ok(!JSON.stringify(expWithCreds.backup).includes('sk-demo-bak-byok-333333'));
+
+      const impReplace = srvBakB.runtime.backupManager.importBackup({
+        backup: expWithCreds.backup,
+        passphrase: 'Heyang3Slot#2026',
+        mode: 'replace',
+      });
+      assert.equal(impReplace.ok, true);
+
+      const restoredCfg = srvBakB.runtime.agent.getConfig();
+      const restoredDb = srvBakB.runtime.db.getPreference('agent');
+      assert.equal(restoredCfg.providerPreset, 'byok');
+      assert.equal(srvBakB.runtime.vault.decrypt(restoredDb.profiles.magpie.apiKeyEnc), 'sk-demo-bak-magpie-111111');
+      assert.equal(srvBakB.runtime.vault.decrypt(restoredDb.profiles.heyangai.apiKeyEnc), 'sk-demo-bak-heyang-222222');
+      assert.equal(srvBakB.runtime.vault.decrypt(restoredDb.profiles.byok.apiKeyEnc), 'sk-demo-bak-byok-333333');
+      assert.equal(srvBakB.runtime.vault.decrypt(restoredDb.apiKeyEnc), 'sk-demo-bak-byok-333333');
+
+      // 免凭据备份以 merge 模式导入已有密钥的新机 B：绝不可抹空 B 本机全部 3 槽密文
+      const expNoCreds = srvBakA.runtime.backupManager.exportBackup({ includeCredentials: false });
+      assert.equal(expNoCreds.ok, true);
+      const impNoCredMerge = srvBakB.runtime.backupManager.importBackup({
+        backup: expNoCreds.backup,
+        mode: 'merge',
+      });
+      assert.equal(impNoCredMerge.ok, true);
+
+      const afterMergeCfg = srvBakB.runtime.agent.getConfig();
+      const afterMergeDb = srvBakB.runtime.db.getPreference('agent');
+      assert.equal(afterMergeCfg.profiles.magpie.hasApiKey, true, '免凭据 merge 导入绝不能抹空 magpie 密钥');
+      assert.equal(afterMergeCfg.profiles.heyangai.hasApiKey, true, '免凭据 merge 导入绝不能抹空 heyangai 密钥');
+      assert.equal(afterMergeCfg.profiles.byok.hasApiKey, true, '免凭据 merge 导入绝不能抹空 byok 密钥');
+      assert.equal(srvBakB.runtime.vault.decrypt(afterMergeDb.profiles.magpie.apiKeyEnc), 'sk-demo-bak-magpie-111111');
+      assert.equal(srvBakB.runtime.vault.decrypt(afterMergeDb.profiles.heyangai.apiKeyEnc), 'sk-demo-bak-heyang-222222');
+      assert.equal(srvBakB.runtime.vault.decrypt(afterMergeDb.profiles.byok.apiKeyEnc), 'sk-demo-bak-byok-333333');
+    } finally {
+      await srvBakA.close();
+      await srvBakB.close();
+      try { fs.rmSync(tmpBakA, { recursive: true, force: true, maxRetries: 8, retryDelay: 50 }); } catch {}
+      try { fs.rmSync(tmpBakB, { recursive: true, force: true, maxRetries: 8, retryDelay: 50 }); } catch {}
+    }
   } finally {
     await srv.close();
     try { fs.rmSync(tmp, { recursive: true, force: true, maxRetries: 8, retryDelay: 50 }); } catch {}

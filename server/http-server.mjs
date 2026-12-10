@@ -112,7 +112,7 @@ const DEPLOY_PROFILES = Object.freeze([
     badge: '默认形态',
     isolationAllowed: true,
     authRequired: false,
-    description: '适合个人 Windows/macOS 本机运行，默认仅监听 127.0.0.1:43120，支持四重私密隔离舱与本机 Magpie 免费模型。',
+    description: '适合个人 Windows/macOS 本机运行，默认仅监听 127.0.0.1:43120，支持四重私密隔离舱与本机 Magpie / BYOK 多模型网关。',
     command: '双击 一键启动禾杨云盘工坊.bat 或运行 npm start',
   },
   {
@@ -233,13 +233,15 @@ function sanitizePreferencesForClient(prefs) {
         };
       }
     }
+    const activePreset = copy.agent.providerPreset || 'magpie';
+    const activeSlot = cleanProfiles[activePreset];
     copy.agent = {
-      providerPreset: copy.agent.providerPreset || 'magpie',
-      baseUrl: copy.agent.baseUrl || 'http://127.0.0.1:3425/v1',
-      model: copy.agent.model || '',
-      hasApiKey: Boolean(copy.agent.apiKeyEnc),
-      apiKeyHint: copy.agent.apiKeyMasked || copy.agent.apiKeyHint || '',
-      apiKeyMasked: copy.agent.apiKeyMasked || copy.agent.apiKeyHint || '',
+      providerPreset: activePreset,
+      baseUrl: activeSlot ? activeSlot.baseUrl : String(copy.agent.baseUrl || ''),
+      model: activeSlot ? activeSlot.model : String(copy.agent.model || ''),
+      hasApiKey: activeSlot ? activeSlot.hasApiKey : Boolean(copy.agent.apiKeyEnc),
+      apiKeyHint: activeSlot ? activeSlot.apiKeyMasked : (copy.agent.apiKeyMasked || copy.agent.apiKeyHint || ''),
+      apiKeyMasked: activeSlot ? activeSlot.apiKeyMasked : (copy.agent.apiKeyMasked || copy.agent.apiKeyHint || ''),
       profiles: cleanProfiles,
       temperature: Number(copy.agent.temperature ?? 0.2),
       maxSteps: Number(copy.agent.maxSteps || 6),
@@ -1994,6 +1996,8 @@ export function createPanWorkbenchRuntime(options = {}) {
           const patch = { ...(body || {}) };
           // 只读统计字段：禁止外部请求直接伪造篡改累计已释放字节
           delete patch.reclaimedBytesTotal;
+          // 封死 /preferences 旁路篡改 AI 配置：必须经由 /api/agent/config (agent.updateConfig) 分槽加密校验
+          delete patch.agent;
           if (patch.skin && !['orbital', 'depot', 'prism'].includes(patch.skin)) {
             return makeJsonResponse({ ok: false, message: '皮肤仅支持 orbital | depot | prism' }, 400);
           }
@@ -2846,7 +2850,8 @@ export function createPanWorkbenchRuntime(options = {}) {
         if (method === 'PUT' || method === 'PATCH') return makeJsonResponse({ ok: true, config: agent.updateConfig(body || {}) });
       }
       if (method === 'GET' && apiPath === '/agent/probe') {
-        return makeJsonResponse(await agent.probeModelGateway());
+        const readonly = query.get('readonly') === '1' || query.get('readonly') === 'true';
+        return makeJsonResponse(await agent.probeModelGateway({ persistToSlot: !readonly }));
       }
       if (method === 'POST' && apiPath === '/agent/test') {
         return makeJsonResponse(await agent.testSlotConnection(body || {}));
@@ -2857,7 +2862,8 @@ export function createPanWorkbenchRuntime(options = {}) {
       }
       if (method === 'POST' && apiPath === '/agent/chat') {
         const res = await agent.chat(body || {});
-        return makeJsonResponse(res, res.ok ? 200 : 502);
+        const errStatus = res.code === 'EMPTY_MESSAGE' || res.code === 'MODEL_NOT_CONFIGURED' ? 400 : 502;
+        return makeJsonResponse(res, res.ok ? 200 : errStatus);
       }
       if (method === 'GET' && apiPath === '/agent/sessions') {
         const sessions = agent.listSessions({ limit: Number(query.get('limit') || 30) });

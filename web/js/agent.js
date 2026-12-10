@@ -354,26 +354,71 @@ export function mountCockpit(el, ctx) {
     try {
       const r = await get('/agent/config');
       config = (r && r.config) || r || {};
-      const base = String(pick(config, 'baseUrl', 'base_url') || '');
-      const provider = pick(config, 'providerPreset', 'provider') || (base.includes('3425') ? 'magpie' : '');
-      const preset = asList(config, 'presets').find((p) => p.id === provider);
-      const model = pick(config, 'model', 'activeModel', 'resolvedModel') || (preset && preset.defaultModel) || '自动选择';
-      const label = provider === 'magpie' || base.includes(':3425') ? 'Magpie :3425' : provider === 'heyangai' ? '禾杨 AI 网关' : provider === 'byok' ? '自带密钥' : base.replace(/^https?:\/\//, '').slice(0, 28);
-      let conn = pick(config, 'connected', 'online', 'reachable', 'status.ok');
-      if (conn === undefined) {
-        get('/agent/probe', undefined, { timeout: 15000, allowFail: true }).then((r) => {
-          const ok = r && r.ok !== false;
-          const led = m.querySelector('.led');
-          if (led) led.className = `led ${ok ? 'on' : 'warn'}`;
-          const live = pick(r, 'model', 'activeModel', 'resolvedModel');
-          if (ok && live) m.querySelector('.ellipsis').textContent = `${live} · ${label}`;
-          m.title = ok ? '模型已连通' : (pick(r, 'message') || '模型暂未连通，可在系统设置页调整配置');
-        }).catch(() => {});
+      const provider = pick(config, 'providerPreset', 'provider') || 'magpie';
+      const activeSlot = config.profiles && config.profiles[provider];
+      const base = String((activeSlot && activeSlot.baseUrl) ?? pick(config, 'baseUrl', 'base_url') ?? '').trim();
+      const model = String((activeSlot && activeSlot.model) || pick(config, 'model', 'activeModel', 'resolvedModel') || '').trim();
+      const label = provider === 'magpie'
+        ? '本机 Magpie :3425'
+        : provider === 'heyangai'
+          ? '禾杨 AI 网关'
+          : provider === 'byok'
+            ? '自带密钥'
+            : (base ? base.replace(/^https?:\/\//, '').slice(0, 28) : '未配置通道');
+      const conn = activeSlot && typeof activeSlot.connected === 'boolean'
+        ? activeSlot.connected
+        : pick(config, 'connected', 'online', 'reachable', 'status.ok');
+
+      if (!base || !model) {
+        const missingTxt = !base ? '未填接口地址' : '未选定模型';
+        m.innerHTML = `<span class="led warn"></span><span class="ellipsis">${esc(missingTxt)} · ${esc(label)}</span>`;
+        m.title = '请前往「06 系统设置 → AI 领航副驾驶」填写接口地址、选定具体模型并保存';
+        return;
       }
-      m.innerHTML = `<span class="led ${conn === false ? 'warn' : 'on'}"></span><span class="ellipsis">${esc(model)} · ${esc(label)}</span>`;
-      m.title = conn === false ? '模型暂未连通，可在系统设置页调整配置' : '模型已就绪';
+
+      if (conn === true) {
+        m.innerHTML = `<span class="led on"></span><span class="ellipsis">${esc(model)} · ${esc(label)}</span>`;
+        m.title = '模型已连通就绪';
+        return;
+      }
+
+      if (conn === false) {
+        m.innerHTML = `<span class="led warn"></span><span class="ellipsis">${esc(model)} · ${esc(label)}</span>`;
+        m.title = '模型暂未连通，可在系统设置页调整配置';
+        return;
+      }
+
+      // connected === null / undefined（尚未测试）：绝不误亮绿灯，先呈中性态再异步轻量探测
+      m.innerHTML = `<span class="led"></span><span class="ellipsis">${esc(model)} · ${esc(label)}（待探测）</span>`;
+      m.title = '尚未测试连通性，正在轻量探测模型状态…';
+      get('/agent/probe', { readonly: '1' }, { timeout: 15000, allowFail: true }).then((pr) => {
+        const ok = Boolean(pr && pr.ok !== false);
+        const resolvedModel = String(pick(pr, 'selectedModel', 'model', 'activeModel', 'resolvedModel') || model || '').trim();
+        const modelsList = asList(pr, 'models', 'availableModels');
+        const modelFound = pr?.modelExists !== false && (!modelsList.length || !resolvedModel || modelsList.includes(resolvedModel));
+        const led = m.querySelector('.led');
+        const txtEl = m.querySelector('.ellipsis');
+        if (ok && resolvedModel && modelFound) {
+          if (led) led.className = 'led on';
+          if (txtEl) txtEl.textContent = `${resolvedModel} · ${label}`;
+          m.title = '模型已连通就绪';
+        } else if (ok && resolvedModel && !modelFound) {
+          if (led) led.className = 'led warn';
+          if (txtEl) txtEl.textContent = `${resolvedModel}（未在列表） · ${label}`;
+          m.title = pick(pr, 'message') || '网关已连通，但当前选定模型不在返回列表中，请前往设置核对';
+        } else {
+          if (led) led.className = 'led warn';
+          if (txtEl) txtEl.textContent = `${resolvedModel || '未选定模型'} · ${label}`;
+          m.title = pick(pr, 'message') || '模型暂未连通，可在系统设置页调整配置';
+        }
+      }).catch(() => {
+        const led = m.querySelector('.led');
+        if (led) led.className = 'led warn';
+        m.title = '模型探测失败，可在系统设置页测试连通';
+      });
     } catch {
-      m.innerHTML = `<span class="led off"></span><span>引擎离线 · 默认 Magpie :3425</span>`;
+      m.innerHTML = `<span class="led off"></span><span>引擎离线 · 未连接工坊服务</span>`;
+      m.title = '无法读取 AI 网关配置，请检查工坊服务是否运行';
     }
   }
 
@@ -638,7 +683,7 @@ export function mountCockpit(el, ctx) {
       ctx.navigate('settings', {
         drawer: 'engine',
         toastTitle: '已打开引擎与 AI 模型配置',
-        toastMsg: '可切换本机 Magpie / 禾杨 AI 网关 / 自带密钥',
+        toastMsg: '可切换本机网关 Magpie / 禾杨 AI 网关 / 自带密钥',
         exitCockpitFull: true,
         closeMobileCockpit: true,
       });

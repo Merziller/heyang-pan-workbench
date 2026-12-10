@@ -39,8 +39,8 @@ const DEFAULT_PROFILES = [
 ];
 
 const AI_PRESETS = [
-  { id: 'magpie', name: '本机 Magpie（免费）', baseUrl: 'http://127.0.0.1:3425/v1', desc: '默认：本机免费模型网关，零成本、数据不出本机' },
-  { id: 'heyangai', name: '禾杨 AI 网关', baseUrl: 'https://api.heyangai.com/v1', desc: '禾杨智绘托管网关，需填写访问密钥' },
+  { id: 'magpie', name: '本机网关 Magpie (:3425)', baseUrl: 'http://127.0.0.1:3425/v1', desc: '支持自由选用本机 Magpie 挂载的任意免费号池或付费模型，严格只跑你选中的模型' },
+  { id: 'heyangai', name: '禾杨 AI 网关', baseUrl: 'https://api.heyangai.com/v1', desc: '禾杨智绘托管网关，需填写访问密钥并手动选定具体模型' },
   { id: 'byok', name: '自带密钥（BYOK）', baseUrl: '', desc: '任意 OpenAI 兼容接口，自填地址、模型与密钥' },
 ];
 
@@ -155,9 +155,9 @@ export default {
     function moduleSummary(modId) {
       if (modId === 'engine') {
         const prov = pick(agentCfg, 'providerPreset', 'provider', 'preset') || 'magpie';
-        const pInfo = AI_PRESETS.find((x) => x.id === prov) || AI_PRESETS[0];
         const activeSlot = agentCfg && agentCfg.profiles && agentCfg.profiles[prov];
-        const modelName = (activeSlot && activeSlot.model) || pick(agentCfg, 'model', 'activeModel', 'resolvedModel') || pInfo.name;
+        const modelName = String((activeSlot && activeSlot.model) || pick(agentCfg, 'model', 'activeModel', 'resolvedModel') || '').trim();
+        const baseStr = String((activeSlot && activeSlot.baseUrl) ?? pick(agentCfg, 'baseUrl', 'base_url') ?? '').trim();
         const connected = activeSlot && typeof activeSlot.connected === 'boolean'
           ? activeSlot.connected
           : pick(agentCfg, 'connected', 'online', 'reachable', 'status.ok');
@@ -168,15 +168,18 @@ export default {
         const brMetric = bridgeCfg.bridgeCacheMode === 'smart'
           ? `跨盘：${brModeObj.short} ≤ ${bridgeCfg.bridgeDiskThresholdGb} GB`
           : `跨盘：${brModeObj.short}`;
-        return {
-          statusBadge: connected === true
+        const statusBadge = !baseStr || !modelName
+          ? badge('未选定模型', 'warn')
+          : connected === true
             ? badge('模型已连通', 'ok live')
             : connected === false
               ? badge('模型未连通', 'warn')
-              : badge(pInfo.id === 'magpie' ? 'Magpie 默认' : pInfo.name, 'accent plain'),
+              : badge('待测试连通', 'muted plain');
+        return {
+          statusBadge,
           metrics: [
             brMetric,
-            `模型：${String(modelName).slice(0, 22)}`,
+            modelName ? `模型：${modelName.slice(0, 22)}` : '模型：未选定（请前往配置）',
             enabledSrc !== null ? `搜索源：${enabledSrc}/${sourcesList.length} 启用` : '搜索源：加载中',
             cfOn ? '商用合规过滤：开' : '商用合规过滤：关',
           ],
@@ -496,13 +499,13 @@ export default {
         return out;
       };
       const drafts = {
-        magpie: { baseUrl: 'http://127.0.0.1:3425/v1', model: '', apiKey: '', hasApiKey: false, apiKeyMasked: '', availableModels: [], connected: null, lastTestedAt: '' },
-        heyangai: { baseUrl: 'https://api.heyangai.com/v1', model: '', apiKey: '', hasApiKey: false, apiKeyMasked: '', availableModels: [], connected: null, lastTestedAt: '' },
-        byok: { baseUrl: '', model: '', apiKey: '', hasApiKey: false, apiKeyMasked: '', availableModels: [], connected: null, lastTestedAt: '' },
+        magpie: { baseUrl: 'http://127.0.0.1:3425/v1', model: '', apiKey: '', hasApiKey: false, apiKeyMasked: '', clearApiKey: false, availableModels: [], connected: null, lastTestedAt: '' },
+        heyangai: { baseUrl: 'https://api.heyangai.com/v1', model: '', apiKey: '', hasApiKey: false, apiKeyMasked: '', clearApiKey: false, availableModels: [], connected: null, lastTestedAt: '' },
+        byok: { baseUrl: '', model: '', apiKey: '', hasApiKey: false, apiKeyMasked: '', clearApiKey: false, availableModels: [], connected: null, lastTestedAt: '' },
       };
       let activeProvider = 'magpie';
 
-      function syncDraftsFromConfig(cfg, { preserveActive = false } = {}) {
+      function syncDraftsFromConfig(cfg, { preserveActive = false, resetClearFlags = true } = {}) {
         const c = cfg || {};
         const profilesObj = (c.profiles && typeof c.profiles === 'object') ? c.profiles : {};
         const srvActiveProv = pick(c, 'providerPreset', 'provider', 'preset') || 'magpie';
@@ -513,6 +516,7 @@ export default {
           const srv = profilesObj[p.id] && typeof profilesObj[p.id] === 'object' ? profilesObj[p.id] : null;
           const isSrvActive = p.id === srvActiveProv;
           const prev = drafts[p.id];
+          const nextClear = resetClearFlags ? false : Boolean(prev.clearApiKey);
           const nextBase = (srv && srv.baseUrl !== undefined)
             ? String(srv.baseUrl || '')
             : isSrvActive
@@ -523,12 +527,12 @@ export default {
             : isSrvActive
               ? String(pick(c, 'model', 'modelId') || '')
               : prev.model;
-          const nextHasKey = srv
+          const rawHasKey = srv
             ? Boolean(srv.hasApiKey || srv.apiKeyMasked)
             : isSrvActive
               ? Boolean(c.hasApiKey || c.apiKeyMasked)
               : prev.hasApiKey;
-          const nextMasked = srv
+          const rawMasked = srv
             ? String(srv.apiKeyMasked || '')
             : isSrvActive
               ? String(c.apiKeyMasked || '')
@@ -548,8 +552,9 @@ export default {
             ...prev,
             baseUrl: nextBase,
             model: nextModel,
-            hasApiKey: nextHasKey,
-            apiKeyMasked: nextMasked,
+            hasApiKey: nextClear ? false : rawHasKey,
+            apiKeyMasked: nextClear ? '' : rawMasked,
+            clearApiKey: nextClear,
             availableModels: nextModels,
             connected: srvConn,
             lastTestedAt: nextTestedAt,
@@ -565,7 +570,10 @@ export default {
         if (!slot) return;
         if (d.baseUrl !== undefined) slot.baseUrl = String(d.baseUrl);
         if (d.model !== undefined) slot.model = String(d.model);
-        if (d.apiKey !== undefined) slot.apiKey = String(d.apiKey);
+        if (d.apiKey !== undefined) {
+          slot.apiKey = String(d.apiKey);
+          if (slot.apiKey.trim()) slot.clearApiKey = false;
+        }
       }
 
       syncDraftsFromConfig(agentCfg);
@@ -573,9 +581,7 @@ export default {
       function renderAi() {
         const c = agentCfg || {};
         const preset = AI_PRESETS.find((p) => p.id === activeProvider) || AI_PRESETS[0];
-        const slot = drafts[preset.id] || { baseUrl: preset.baseUrl, model: '', apiKey: '', hasApiKey: false, apiKeyMasked: '', availableModels: [], connected: null, lastTestedAt: '' };
-        const presetInfo = asList(c, 'presets').find((p) => p.id === preset.id);
-        const defaultModel = presetInfo ? presetInfo.defaultModel : '';
+        const slot = drafts[preset.id] || { baseUrl: preset.baseUrl, model: '', apiKey: '', hasApiKey: false, apiKeyMasked: '', clearApiKey: false, availableModels: [], connected: null, lastTestedAt: '' };
         const models = Array.isArray(slot.availableModels) ? slot.availableModels : [];
         const activeSrvProv = pick(c, 'providerPreset', 'provider', 'preset') || 'magpie';
         const statusBadges = [];
@@ -584,56 +590,88 @@ export default {
         if (preset.id !== activeSrvProv) statusBadges.push(`<span class="badge muted plain">切换后保存生效</span>`);
         $c('[data-ai-status]').innerHTML = statusBadges.join(' ');
 
-        const modelPlaceholder = preset.id === 'magpie'
-          ? (defaultModel ? `留空自动选择可用免费模型（默认 ${defaultModel}）` : '留空自动选择可用免费模型')
-          : models.length
-            ? '选择下方测出的模型或手工输入模型名'
-            : (preset.id === 'heyangai' ? (defaultModel || '选择测出的模型或手工输入，如 deepseek-chat') : '选择测出的模型或手工输入，如 gpt-4o-mini / deepseek-chat');
+        const trimmedModel = String(slot.model || '').trim();
+        const modelInList = Boolean(trimmedModel && models.includes(trimmedModel));
+        const modelPlaceholder = models.length
+          ? '请从下方列表手动点选一个模型，或输入具体模型名'
+          : preset.id === 'magpie'
+            ? '请输入具体模型名，或先「测试连通」再点选（如 sub2api/gpt-6.1-sol）'
+            : '请输入具体模型名，或先「测试连通」再点选（如 gpt-4o-mini / deepseek-chat）';
+        const probeNoticeHtml = !trimmedModel
+          ? `<span class="tiny" style="color:var(--warn);font-weight:600">${icon('alert', 'sm')} 已探测到 ${models.length} 个可用模型，请手动点选一个模型后再保存</span>`
+          : modelInList
+            ? `<span class="tiny" style="color:var(--ok);font-weight:600">${icon('okCircle', 'sm')} 已探测到 ${models.length} 个可用模型 · 当前选定「${esc(trimmedModel)}」</span>`
+            : `<span class="tiny" style="color:var(--warn);font-weight:600">${icon('alert', 'sm')} 已探测到 ${models.length} 个模型，但「${esc(trimmedModel)}」不在列表中，请核对或重新点选</span>`;
         const detectedModelsHtml = models.length ? `
           <div class="ai-detected-box" data-ai-models-box>
             <div class="row between" style="gap:8px;flex-wrap:wrap">
-              <span class="tiny" style="color:var(--ok);font-weight:600">${icon('okCircle', 'sm')} 已探测到 ${models.length} 个可用模型，点击可直接选用</span>
-              <select class="select sm mono" data-model-picker aria-label="从已探测模型快速选择" style="max-width:260px">
-                <option value="">${preset.id === 'magpie' ? '自动选择可用免费模型' : '快速选择已探测模型…'}</option>
-                ${models.map((id) => `<option value="${esc(id)}" ${id === slot.model ? 'selected' : ''}>${esc(id)}</option>`).join('')}
+              <span data-ai-probe-notice>${probeNoticeHtml}</span>
+              <select class="select sm mono" data-model-picker aria-label="从已探测模型手动点选" style="max-width:260px">
+                <option value="" ${!modelInList ? 'selected' : ''}>${trimmedModel && !modelInList ? '请手动点选或保留手填…' : '请手动点选一个模型…'}</option>
+                ${models.map((id) => `<option value="${esc(id)}" ${id === trimmedModel ? 'selected' : ''}>${esc(id)}</option>`).join('')}
               </select>
             </div>
             <div class="ai-model-chips mt-s" role="listbox" aria-label="当前预设可用模型列表">
-              ${models.slice(0, 24).map((id) => `<button type="button" class="ai-model-chip mono ${id === slot.model ? 'active' : ''}" data-pick-model="${esc(id)}" title="点击选用 ${esc(id)}">${esc(id)}</button>`).join('')}
+              ${models.slice(0, 24).map((id) => `<button type="button" class="ai-model-chip mono ${id === trimmedModel ? 'active' : ''}" data-pick-model="${esc(id)}" title="点击选用 ${esc(id)}">${esc(id)}</button>`).join('')}
               ${models.length > 24 ? `<span class="tiny muted" style="align-self:center">共 ${models.length} 个（可在右侧下拉选择全部）</span>` : ''}
             </div>
-          </div>` : `<div class="tiny muted">${preset.id === 'magpie' ? '留空自动选择可用免费模型；点「测试连通」可列出本机全部免费模型。' : '选择测出的模型或手工输入模型名；填好地址与密钥后点「测试连通」即可自动拉取可用模型列表。'}</div>`;
+          </div>` : `<div class="tiny muted">${preset.id === 'magpie' ? '支持自由选用本机 Magpie 挂载的任意免费号池或付费模型，严格只跑你选中的模型；点「测试连通」可拉取可选模型列表。' : '填好接口地址与密钥后点「测试连通」即可拉取可用模型列表，再手动点选或输入具体模型名。'}</div>`;
         const keyBadgeHtml = slot.hasApiKey
           ? `<span class="badge plain ok">已保存${slot.apiKeyMasked ? ` ${esc(slot.apiKeyMasked)}` : ''}</span>`
-          : '';
+          : slot.clearApiKey
+            ? '<span class="badge plain warn">已清空（待保存同步）</span>'
+            : '';
+        const keyPlaceholder = preset.id === 'magpie'
+          ? (slot.hasApiKey ? '已加密保存，留空保持不变；本机免鉴权可点右侧清除' : '可选，本机免鉴权时留空；如之前存过旧密钥可点右侧一键清除')
+          : (slot.hasApiKey ? '已加密保存，留空保持不变；输入新值可更新' : '请输入访问密钥（AES-256-GCM 加密）');
+        const hasAnyKey = Boolean(slot.hasApiKey || (slot.apiKey && slot.apiKey.trim()));
         $c('[data-ai]').innerHTML = `
           <form class="stack" data-ai-form autocomplete="off">
-            <div class="target-grid" style="grid-template-columns:repeat(auto-fill,minmax(150px,1fr))">
+            <div class="target-grid" style="grid-template-columns:repeat(auto-fill,minmax(160px,1fr))">
               ${AI_PRESETS.map((p) => {
                 const s = drafts[p.id];
-                const configured = p.id === 'magpie' || Boolean((s && s.baseUrl) && (s.hasApiKey || s.apiKey));
-                return `<label class="target" title="${esc(p.desc)}"><input type="radio" name="provider" value="${p.id}" ${p.id === preset.id ? 'checked' : ''}/><span class="pan-dot" style="--pan-c:var(--accent)">${icon(p.id === 'magpie' ? 'monitor' : p.id === 'heyangai' ? 'cloud' : 'key', 'sm')}</span><span>${esc(p.name)}${p.id !== 'magpie' && configured ? ' · 已配' : ''}</span>${icon('check', 'tick')}</label>`;
+                const configured = Boolean(s && String(s.baseUrl || '').trim() && String(s.model || '').trim() && (p.id === 'magpie' || s.hasApiKey || (s.apiKey && s.apiKey.trim())));
+                return `<label class="target" title="${esc(p.desc)}"><input type="radio" name="provider" value="${p.id}" ${p.id === preset.id ? 'checked' : ''}/><span class="pan-dot" style="--pan-c:var(--accent)">${icon(p.id === 'magpie' ? 'monitor' : p.id === 'heyangai' ? 'cloud' : 'key', 'sm')}</span><span>${esc(p.name)}${configured ? ' · 已配' : ''}</span>${icon('check', 'tick')}</label>`;
               }).join('')}
             </div>
             <div class="muted small" data-ai-desc>${esc(preset.desc)}（三套预设独立分槽加密记忆，模型列表互不串台）</div>
             <label class="field"><span>接口地址（OpenAI 兼容）</span><input class="input mono" name="baseUrl" value="${esc(slot.baseUrl)}" placeholder="${esc(preset.baseUrl || 'https://api.openai.com/v1')}" /></label>
             <div class="grid grid-2">
-              <label class="field"><span>模型</span><input class="input mono" name="model" value="${esc(slot.model)}" placeholder="${esc(modelPlaceholder)}" /></label>
-              <label class="field" data-key-field ${preset.id === 'magpie' ? 'hidden' : ''}><span>访问密钥 ${keyBadgeHtml}</span><input class="input mono" name="apiKey" type="password" value="${esc(slot.apiKey || '')}" placeholder="${slot.hasApiKey ? '已加密保存，留空保持不变；输入新值可更新' : '请输入访问密钥（AES-256-GCM 加密）'}" /></label>
+              <label class="field"><span>模型（必选，严格锁模执行）</span><input class="input mono" name="model" value="${esc(slot.model)}" placeholder="${esc(modelPlaceholder)}" /></label>
+              <div class="field" data-key-field>
+                <span>${preset.id === 'magpie' ? '访问密钥（可选）' : '访问密钥'} ${keyBadgeHtml}</span>
+                <div class="input-group">
+                  <input class="input mono" name="apiKey" type="password" value="${esc(slot.apiKey || '')}" placeholder="${esc(keyPlaceholder)}" />
+                  <button type="button" class="btn${hasAnyKey ? ' warn' : ''}" data-eng="ai-clear-key" ${hasAnyKey ? '' : 'disabled'} title="清除当前槽位已保存的密钥" style="flex:none;height:38px">${icon('trash', 'sm')}清除已存密钥</button>
+                </div>
+                ${preset.id === 'magpie' ? '<span class="field-hint">本机免鉴权时留空；如之前存过旧密钥可点右侧一键清除。</span>' : ''}
+              </div>
             </div>
             ${detectedModelsHtml}
             <div class="row"><button type="submit" class="btn primary">${icon('check', 'sm')}保存并切换至此模型</button><button type="button" class="btn ghost" data-eng="ai-test">${icon('zap', 'sm')}测试连通</button></div>
           </form>`;
         const form = $c('[data-ai-form]');
+        const updateProbeNotice = (chosen) => {
+          const noticeEl = form.querySelector('[data-ai-probe-notice]');
+          if (!noticeEl || !models.length) return;
+          const clean = String(chosen || '').trim();
+          const inList = Boolean(clean && models.includes(clean));
+          noticeEl.innerHTML = !clean
+            ? `<span class="tiny" style="color:var(--warn);font-weight:600">${icon('alert', 'sm')} 已探测到 ${models.length} 个可用模型，请手动点选一个模型后再保存</span>`
+            : inList
+              ? `<span class="tiny" style="color:var(--ok);font-weight:600">${icon('okCircle', 'sm')} 已探测到 ${models.length} 个可用模型 · 当前选定「${esc(clean)}」</span>`
+              : `<span class="tiny" style="color:var(--warn);font-weight:600">${icon('alert', 'sm')} 已探测到 ${models.length} 个模型，但「${esc(clean)}」不在列表中，请核对或重新点选</span>`;
+        };
         const syncPickedModel = (chosen) => {
           const inp = form.querySelector('input[name="model"]');
           if (inp) inp.value = chosen;
           drafts[activeProvider].model = chosen;
           const picker = form.querySelector('[data-model-picker]');
-          if (picker) picker.value = chosen;
+          if (picker) picker.value = models.includes(chosen) ? chosen : '';
           form.querySelectorAll('[data-pick-model]').forEach((btn) => {
             btn.classList.toggle('active', btn.dataset.pickModel === chosen);
           });
+          updateProbeNotice(chosen);
         };
         form.addEventListener('input', (e) => {
           snapshotCurrentForm();
@@ -644,6 +682,15 @@ export default {
             form.querySelectorAll('[data-pick-model]').forEach((btn) => {
               btn.classList.toggle('active', btn.dataset.pickModel === val);
             });
+            updateProbeNotice(val);
+          } else if (e.target.name === 'apiKey') {
+            const clearBtn = form.querySelector('[data-eng="ai-clear-key"]');
+            const s = drafts[activeProvider];
+            const canClear = Boolean((s && s.hasApiKey) || String(e.target.value || '').trim());
+            if (clearBtn) {
+              clearBtn.disabled = !canClear;
+              clearBtn.classList.toggle('warn', canClear);
+            }
           }
         });
         form.addEventListener('change', (e) => {
@@ -668,6 +715,18 @@ export default {
           e.preventDefault();
           snapshotCurrentForm();
           const curSlot = drafts[activeProvider];
+          const cleanBaseUrl = (curSlot.baseUrl || '').trim();
+          const cleanModel = (curSlot.model || '').trim();
+          if (!cleanBaseUrl) {
+            toast('请先填写接口地址', '当前通道的 OpenAI 兼容接口地址不能为空', 'warn');
+            form.querySelector('input[name="baseUrl"]')?.focus();
+            return;
+          }
+          if (!cleanModel) {
+            toast('请先手动选定或输入具体模型', '为防止误跑非预期模型，必须明确选定一个具体模型后再保存', 'warn');
+            form.querySelector('input[name="model"]')?.focus();
+            return;
+          }
           const profilesPatch = {};
           for (const p of AI_PRESETS) {
             const s = drafts[p.id];
@@ -676,27 +735,38 @@ export default {
               baseUrl: (s.baseUrl || '').trim(),
               model: (s.model || '').trim(),
             };
-            if (s.apiKey && s.apiKey.trim()) slotPatch.apiKey = s.apiKey.trim();
+            if (s.clearApiKey === true && !(s.apiKey && s.apiKey.trim())) {
+              slotPatch.clearApiKey = true;
+            } else if (s.apiKey && s.apiKey.trim()) {
+              slotPatch.apiKey = s.apiKey.trim();
+            }
             profilesPatch[p.id] = slotPatch;
           }
           const body = {
             providerPreset: activeProvider,
             provider: activeProvider,
-            baseUrl: (curSlot.baseUrl || '').trim(),
-            model: (curSlot.model || '').trim(),
+            baseUrl: cleanBaseUrl,
+            model: cleanModel,
             profiles: profilesPatch,
           };
-          if (curSlot.apiKey && curSlot.apiKey.trim()) body.apiKey = curSlot.apiKey.trim();
+          if (curSlot.clearApiKey === true && !(curSlot.apiKey && curSlot.apiKey.trim())) {
+            body.clearApiKey = true;
+          } else if (curSlot.apiKey && curSlot.apiKey.trim()) {
+            body.apiKey = curSlot.apiKey.trim();
+          }
           busy(form.querySelector('[type=submit]'), async () => {
             try {
               agentCfg = await put('/agent/config', body) || body;
               if (agentCfg && agentCfg.config) agentCfg = agentCfg.config;
               state.agentConfig = agentCfg;
               for (const p of AI_PRESETS) {
-                if (drafts[p.id]) drafts[p.id].apiKey = '';
+                if (drafts[p.id]) {
+                  drafts[p.id].apiKey = '';
+                  drafts[p.id].clearApiKey = false;
+                }
               }
-              syncDraftsFromConfig(agentCfg);
-              toast('模型配置已保存', `${preset.name} · ${body.baseUrl || '默认地址'}`, 'ok');
+              syncDraftsFromConfig(agentCfg, { resetClearFlags: true });
+              toast('模型配置已保存', `${preset.name} · ${cleanModel}`, 'ok');
               renderAi();
               renderGrid();
               ctx.bus.emit('agent:config', agentCfg);
@@ -780,6 +850,44 @@ export default {
             if (!ok) return;
             try { await del(`/sources/${encodeURIComponent(b.dataset.id)}`); toast('已删除搜索源', '', 'ok'); renderSources(); ctx.bus.emit('data:refresh'); } catch (err) { toastError(err); }
           });
+        } else if (act === 'ai-clear-key') {
+          snapshotCurrentForm();
+          const targetPreset = activeProvider;
+          const curSlot = drafts[targetPreset];
+          if (!curSlot) return;
+          const hadServerKey = Boolean(curSlot.hasApiKey);
+          curSlot.apiKey = '';
+          curSlot.hasApiKey = false;
+          curSlot.apiKeyMasked = '';
+          curSlot.clearApiKey = true;
+          if (hadServerKey) {
+            const activeSrvProv = pick(agentCfg, 'providerPreset', 'provider', 'preset') || 'magpie';
+            busy(b, async () => {
+              try {
+                const patchPayload = {
+                  providerPreset: activeSrvProv,
+                  profiles: { [targetPreset]: { clearApiKey: true } },
+                };
+                if (targetPreset === activeSrvProv) patchPayload.clearApiKey = true;
+                const res = await put('/agent/config', patchPayload);
+                const nextCfg = (res && res.config) || res;
+                if (nextCfg && typeof nextCfg === 'object') {
+                  agentCfg = nextCfg;
+                  state.agentConfig = agentCfg;
+                }
+                curSlot.clearApiKey = false;
+                toast('已清除已存密钥', `${(AI_PRESETS.find((p) => p.id === targetPreset) || {}).name || targetPreset} 密钥已同步清零`, 'ok');
+                renderAi();
+                renderGrid();
+                ctx.bus.emit('agent:config', agentCfg);
+              } catch (err) {
+                toastError(err, '清除密钥失败');
+              }
+            });
+          } else {
+            renderAi();
+            toast('已清空密钥输入框', '', 'info', 1800);
+          }
         } else if (act === 'ai-test') {
           busy(b, async () => {
             try {
@@ -792,7 +900,11 @@ export default {
                 baseUrl: (curSlot.baseUrl || '').trim(),
                 model: (curSlot.model || '').trim(),
               };
-              if (curSlot.apiKey && curSlot.apiKey.trim()) testPayload.apiKey = curSlot.apiKey.trim();
+              if (curSlot.clearApiKey === true && !(curSlot.apiKey && curSlot.apiKey.trim())) {
+                testPayload.clearApiKey = true;
+              } else if (curSlot.apiKey && curSlot.apiKey.trim()) {
+                testPayload.apiKey = curSlot.apiKey.trim();
+              }
 
               // 优先调用支持按槽独立探测的 POST /api/agent/test（不覆盖其他激活槽）；旧版自动降级到 GET /api/agent/probe
               let r = null;
@@ -803,7 +915,7 @@ export default {
                   const saved = await put('/agent/config', testPayload);
                   agentCfg = (saved && saved.config) || saved || agentCfg;
                   drafts[testedPreset].apiKey = '';
-                  syncDraftsFromConfig(agentCfg, { preserveActive: true });
+                  syncDraftsFromConfig(agentCfg, { preserveActive: true, resetClearFlags: false });
                   r = await get('/agent/probe', undefined, { timeout: 20000, allowFail: true });
                 } else {
                   throw err;
@@ -814,9 +926,9 @@ export default {
               const foundModels = normModelList(asList(r, 'models', 'availableModels'));
               if (r && r.config && typeof r.config === 'object') {
                 agentCfg = r.config;
-                syncDraftsFromConfig(agentCfg, { preserveActive: true });
+                syncDraftsFromConfig(agentCfg, { preserveActive: true, resetClearFlags: false });
               }
-              // 严格仅更新当前测试槽位的 connected 与 availableModels，绝不污染其他两个预设槽！
+              // 严格仅更新当前测试槽位的 connected 与 availableModels，绝不污染其他两个预设槽，也绝不把 models[0] 回填成已选模型！
               drafts[testedPreset].connected = okv;
               if (foundModels.length) {
                 drafts[testedPreset].availableModels = foundModels;
@@ -833,10 +945,15 @@ export default {
                 agentCfg = { ...agentCfg, profiles: nextProfiles };
               }
               state.agentConfig = agentCfg;
-              const detailText = foundModels.length
-                ? `已探测到 ${foundModels.length} 个可用模型，点击下方列表可直接选用`
-                : (pick(r, 'model', 'activeModel', 'resolvedModel', 'message', 'error') || '');
-              toast(okv ? '模型连通正常' : '模型未连通', detailText, okv ? 'ok' : 'warn', 3600);
+              const curModel = String(drafts[testedPreset].model || '').trim();
+              if (okv && foundModels.length && !curModel) {
+                toast('网关已连通，请手动点选一个模型', `已探测到 ${foundModels.length} 个可用模型，请在下方列表点击选用并保存`, 'ok', 4200);
+              } else if (okv && curModel && foundModels.length && !foundModels.includes(curModel)) {
+                toast('网关已连通，但当前模型不在列表中', `「${curModel}」未出现在返回的 ${foundModels.length} 个模型中，请核对或重新点选`, 'warn', 4500);
+              } else {
+                const detailText = pick(r, 'message', 'error') || (foundModels.length ? `已探测到 ${foundModels.length} 个可用模型` : (pick(r, 'selectedModel', 'model', 'activeModel', 'resolvedModel') || ''));
+                toast(okv ? '模型连通正常' : '模型未连通', detailText, okv ? 'ok' : 'warn', 3600);
+              }
               renderAi();
               renderGrid();
               ctx.bus.emit('agent:config', agentCfg);

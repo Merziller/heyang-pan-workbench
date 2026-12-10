@@ -61,6 +61,11 @@ function stripEncryptedPrefFields(prefs) {
   }
   if (copy.agent) {
     delete copy.agent.apiKeyEnc;
+    if (copy.agent.profiles && typeof copy.agent.profiles === 'object') {
+      for (const p of Object.values(copy.agent.profiles)) {
+        if (p && typeof p === 'object') delete p.apiKeyEnc;
+      }
+    }
   }
   if (copy.remoteAccess) {
     delete copy.remoteAccess.mobileTokenEnc;
@@ -174,6 +179,15 @@ export class BackupMigrateManager {
 
     let encryptedSecrets = null;
     if (withCreds) {
+      const rawAgent = rawPrefs.agent && typeof rawPrefs.agent === 'object' ? rawPrefs.agent : {};
+      const rawAgentProfiles = rawAgent.profiles && typeof rawAgent.profiles === 'object' ? rawAgent.profiles : {};
+      const agentProfileApiKeys = {};
+      for (const slotKey of ['magpie', 'heyangai', 'byok']) {
+        const encVal = rawAgentProfiles[slotKey]?.apiKeyEnc || '';
+        agentProfileApiKeys[slotKey] = encVal ? this._decryptLocalSafe(encVal) : '';
+      }
+      const activePreset = String(rawAgent.providerPreset || 'magpie');
+      const fallbackTopAgentKey = rawAgent.apiKeyEnc ? this._decryptLocalSafe(rawAgent.apiKeyEnc) : '';
       const secretsBundle = {
         poolCredentials: Object.fromEntries(
           accounts.filter((a) => a.credential_enc).map((a) => [a.id, this._decryptLocalSafe(a.credential_enc)])
@@ -193,7 +207,8 @@ export class BackupMigrateManager {
             ])
         ),
         notifyChannels: this.notifier ? this.notifier.exportDecryptedSecrets() : {},
-        agentApiKey: rawPrefs.agent?.apiKeyEnc ? this._decryptLocalSafe(rawPrefs.agent.apiKeyEnc) : '',
+        agentApiKey: agentProfileApiKeys[activePreset] || fallbackTopAgentKey,
+        agentProfileApiKeys,
         opcToken: rawPrefs.opc?.tokenEnc ? this._decryptLocalSafe(rawPrefs.opc.tokenEnc) : '',
       };
       encryptedSecrets = encryptSecretsWithPassphrase(secretsBundle, cleanPass);
@@ -292,14 +307,61 @@ export class BackupMigrateManager {
         this.db.db.exec('DELETE FROM library_links; DELETE FROM library_items; DELETE FROM search_sources; DELETE FROM pool_accounts; DELETE FROM autopost_tasks; DELETE FROM promo_templates WHERE is_builtin = 0;');
       }
 
-      // 1. 恢复偏好（含重新加密后的 agentApiKey / opcToken）
+      // 1. 恢复偏好（按 3 槽严格合并/重新加密 agentProfileApiKeys，merge 模式绝不抹空本机已有槽位密钥）
       if (d.preferences && typeof d.preferences === 'object') {
         const nextPrefs = structuredClone(d.preferences);
-        if (decryptedSecrets?.agentApiKey) {
+        if (nextPrefs.agent && typeof nextPrefs.agent === 'object') {
+          const curAgent = this.db.getPreference('agent') || {};
+          const curProfiles = curAgent.profiles && typeof curAgent.profiles === 'object' ? curAgent.profiles : {};
+          const incAgent = structuredClone(nextPrefs.agent);
+          const incProfiles = incAgent.profiles && typeof incAgent.profiles === 'object' ? incAgent.profiles : {};
+          const activePreset = String(incAgent.providerPreset || curAgent.providerPreset || 'magpie');
+          const decProfileKeys =
+            decryptedSecrets?.agentProfileApiKeys && typeof decryptedSecrets.agentProfileApiKeys === 'object'
+              ? decryptedSecrets.agentProfileApiKeys
+              : null;
+          const slotKeys = new Set(['magpie', 'heyangai', 'byok', ...Object.keys(curProfiles), ...Object.keys(incProfiles)]);
+          const mergedProfiles = {};
+          for (const k of slotKeys) {
+            const curSlot = curProfiles[k] && typeof curProfiles[k] === 'object' ? curProfiles[k] : {};
+            const incSlot = incProfiles[k] && typeof incProfiles[k] === 'object' ? incProfiles[k] : {};
+            const mergedSlot = restoreMode === 'merge' ? { ...curSlot, ...incSlot } : { ...incSlot };
+            if (!incProfiles[k] && !incAgent.profiles && k === activePreset) {
+              if (mergedSlot.baseUrl === undefined && incAgent.baseUrl !== undefined) mergedSlot.baseUrl = incAgent.baseUrl;
+              if (mergedSlot.model === undefined && incAgent.model !== undefined) mergedSlot.model = incAgent.model;
+            }
+            let restoredPlain = decProfileKeys ? String(decProfileKeys[k] || '') : '';
+            if (!restoredPlain && !decProfileKeys && k === activePreset && decryptedSecrets?.agentApiKey) {
+              restoredPlain = String(decryptedSecrets.agentApiKey);
+            }
+            if (restoredPlain) {
+              const hint = buildCredentialHint(restoredPlain);
+              mergedSlot.apiKeyEnc = this.vault.encrypt(restoredPlain);
+              mergedSlot.apiKeyMasked = hint;
+              mergedSlot.apiKeyHint = hint;
+            } else if (restoreMode === 'merge' && curSlot.apiKeyEnc) {
+              // 免凭据 merge 导入：严格保留本机已有槽位密文与掩码，绝不抹空
+              mergedSlot.apiKeyEnc = curSlot.apiKeyEnc;
+              mergedSlot.apiKeyMasked = curSlot.apiKeyMasked || curSlot.apiKeyHint || '';
+              if (curSlot.apiKeyHint) mergedSlot.apiKeyHint = curSlot.apiKeyHint;
+            } else {
+              mergedSlot.apiKeyEnc = '';
+              mergedSlot.apiKeyMasked = '';
+              if ('apiKeyHint' in mergedSlot) mergedSlot.apiKeyHint = '';
+            }
+            mergedProfiles[k] = mergedSlot;
+          }
+          const activeMerged = mergedProfiles[activePreset] || {};
           nextPrefs.agent = {
-            ...(nextPrefs.agent || {}),
-            apiKeyEnc: this.vault.encrypt(decryptedSecrets.agentApiKey),
-            apiKeyHint: buildCredentialHint(decryptedSecrets.agentApiKey),
+            ...(restoreMode === 'merge' ? curAgent : {}),
+            ...incAgent,
+            providerPreset: activePreset,
+            baseUrl: activeMerged.baseUrl ?? incAgent.baseUrl ?? '',
+            model: activeMerged.model ?? incAgent.model ?? '',
+            apiKeyEnc: activeMerged.apiKeyEnc || '',
+            apiKeyHint: activeMerged.apiKeyMasked || '',
+            apiKeyMasked: activeMerged.apiKeyMasked || '',
+            profiles: mergedProfiles,
           };
         }
         if (decryptedSecrets?.opcToken) {

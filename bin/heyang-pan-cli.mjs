@@ -119,6 +119,7 @@ async function cmdDoctor(args) {
     tools: { ffmpeg, ffprobe, rclone },
     services: {
       workbench: { url: baseUrl, alive: workbench.alive, status: workbench.status },
+      magpieGateway: { url: 'http://127.0.0.1:3425/v1', reachable: magpie.reachable },
       magpieFreeLlm: { url: 'http://127.0.0.1:3425/v1', reachable: magpie.reachable },
     },
     paths: {
@@ -141,7 +142,7 @@ async function cmdDoctor(args) {
   process.stdout.write(`${mark(ffprobe.installed)} FFprobe: ${ffprobe.installed ? `${ffprobe.version} [${ffprobe.source}]` : '未检测到'}\n`)
   process.stdout.write(`${mark(rclone.installed)} rclone: ${rclone.installed ? `${rclone.version} [${rclone.source}]` : '未检测到（可运行 npm run setup-deps 自动补齐；Google Drive 亦支持免装 OAuth 2.0）'}\n`)
   process.stdout.write(`${mark(workbench.alive)} 工作台服务 (${baseUrl}): ${workbench.alive ? '运行中' : '未启动（可执行 heyang-pan studio --open）'}\n`)
-  process.stdout.write(`${mark(magpie.reachable)} 本机免费 Magpie (:3425): ${magpie.reachable ? '在线' : '未运行（可在设置页切换其他模型）'}\n`)
+  process.stdout.write(`${mark(magpie.reachable)} 本机网关 Magpie (:3425): ${magpie.reachable ? '在线（支持免费号池与付费模型）' : '未运行（可在设置页切换其他模型）'}\n`)
 }
 
 async function cmdSetupDeps(args) {
