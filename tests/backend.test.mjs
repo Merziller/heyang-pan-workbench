@@ -13187,3 +13187,131 @@ test('62. [#785 跨模型审校 19 项全量回归] 负/垃圾时间戳防秒删
     try { fs.rmSync(tmp, { recursive: true, force: true }); } catch {}
   }
 });
+
+test('63. 通用 PanBot SPA 分享站协议自动适配（/u/<uid> 与 /s/<code>，零硬编码域名，过滤失效/违规项）', async () => {
+  const tmp = makeTempDir('heyang-pan-panbot-');
+  const mockHttp = async (rawUrl) => {
+    const u = String(rawUrl || '');
+    if (u.startsWith('https://share-hub.example.test/u/DEMO88')) {
+      return {
+        ok: true,
+        status: 200,
+        headers: { get: (k) => (k.toLowerCase() === 'content-type' ? 'text/html; charset=utf-8' : null) },
+        text: async () => '<!DOCTYPE html><html><body><div id="app"></div><script type="module" src="/assets/index.js"></script></body></html>',
+      };
+    }
+    if (u.startsWith('https://share-hub.example.test/api/v1/users/DEMO88/subscription-codes')) {
+      return mockJsonRes({
+        code: 200,
+        message: '操作成功',
+        data: {
+          list: [
+            { code: 'CODE_AI01', library_name: 'AI学习资料', category_name: '合集', is_valid: true, is_expired: false, is_banned: false },
+            { code: 'CODE_DEAD', library_name: '过期库', category_name: '旧', is_valid: false, is_expired: true, is_banned: false },
+          ],
+        },
+      });
+    }
+    if (u.startsWith('https://share-hub.example.test/api/v1/subscription-codes/CODE_AI01/shares')) {
+      return mockJsonRes({
+        code: 200,
+        message: '操作成功',
+        data: {
+          total: 2,
+          list: [
+            {
+              id: 's1',
+              title: '---------\nAI 零基础实战训练营\n包含完整课件',
+              share_url: 'https://pan.quark.cn/s/panbotdemo001',
+              passcode: 'ab12',
+              drive_type: 'quark',
+              total_size: 2 * 1024 * 1024 * 1024,
+              status: 'active',
+              category_name: '合集',
+              updated_at: 1796000000,
+            },
+            {
+              id: 's2',
+              title: '已失效链接应被过滤',
+              share_url: 'https://pan.baidu.com/s/1invalid00000',
+              passcode: '',
+              drive_type: 'baidu',
+              total_size: 100,
+              status: 'violated',
+              category_name: '合集',
+              updated_at: 1796000000,
+            },
+          ],
+        },
+      });
+    }
+    if (u.startsWith('https://plain-html.example.test/page')) {
+      return {
+        ok: true,
+        status: 200,
+        headers: { get: (k) => (k.toLowerCase() === 'content-type' ? 'text/html; charset=utf-8' : null) },
+        text: async () => '<html><body>普通网页不是JSON</body></html>',
+      };
+    }
+    return mockJsonRes({ code: 404 }, 404);
+  };
+
+  const srv = createPanWorkbenchServer({ dataDir: path.join(tmp, 'data'), httpClient: mockHttp, startAutoPostTimer: false });
+  const { url } = await srv.listen(0, '127.0.0.1');
+  try {
+    // 1. 用户以 custom_json 添加 /u/<uid> SPA 分享站，点击测试自动走 PanBot 协议并命中有效资源
+    const addRes = await (
+      await fetch(`${url}/api/sources`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          name: '测试盘Bot用户站',
+          type: 'custom_json',
+          baseUrl: 'https://share-hub.example.test/u/DEMO88',
+        }),
+      })
+    ).json();
+    assert.equal(addRes.ok, true);
+
+    const testRes = await (
+      await fetch(`${url}/api/sources/${addRes.source.id}/test`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{}' })
+    ).json();
+    assert.equal(testRes.ok, true, `PanBot SPA 分享站测试应自动连通: ${JSON.stringify(testRes)}`);
+    assert.equal(testRes.sampleCount, 1, '应仅保留 active 条目并过滤 violated 与过期订阅码');
+
+    // 2. 实际搜索命中并校验标题清洗与提取码
+    const searchRes = await (
+      await fetch(`${url}/api/discover/search`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ query: 'AI', sourceIds: [addRes.source.id], prioritizeLibrary: false, checkLinks: false }),
+      })
+    ).json();
+    assert.equal(searchRes.ok, true);
+    assert.equal(searchRes.items.length, 1);
+    assert.equal(searchRes.items[0].title, 'AI 零基础实战训练营');
+    assert.equal(searchRes.items[0].passcode, 'ab12');
+    assert.equal(searchRes.items[0].provider, 'quark');
+
+    // 3. 非 PanBot 普通 HTML 网页选 custom_json 应给出清晰中文提示而非生硬 HTTP 200
+    const badRes = await (
+      await fetch(`${url}/api/sources`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          name: '普通HTML误选JSON',
+          type: 'custom_json',
+          baseUrl: 'https://plain-html.example.test/page',
+        }),
+      })
+    ).json();
+    const badTest = await (
+      await fetch(`${url}/api/sources/${badRes.source.id}/test`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{}' })
+    ).json();
+    assert.equal(badTest.ok, false);
+    assert.ok(String(badTest.error || '').includes('HTML 网页'), `应明确提示返回了 HTML 网页: ${badTest.error}`);
+  } finally {
+    await srv.close();
+    try { fs.rmSync(tmp, { recursive: true, force: true }); } catch {}
+  }
+});

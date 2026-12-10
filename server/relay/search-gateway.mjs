@@ -2247,6 +2247,45 @@ export const OFFICIAL_DEFAULT_HUB_SOURCE = Object.freeze({
   recommended: true,
 });
 
+export function parsePanBotShareSiteUrl(rawUrl = '') {
+  const s = String(rawUrl || '').trim();
+  if (!/^https?:\/\//i.test(s)) return null;
+  try {
+    const u = new URL(s);
+    const cleanPath = u.pathname.replace(/\/+$/, '');
+    const m = cleanPath.match(/^\/(u|s)\/([A-Za-z0-9_-]{3,48})$/);
+    if (!m) return null;
+    return {
+      origin: u.origin,
+      mode: m[1] === 'u' ? 'user' : 'code',
+      id: m[2],
+      canonicalUrl: `${u.origin}/${m[1]}/${m[2]}`,
+    };
+  } catch {
+    return null;
+  }
+}
+
+function normalizePanBotDriveType(rawType = '') {
+  const t = String(rawType || '').trim().toLowerCase();
+  if (t === 'cmcc' || t === '139' || t === 'mobile') return 'caiyun';
+  if (t === 'alipan' || t === 'ali') return 'aliyun';
+  if (t === 'pan115') return '115';
+  if (t === 'pan123') return '123';
+  return t;
+}
+
+function splitPanBotTitleAndSummary(rawTitle = '', rawDesc = '') {
+  const lines = String(rawTitle || '')
+    .split(/\r?\n/)
+    .map((x) => x.trim())
+    .filter((x) => x && !/^[-_=*~·—•=+]{2,}$/.test(x));
+  const title = (lines[0] || String(rawTitle || '').trim()).slice(0, 220);
+  const extra = lines.slice(1).join(' ');
+  const summary = [extra, String(rawDesc || '').trim()].filter(Boolean).join(' ').slice(0, 240);
+  return { title, summary };
+}
+
 export class SearchGateway {
   constructor({ db, vault, library = null, httpClient = null, eventBus = null } = {}) {
     this.db = db;
@@ -2255,6 +2294,7 @@ export class SearchGateway {
     this.httpClient = typeof httpClient === 'function' ? httpClient : defaultHttpClient;
     this.eventBus = eventBus;
     this._detailResolveCache = new Map();
+    this._panBotCodeCache = new Map();
   }
 
   /**
@@ -3172,7 +3212,13 @@ export class SearchGateway {
       }
     }
 
-    // 4. 净化版网页表单回退（严格剥离热搜按钮与脚本区，严禁输出任何 HTML 标签标题）
+    // 4. 通用 PanBot SPA 分享站协议自动兜底（/u/<uid> 或 /s/<code>，零硬编码域名）
+    const panBotFallback = await this._tryQueryPanBotShareSite(row, keyword, { limit: 60, onSourceProgress });
+    if (panBotFallback.matched) {
+      return panBotFallback.hits;
+    }
+
+    // 5. 净化版网页表单回退（严格剥离热搜按钮与脚本区，严禁输出任何 HTML 标签标题）
     const htmlUrl = new URL(base);
     htmlUrl.searchParams.set('keyword', keyword);
     htmlUrl.searchParams.set('q', keyword);
@@ -3180,6 +3226,134 @@ export class SearchGateway {
     const parsed = await readHttpResponse(raw);
     if (!parsed.ok) throw new Error(`HTTP ${parsed.status}`);
     return this._extractHitsFromSanitizedHtml(parsed.text, keyword, row);
+  }
+
+  /**
+   * 通用 PanBot 类 SPA 分享站（/u/<unique_id> 与 /s/<code>）公开 JSON 接口适配器：
+   * 1. 不硬编码任何第三方域名，仅对符合标准路径规范且响应 /api/v1/users/<uid>/subscription-codes 或 /api/v1/subscription-codes/<code>/shares 的站点生效；
+   * 2. 自动缓存站长公开订阅码列表 10 分钟、并发受控检索、过滤失效/违规条目并提取标题、提取码与网盘类型。
+   */
+  async _tryQueryPanBotShareSite(row, keyword = '', { limit = 60, onSourceProgress = null } = {}) {
+    const targetInfo = parsePanBotShareSiteUrl(row?.base_url || '');
+    if (!targetInfo) return { matched: false, hits: [], codeCount: 0 };
+
+    const timeoutMs = Math.max(4000, Math.min(20000, Number(row?.timeout_ms || 12000)));
+    const visitorId = crypto.randomUUID();
+    const headers = this._buildHeaders(row, {
+      Accept: 'application/json, text/plain, */*',
+      Referer: `${targetInfo.canonicalUrl}`,
+      'X-Visitor-Id': visitorId,
+    });
+
+    let activeCodes = [];
+    if (targetInfo.mode === 'user') {
+      const cacheKey = `${targetInfo.origin}/u/${targetInfo.id}`;
+      const cached = this._panBotCodeCache.get(cacheKey);
+      if (cached && Date.now() - cached.ts < 10 * 60 * 1000 && Array.isArray(cached.codes)) {
+        activeCodes = cached.codes;
+      } else {
+        const metaUrl = `${targetInfo.origin}/api/v1/users/${encodeURIComponent(targetInfo.id)}/subscription-codes`;
+        try {
+          const rawMeta = await this.httpClient(metaUrl, { method: 'GET', headers, timeoutMs });
+          const parsedMeta = await readHttpResponse(rawMeta);
+          const list = parsedMeta?.json?.data?.list;
+          if (!parsedMeta?.ok || parsedMeta?.json?.code !== 200 || !Array.isArray(list)) {
+            return { matched: false, hits: [], codeCount: 0 };
+          }
+          activeCodes = list
+            .filter((item) => item && item.code && item.is_valid !== false && !item.is_expired && !item.is_banned)
+            .map((item) => ({
+              code: String(item.code).trim(),
+              libraryName: String(item.library_name || item.share_title || '').trim(),
+              categoryName: String(item.category_name || '').trim(),
+            }))
+            .filter((item) => item.code);
+          this._panBotCodeCache.set(cacheKey, { ts: Date.now(), codes: activeCodes });
+        } catch {
+          return { matched: false, hits: [], codeCount: 0 };
+        }
+      }
+      if (activeCodes.length === 0) {
+        return { matched: true, hits: [], codeCount: 0, protocol: 'panbot_share_v1' };
+      }
+    } else {
+      activeCodes = [{ code: targetInfo.id, libraryName: '', categoryName: '' }];
+    }
+
+    const cleanKw = String(keyword || '').trim();
+    const targetLimit = Math.max(10, Math.min(120, Number(limit || 60)));
+    const pageSize = cleanKw ? 20 : 8;
+    const codesToQuery = cleanKw ? activeCodes : activeCodes.slice(0, 8);
+    const concurrency = Math.min(8, Math.max(1, codesToQuery.length));
+    let cursor = 0;
+    let verifiedApi = targetInfo.mode === 'user';
+    const seenUrls = new Set();
+    const hits = [];
+
+    const worker = async () => {
+      while (cursor < codesToQuery.length) {
+        if (hits.length >= targetLimit) break;
+        const entry = codesToQuery[cursor++];
+        const ep = new URL(`${targetInfo.origin}/api/v1/subscription-codes/${encodeURIComponent(entry.code)}/shares`);
+        ep.searchParams.set('page', '1');
+        ep.searchParams.set('page_size', String(pageSize));
+        if (cleanKw) ep.searchParams.set('keyword', cleanKw);
+        try {
+          const raw = await this.httpClient(ep.toString(), { method: 'GET', headers, timeoutMs });
+          const parsed = await readHttpResponse(raw);
+          const rows = parsed?.json?.data?.list;
+          if (!parsed?.ok || parsed?.json?.code !== 200 || !Array.isArray(rows)) continue;
+          verifiedApi = true;
+          for (const item of rows) {
+            if (!item || !item.share_url) continue;
+            const st = String(item.status || '').toLowerCase();
+            if (st === 'invalid' || st === 'expired' || st === 'violated') continue;
+            const cleanUrl = cleanShareUrl(item.share_url);
+            if (!cleanUrl || seenUrls.has(cleanUrl)) continue;
+            seenUrls.add(cleanUrl);
+            const { title, summary } = splitPanBotTitleAndSummary(item.title, item.description);
+            const tsVal = item.updated_at || item.refreshed_at || item.share_time || item.created_at || '';
+            const hit = normalizeSearchHit(
+              {
+                title,
+                summary,
+                shareUrl: cleanUrl,
+                passcode: String(item.passcode || '').trim(),
+                provider: normalizePanBotDriveType(item.drive_type),
+                sizeBytes: Number(item.total_size || 0),
+                category: [entry.libraryName, item.category_name || entry.categoryName].filter(Boolean).join(' / '),
+                updatedAt: tsVal ? String(tsVal) : '',
+                publishedAt: item.created_at ? String(item.created_at) : '',
+                subSource: 'panbot_share_v1',
+                channelName: entry.libraryName || entry.categoryName || '',
+                fileCount: Number(item.file_count || 0),
+              },
+              { sourceId: row.id, sourceName: row.name }
+            );
+            if (hit) hits.push(hit);
+            if (hits.length >= targetLimit) break;
+          }
+          if (typeof onSourceProgress === 'function' && hits.length > 0) {
+            onSourceProgress({
+              count: hits.length,
+              lastTitle: hits[hits.length - 1]?.title || '',
+              message: `正在同步 [${row.name}] 公开资源库（已命中 ${hits.length} 条）...`,
+            });
+          }
+        } catch {
+          // 单个分类码失败不阻断其余分类库
+        }
+      }
+    };
+
+    await Promise.all(Array.from({ length: concurrency }, () => worker()));
+    if (!verifiedApi) return { matched: false, hits: [], codeCount: 0 };
+    return {
+      matched: true,
+      hits: hits.slice(0, targetLimit),
+      codeCount: activeCodes.length,
+      protocol: 'panbot_share_v1',
+    };
   }
 
   async _queryPanSouJson(row, keyword) {
@@ -3204,10 +3378,12 @@ export class SearchGateway {
       const extracted = this._extractHitsFromJsonPayload(parsed.json, row, keyword);
       if (Array.isArray(extracted)) return extracted;
     }
+    const panBotRes = await this._tryQueryPanBotShareSite(row, keyword);
+    if (panBotRes.matched) return panBotRes.hits;
     throw new Error(`PanSou / Hub JSON 接口返回异常 HTTP ${lastStatus}`);
   }
 
-  async _queryCustomJson(row, keyword) {
+  async _queryCustomJson(row, keyword, { limit = 60, onSourceProgress = null } = {}) {
     const mapping = safeJsonParse(row.mapping_json, {});
     const method = String(mapping.method || 'GET').toUpperCase();
     const queryParam = String(mapping.queryParam || 'q');
@@ -3228,7 +3404,16 @@ export class SearchGateway {
 
     const raw = await this.httpClient(targetUrl, { method, headers, body, timeoutMs: Number(row.timeout_ms || 12000) });
     const parsed = await readHttpResponse(raw);
-    if (!parsed.ok || !parsed.json) throw new Error(`自定义 JSON 源异常 HTTP ${parsed.status}`);
+    if (!parsed.ok || !parsed.json) {
+      const panBotRes = await this._tryQueryPanBotShareSite(row, keyword, { limit, onSourceProgress });
+      if (panBotRes.matched) return panBotRes.hits;
+      const ct = String(readHeader(parsed.headers, 'content-type') || '');
+      const bodyHead = String(parsed.text || '').trim().slice(0, 200);
+      if (parsed.ok && (/text\/html/i.test(ct) || /^<(?:!doctype|html|head|body)\b/i.test(bodyHead))) {
+        throw new Error('目标地址返回的是 HTML 网页而非 JSON 接口（若为普通网页站请改选「个人网页源 custom_html」，若为单页 SPA 分享站需提供公开接口）');
+      }
+      throw new Error(`自定义 JSON 源异常 HTTP ${parsed.status}`);
+    }
 
     const list = mapping.itemsPath ? extractByPath(parsed.json, mapping.itemsPath) : parsed.json;
     if (!Array.isArray(list)) return [];
@@ -4315,6 +4500,16 @@ export class SearchGateway {
   async _queryCustomHtmlSource(row, keyword, { limit = 40, maxListPages = 1, lazyDetail = false, onSourceProgress = null } = {}) {
     const mapping = safeJsonParse(row.mapping_json, {});
     const template = String(mapping.searchUrlTemplate || row.base_url || '').trim();
+    if (!template.includes('{keyword}') && !template.includes('{query}') && parsePanBotShareSiteUrl(template)) {
+      const panBotRes = await this._tryQueryPanBotShareSite(
+        { ...row, base_url: template },
+        keyword,
+        { limit: Math.max(20, Number(limit || 40)), onSourceProgress }
+      );
+      if (panBotRes.matched) {
+        return { hits: panBotRes.hits, pagination: null, warning: '' };
+      }
+    }
     const siteUrl = String(mapping.siteUrl || '').trim();
     const charset = normalizeCustomCharset(mapping.charset || 'auto');
     const queryEncoding = normalizeCustomQueryEncoding(mapping.queryEncoding || 'auto');
@@ -4566,7 +4761,7 @@ export class SearchGateway {
       let warning = '';
       if (row.type === 'pan_relay') hits = await this._queryPanRelay(row, keyword, { onSourceProgress });
       else if (row.type === 'pansou_json') hits = await this._queryPanSouJson(row, keyword);
-      else if (row.type === 'custom_json') hits = await this._queryCustomJson(row, keyword);
+      else if (row.type === 'custom_json') hits = await this._queryCustomJson(row, keyword, { limit, onSourceProgress });
       else if (row.type === 'custom_html') {
         const customRes = await this._queryCustomHtmlSource(row, keyword, { limit, maxListPages, lazyDetail, onSourceProgress });
         hits = Array.isArray(customRes) ? customRes : (customRes?.hits || []);
@@ -4685,6 +4880,16 @@ export class SearchGateway {
       }
     }
 
+    const panBotRes = await this._tryQueryPanBotShareSite(row, keyword, { limit: 20 });
+    if (panBotRes.matched) {
+      return {
+        ok: true,
+        protocol: 'panbot_share_v1',
+        endpoint: `${parsePanBotShareSiteUrl(row.base_url)?.origin || apiRoot}/api/v1`,
+        hits: panBotRes.hits,
+      };
+    }
+
     return {
       ok: false,
       code: 'STREAM_API_UNREACHABLE',
@@ -4698,8 +4903,10 @@ export class SearchGateway {
     if (!row) return { ok: false, message: '搜索源不存在' };
     const started = Date.now();
     const mapping = safeJsonParse(row.mapping_json, {});
+    const isPanBotSite = Boolean(parsePanBotShareSiteUrl(row.base_url));
     const isChineseHub =
       row.type === 'pansou_json' ||
+      isPanBotSite ||
       Boolean(mapping?.officialDefault) ||
       /so\.heyangai\.com/i.test(String(row.base_url || ''));
     const defaultProbeKw =
