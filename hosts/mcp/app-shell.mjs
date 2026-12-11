@@ -640,7 +640,7 @@ export function buildMcpAppHtml({ port = 43120 } = {}) {
   async function bootstrap() {
     try {
       const initRes = await rpcRequest('ui/initialize', {
-        appInfo: { name: 'heyang-pan-workbench', version: '1.0.0' },
+        appInfo: { name: 'heyang-pan-workbench', version: '1.2.0' },
         appCapabilities: {},
         protocolVersion: '2026-01-26',
       });

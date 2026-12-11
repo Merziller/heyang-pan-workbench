@@ -215,7 +215,7 @@ export const AGENT_TOOL_TOPOLOGY_MAP = Object.freeze({
   relay_to_pool: { stage: 5, label: '智能双轨跨盘同步', providers: ['quark', 'baidu'] },
   generate_promo_copy: { stage: 5, label: '多盘推广文案生成', providers: ['quark', 'baidu'] },
   batch_rename_cloud_files: { stage: 3, label: '云端批量重命名', providers: ['quark', 'baidu', 'uc', 'aliyun'] },
-  render_platform_promo: { stage: 5, label: '7大平台高定文案排版', providers: ['quark', 'baidu'] },
+  render_platform_promo: { stage: 5, label: '9大平台高定文案排版', providers: ['quark', 'baidu'] },
   send_test_notification: { stage: 5, label: '多渠道实时通知测试', providers: ['hub'] },
   export_backup_summary: { stage: 4, label: '备份快照与换机摘要', providers: ['local'] },
   configure_brand_kit: { stage: 3, label: '品牌配套件策略配置', providers: ['local'] },
@@ -760,7 +760,7 @@ export class PanAgentRuntime {
       },
       {
         name: 'generate_promo_copy',
-        description: '为资料库条目一键生成高转化爆款成品推广文案（自动结合标题、品类、规格与多网盘提取码，支持小红书/QQ群/微信朋友圈/知乎/B站/贴吧/微博 7 平台差异化话术，返回完整正文与 copyBlocks）。',
+        description: '为资料库条目一键生成高转化爆款成品推广文案（自动结合标题、品类、规格与多网盘提取码，支持小红书/抖音/闲鱼/QQ群/腾讯频道/微信朋友圈/知乎/B站/贴吧/微博 9 大平台差异化话术，返回完整正文与 copyBlocks）。',
         parameters: {
           type: 'object',
           properties: {
@@ -942,11 +942,11 @@ export class PanAgentRuntime {
       },
       {
         name: 'render_platform_promo',
-        description: '使用 7 大平台专属高定排版模板（qq_group/tieba/weibo/zhihu/qq_channel/bilibili/xiaohongshu）渲染多网盘推广文案。',
+        description: '使用 9 大平台专属高定排版模板（qq_group/tieba/weibo/zhihu/qq_channel/bilibili/xiaohongshu/douyin/xianyu）渲染多网盘推广文案。',
         parameters: {
           type: 'object',
           properties: {
-            platform: { type: 'string', description: '平台：qq_group | tieba | weibo | zhihu | qq_channel | bilibili | xiaohongshu' },
+            platform: { type: 'string', description: '平台：qq_group | tieba | weibo | zhihu | qq_channel | bilibili | xiaohongshu | douyin | xianyu' },
             templateId: { type: 'string', description: '可选自定义模板 ID' },
             itemIds: { type: 'array', items: { type: 'string' }, description: '可选资料 ID 列表' },
             extraHashtags: { type: 'array', items: { type: 'string' }, description: '可选附加话题标签' },

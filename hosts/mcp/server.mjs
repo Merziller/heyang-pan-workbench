@@ -22,7 +22,7 @@ import { buildMcpAppHtml } from './app-shell.mjs'
 
 export const SERVER_INFO = Object.freeze({
   name: 'heyang-pan-workbench',
-  version: '1.1.1',
+  version: '1.2.0',
   title: '禾杨云盘工坊 (Heyang CloudDrive Studio)',
 })
 
@@ -852,12 +852,12 @@ export function buildMcpTools() {
     },
     {
       name: 'render_platform_promo',
-      title: '7 大平台高定排版文案生成',
-      description: '使用 QQ 群 / 贴吧 / 微博 / 知乎 / 腾讯频道 / B站 / 小红书 7 大专属模板一键渲染资料库多网盘推广文案。',
+      title: '9 大平台高定排版文案生成',
+      description: '使用 QQ 群 / 贴吧 / 微博 / 知乎 / 腾讯频道 / B站 / 小红书 / 抖音 / 闲鱼 9 大专属模板一键渲染资料库多网盘推广文案（内置闲鱼敏感词与版权硬拦截）。',
       inputSchema: {
         type: 'object',
         properties: {
-          platform: { type: 'string', description: '平台：qq_group|tieba|weibo|zhihu|qq_channel|bilibili|xiaohongshu' },
+          platform: { type: 'string', description: '平台：qq_group|tieba|weibo|zhihu|qq_channel|bilibili|xiaohongshu|douyin|xianyu' },
           templateId: { type: 'string', description: '可选自定义模板 ID' },
           itemIds: { type: 'array', items: { type: 'string' }, description: '可选资料 ID 数组' },
           extraHashtags: { type: 'array', items: { type: 'string' }, description: '可选附加话题标签' },

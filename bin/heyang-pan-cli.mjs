@@ -37,7 +37,7 @@ import {
 const __filename = fileURLToPath(import.meta.url)
 
 function printHelp() {
-  process.stdout.write(`禾杨云盘工坊 (Heyang CloudDrive Studio) CLI v1.1.1
+  process.stdout.write(`禾杨云盘工坊 (Heyang CloudDrive Studio) CLI v1.2.0
 Copyright (c) 2026 绍兴市柯桥区禾杨智绘软件开发工作室（禾杨智绘） & Merziller（子墨）
 
 用法：
@@ -383,7 +383,7 @@ function cmdSetup(args) {
   const configs = {
     dsh: {
       client: 'DeepSeek Harness (DSH >= 0.2.2-rc.5)',
-      command: 'dsh plugin --profile web add https://github.com/Merziller/heyang-pan-workbench/releases/download/v1.1.1/heyang-pan-workbench-1.1.1.tgz',
+      command: 'dsh plugin --profile web add https://github.com/Merziller/heyang-pan-workbench/releases/download/v1.2.0/heyang-pan-workbench-1.2.0.tgz',
       note: '已在 package.json 声明 exports["./client"]、webServer.register 路由与 28 个对话流工具 output.render（含 auto_monetize_pipeline）。',
     },
     agy: {

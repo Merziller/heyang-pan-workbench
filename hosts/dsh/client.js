@@ -35,6 +35,20 @@ window.__ModuleLoader__?.load({
       pan_heal_library_item: { label: '死链一键补链', accent: '#00E5FF', icon: 'heal' },
       pan_pool_overview: { label: '8+1 号池水位总览', accent: '#00E5FF', icon: 'pool' },
       pan_cleanup_temp_space: { label: '临时转存空间清理', accent: '#FF8A2B', icon: 'clean' },
+      pan_list_push_targets: { label: '外部推送站点列表', accent: '#5CE1E6', icon: 'share' },
+      pan_push_to_external_site: { label: '推送至外部聚合站', accent: '#10F29A', icon: 'upload' },
+      pan_inspect_share_tree: { label: '分享链目录树钻取', accent: '#00E5FF', icon: 'folder' },
+      pan_manage_sources: { label: '聚合搜索源管理', accent: '#5CE1E6', icon: 'radar' },
+      pan_get_bridge_policy: { label: '跨盘缓存策略查询', accent: '#00E5FF', icon: 'shield' },
+      pan_update_bridge_policy: { label: '跨盘缓存策略配置', accent: '#FF8A2B', icon: 'shield' },
+      pan_get_folder_sizes: { label: '云端目录体积统计', accent: '#9B7BFF', icon: 'folder' },
+      pan_probe_pool_accounts: { label: '号池批量探活巡检', accent: '#10F29A', icon: 'pool' },
+      pan_list_tasks: { label: '后台任务队列查询', accent: '#5CE1E6', icon: 'relay' },
+      pan_retry_failed_task: { label: '失败任务增量补跑', accent: '#FF8A2B', icon: 'heal' },
+      pan_update_library_item: { label: '资料库条目维护', accent: '#9B7BFF', icon: 'archive' },
+      pan_list_cloud_files: { label: '云盘在线目录浏览', accent: '#00E5FF', icon: 'folder' },
+      pan_share_cloud_files: { label: '云盘历史文件建链', accent: '#10F29A', icon: 'share' },
+      pan_auto_monetize_pipeline: { label: '一键全自动变现流水线', accent: '#FF5A1F', icon: 'rocket' },
       pan_agent_chat: { label: 'AI Agent 领航执行', accent: '#9B7BFF', icon: 'agent' },
       pan_open_workbench: { label: '展开云盘工坊', accent: '#00E5FF', icon: 'cloud' },
     }
@@ -170,6 +184,48 @@ window.__ModuleLoader__?.load({
             h('path', { d: 'M12 7V3.5' }),
             h('circle', { cx: 9.5, cy: 13, r: 1.2, fill: color }),
             h('circle', { cx: 14.5, cy: 13, r: 1.2, fill: color }),
+          )
+        case 'copy':
+          return h(
+            'svg',
+            common,
+            h('rect', { x: 9, y: 9, width: 11, height: 11, rx: 2 }),
+            h('path', { d: 'M5 15H4.5A1.5 1.5 0 0 1 3 13.5v-9A1.5 1.5 0 0 1 4.5 3h9A1.5 1.5 0 0 1 15 4.5V5' }),
+          )
+        case 'heal':
+          return h(
+            'svg',
+            common,
+            h('path', { d: 'M20 12a8 8 0 1 1-2.34-5.66L20 8.5' }),
+            h('path', { d: 'M20 4v4.5h-4.5' }),
+            h('path', { d: 'M12 9v6' }),
+            h('path', { d: 'M9 12h6' }),
+          )
+        case 'clean':
+          return h(
+            'svg',
+            common,
+            h('path', { d: 'M4 7h16' }),
+            h('path', { d: 'M9 7V4.5A1.5 1.5 0 0 1 10.5 3h3A1.5 1.5 0 0 1 15 4.5V7' }),
+            h('path', { d: 'M6 7l1 12.5A1.5 1.5 0 0 0 8.5 21h7a1.5 1.5 0 0 0 1.5-1.5L18 7' }),
+          )
+        case 'share':
+          return h(
+            'svg',
+            common,
+            h('circle', { cx: 18, cy: 5.5, r: 2.5 }),
+            h('circle', { cx: 6, cy: 12, r: 2.5 }),
+            h('circle', { cx: 18, cy: 18.5, r: 2.5 }),
+            h('path', { d: 'M8.2 10.8l7.6-4.2' }),
+            h('path', { d: 'M8.2 13.2l7.6 4.2' }),
+          )
+        case 'rocket':
+          return h(
+            'svg',
+            common,
+            h('path', { d: 'M14.5 4.5c2.6-.9 5-.8 5.5-.3.5.5.6 2.9-.3 5.5-1.1 3.1-3.9 5.9-7 7l-4.4-4.4c1.1-3.1 3.9-5.9 7-7z' }),
+            h('path', { d: 'M8.3 12.3L5 13.2 4 16l3.5.5.5 3.5 2.8-1 .9-3.3' }),
+            h('circle', { cx: 14.5, cy: 9.5, r: 1.2, fill: color }),
           )
         default:
           return h(
@@ -489,13 +545,23 @@ window.__ModuleLoader__?.load({
         if (typeof rawOut === 'string') summary = rawOut.slice(0, 140)
       }
 
-      const tabTarget = toolKey.includes('search') || toolKey.includes('check') || toolKey.includes('relay')
-        ? 'discover'
-        : toolKey.includes('local') || toolKey.includes('ingest') || toolKey.includes('cleanup_policy') || toolKey.includes('cycle_folder')
-          ? 'ingest'
-          : toolKey.includes('library') || toolKey.includes('promo') || toolKey.includes('heal')
-            ? 'library'
-            : 'pool'
+      const tabTarget =
+        toolKey.includes('search') ||
+        toolKey.includes('check') ||
+        toolKey.includes('relay') ||
+        toolKey.includes('inspect_share') ||
+        toolKey.includes('sources') ||
+        toolKey.includes('auto_monetize')
+          ? 'discover'
+          : toolKey.includes('local') || toolKey.includes('ingest') || toolKey.includes('cleanup_policy') || toolKey.includes('cycle_folder')
+            ? 'ingest'
+            : toolKey.includes('cloud_files') || toolKey.includes('folder_sizes')
+              ? 'files'
+              : toolKey.includes('library') || toolKey.includes('promo') || toolKey.includes('heal') || toolKey.includes('push')
+                ? 'library'
+                : toolKey.includes('bridge_policy')
+                  ? 'settings'
+                  : 'pool'
 
       const statusText = status === 'running' ? '执行中' : status === 'error' ? '异常' : '完成'
       const statusColor =

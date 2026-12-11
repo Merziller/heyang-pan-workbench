@@ -17,6 +17,8 @@ import fs from 'node:fs';
 import http from 'node:http';
 import os from 'node:os';
 import path from 'node:path';
+import vm from 'node:vm';
+import { fileURLToPath } from 'node:url';
 
 import { EventEmitter } from 'node:events';
 import { PanDatabase } from '../server/db/database.mjs';
@@ -2384,7 +2386,7 @@ test('20. 一键数据完整备份与换机无损迁移（PBKDF2+AES-256-GCM 凭
   }
 });
 
-test('21. 7 大平台排版模板工坊 + 合规群机器人定时推送队列（OneBot重试+日志）+ Agent/MCP 新工具全量注册', async () => {
+test('21. 9 大平台排版模板工坊 + 合规群机器人定时推送队列（OneBot重试+日志）+ Agent/MCP 新工具全量注册', async () => {
   const tmp = makeTempDir('heyang-pan-promo-');
   let onebotCalls = 0;
 
@@ -9569,7 +9571,7 @@ test('48. 自动依赖自举器 bootstrap-deps（随包 bin/ 优先探测 + 环�
     const { url } = await srv.listen();
     const health = await (await fetch(`${url}/api/health`)).json();
     assert.equal(health.ok, true);
-    assert.equal(health.version, '1.1.1');
+    assert.equal(health.version, '1.2.0');
     assert.equal(health.tools.node.installed, true);
     assert.equal(health.tools.ffmpeg.installed, true);
     assert.equal(health.tools.ffmpeg.binary, bundledFfmpeg);
@@ -13313,5 +13315,280 @@ test('63. 通用 PanBot SPA 分享站协议自动适配（/u/<uid> 与 /s/<code>
   } finally {
     await srv.close();
     try { fs.rmSync(tmp, { recursive: true, force: true }); } catch {}
+  }
+});
+
+test('64. v1.2.0 发版契约：DSH 28/28 TOOL_META 与 6 新路由全覆盖 + package.json 清单磁盘存在 + 模拟 DSH 宿主真实加载冒烟 + PanBot 20s 默认超时', async () => {
+  const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
+  const pkg = JSON.parse(fs.readFileSync(path.join(repoRoot, 'package.json'), 'utf8'));
+  const agyPlugin = JSON.parse(fs.readFileSync(path.join(repoRoot, 'plugin.json'), 'utf8'));
+  const claudePlugin = JSON.parse(fs.readFileSync(path.join(repoRoot, '.claude-plugin', 'plugin.json'), 'utf8'));
+  const dshEntryMod = await import('../index.js');
+  const dshHostMod = await import('../hosts/dsh/index.js');
+  const mcpServerMod = await import('../hosts/mcp/server.mjs');
+  const { DSH_TOOL_NAMES, DSH_ROUTES, buildCordisToolDefs, apply: dshApply } = dshHostMod;
+
+  // 1. 跨文件版本与 DSH 清单规范校验
+  assert.equal(pkg.version, '1.2.0');
+  assert.equal(agyPlugin.version, '1.2.0');
+  assert.equal(claudePlugin.version, '1.2.0');
+  assert.equal(mcpServerMod.SERVER_INFO.version, '1.2.0');
+  assert.ok(pkg.engines && typeof pkg.engines.dsh === 'string' && pkg.engines.dsh.length > 0, 'package.json 必须声明 engines.dsh');
+  assert.ok(typeof pkg.icon === 'string' && pkg.icon.length > 0, 'package.json 必须声明顶层 icon');
+  assert.equal(fs.existsSync(path.join(repoRoot, pkg.icon)), true, `package.json icon 路径必须存在: ${pkg.icon}`);
+
+  const appShellSrc = fs.readFileSync(path.join(repoRoot, 'hosts', 'mcp', 'app-shell.mjs'), 'utf8');
+  assert.ok(appShellSrc.includes("version: '1.2.0'"), 'hosts/mcp/app-shell.mjs 必须同步版本号 1.2.0');
+  assert.ok(!appShellSrc.includes("version: '1.0.0'"), 'hosts/mcp/app-shell.mjs 不应残留 1.0.0');
+
+  const dshYmlSrc = fs.readFileSync(path.join(repoRoot, 'docs', 'awesome-dsh-plugin-entry.yml'), 'utf8');
+  assert.ok(dshYmlSrc.includes('version: 1.2.0'), 'awesome-dsh-plugin-entry.yml 必须声明 version: 1.2.0');
+  assert.ok(
+    dshYmlSrc.includes('releases/download/v1.2.0/heyang-pan-workbench-1.2.0.tgz'),
+    'awesome-dsh-plugin-entry.yml tarball URL 必须指向 v1.2.0/heyang-pan-workbench-1.2.0.tgz'
+  );
+
+  // 2. 断言 package.json files 中列出的每一项在磁盘上都真实存在，且不包含 docs/screenshots
+  assert.ok(Array.isArray(pkg.files) && pkg.files.length > 0, 'package.json 必须包含 files 白名单');
+  for (const entry of pkg.files) {
+    assert.ok(!entry.startsWith('!'), `package.json files 不应依赖否定通配符: ${entry}`);
+    const full = path.join(repoRoot, entry);
+    assert.equal(fs.existsSync(full), true, `package.json files 条目在磁盘上不存在: ${entry}`);
+    assert.notEqual(entry.replace(/\\/g, '/').replace(/\/+$/, ''), 'docs', 'package.json files 必须排除 docs/screenshots，不可整目录打包 docs');
+    assert.ok(!entry.replace(/\\/g, '/').includes('docs/screenshots'), `package.json files 不得包含 docs/screenshots: ${entry}`);
+  }
+
+  // 3. 断言 DSH_ROUTES 补齐全部 6 个新增端点及 /api/pan-workbench/ui/js/views/:asset
+  const routeMap = new Map(DSH_ROUTES.map((r) => [r.path, r.methods]));
+  const requiredRoutes = [
+    ['/api/pan-workbench/ui/js/views/:asset', 'GET'],
+    ['/api/pan-workbench/files/cross-disk-transfer', 'POST'],
+    ['/api/pan-workbench/files/search', 'GET'],
+    ['/api/pan-workbench/ingest/repackage', 'POST'],
+    ['/api/pan-workbench/library/refresh-all-index', 'POST'],
+    ['/api/pan-workbench/pool/xunlei-preflight', 'POST'],
+    ['/api/pan-workbench/settings', 'GET'],
+    ['/api/pan-workbench/settings', 'PUT'],
+  ];
+  for (const [routePath, method] of requiredRoutes) {
+    assert.ok(routeMap.has(routePath), `DSH_ROUTES 缺失路由: ${routePath}`);
+    assert.ok(routeMap.get(routePath).includes(method), `DSH_ROUTES 路由 ${routePath} 缺失方法 ${method}`);
+  }
+
+  // 4. 断言服务端 DSH_TOOL_NAMES 与 buildCordisToolDefs 精确为 28/28，且可由模拟 DSH 宿主加载
+  assert.equal(DSH_TOOL_NAMES.length, 28, 'DSH_TOOL_NAMES 必须为 28 个工具');
+  const cordisDefs = buildCordisToolDefs();
+  assert.deepEqual(
+    cordisDefs.map((d) => d.name),
+    DSH_TOOL_NAMES,
+    'buildCordisToolDefs() 必须与 DSH_TOOL_NAMES 28/28 精确对齐'
+  );
+  assert.equal(typeof dshEntryMod.apply, 'function', '根入口 index.js 必须导出 apply');
+
+  const registeredTools = [];
+  const registeredPrefixRoutes = [];
+  const registeredLegacyRoutes = [];
+  const registeredStaticModules = [];
+  const mockServerCtx = {
+    webServer: {
+      register(spec) {
+        registeredPrefixRoutes.push(spec);
+      },
+    },
+    connection: {
+      fetch: {
+        register(spec) {
+          registeredLegacyRoutes.push(spec);
+        },
+      },
+    },
+    webui: {
+      addStaticModule(mod) {
+        registeredStaticModules.push(mod);
+      },
+    },
+    tools: {
+      register(def) {
+        registeredTools.push(def);
+      },
+    },
+    effect(fn) {
+      return fn();
+    },
+    inject(deps, cb) {
+      cb(mockServerCtx);
+    },
+  };
+  dshApply(mockServerCtx, {});
+  assert.equal(registeredTools.length, 28, '模拟 DSH 宿主 apply(ctx) 必须注册全部 28 个工具');
+  assert.deepEqual(
+    registeredTools.map((t) => t.name),
+    DSH_TOOL_NAMES,
+    '模拟 DSH 宿主注册的工具名必须与 DSH_TOOL_NAMES 28/28 完全一致'
+  );
+  assert.equal(registeredPrefixRoutes.length, 1, '必须注册 1 条 /api/pan-workbench 前缀路由');
+  assert.equal(registeredPrefixRoutes[0].path, '/api/pan-workbench');
+  assert.equal(registeredLegacyRoutes.length, DSH_ROUTES.length, '必须向 legacy connection.fetch 注册全部 DSH_ROUTES');
+  assert.equal(registeredStaticModules.length, 1, '必须注册 1 个 WebUI 静态前端模块');
+  assert.equal(fs.existsSync(registeredStaticModules[0].path), true, 'WebUI 静态前端模块路径必须真实存在');
+
+  // 5. 模拟 DSH WebUI 客户端沙箱加载 hosts/dsh/client.js，验证 28/28 tool.call.toolview 槽位注册成功
+  const clientCode = fs.readFileSync(path.join(repoRoot, 'hosts', 'dsh', 'client.js'), 'utf8');
+  let loadedModuleSpec = null;
+  const mockReact = {
+    createElement(type, props, ...children) {
+      return { type, props: props || null, children };
+    },
+    useState(init) {
+      return [typeof init === 'function' ? init() : init, () => {}];
+    },
+    useEffect() {},
+    useRef(init) {
+      return { current: init };
+    },
+    useCallback(fn) {
+      return fn;
+    },
+    Component: class MockComponent {
+      constructor(props) {
+        this.props = props || {};
+        this.state = {};
+      }
+      setState(next) {
+        this.state = { ...this.state, ...(typeof next === 'function' ? next(this.state) : next) };
+      }
+    },
+  };
+  const sandboxWindow = {
+    __ModuleLoader__: {
+      load(spec) {
+        loadedModuleSpec = spec;
+      },
+    },
+    localStorage: { getItem: () => null, setItem: () => {} },
+    matchMedia: () => ({ matches: false }),
+    addEventListener: () => {},
+    removeEventListener: () => {},
+    dispatchEvent: () => {},
+    setTimeout,
+    clearTimeout,
+  };
+  const sandbox = {
+    window: sandboxWindow,
+    document: {
+      documentElement: {
+        getAttribute: () => 'dark',
+        classList: { contains: () => false },
+      },
+      body: {
+        getAttribute: () => 'dark',
+        classList: { contains: () => false },
+      },
+    },
+    MutationObserver: class {
+      observe() {}
+      disconnect() {}
+    },
+    CustomEvent: class {
+      constructor(type, init) {
+        this.type = type;
+        this.detail = init?.detail;
+      }
+    },
+    console,
+  };
+  vm.runInNewContext(clientCode, sandbox, { filename: 'hosts/dsh/client.js' });
+  assert.ok(loadedModuleSpec && loadedModuleSpec.id === 'heyang-pan-workbench', 'client.js 必须通过 __ModuleLoader__.load 注册');
+  const clientPlugin = loadedModuleSpec.factory((modName) => {
+    assert.equal(modName, 'react');
+    return mockReact;
+  });
+  assert.equal(clientPlugin.name, 'heyang-pan-workbench');
+  assert.equal(typeof clientPlugin.apply, 'function');
+
+  const registeredSlots = [];
+  const mockClientCtx = {
+    get: () => null,
+    inject: () => {},
+    slots: {
+      inject(_slotName, factory) {
+        return factory();
+      },
+      register(meta, component) {
+        registeredSlots.push({ meta, component });
+      },
+    },
+  };
+  clientPlugin.apply(mockClientCtx);
+
+  const mainSlots = registeredSlots.filter((s) => s.meta.name === 'main');
+  const sidebarSlots = registeredSlots.filter((s) => s.meta.name === 'sidebar.panellist');
+  const toolviewSlots = registeredSlots.filter((s) => s.meta.name === 'tool.call.toolview');
+  assert.equal(mainSlots.length, 1, 'client.js 必须注册 1 个 main 槽位');
+  assert.equal(sidebarSlots.length, 1, 'client.js 必须注册 1 个 sidebar.panellist 槽位');
+  assert.equal(toolviewSlots.length, 28, 'client.js 必须注册全部 28 个 tool.call.toolview 槽位');
+  assert.deepEqual(
+    toolviewSlots.map((s) => s.meta.key).sort(),
+    [...DSH_TOOL_NAMES].sort(),
+    'client.js TOOL_META 必须 100% 覆盖 DSH_TOOL_NAMES (28/28)'
+  );
+  // 实际渲染 pan_auto_monetize_pipeline 卡片验证无运行期错误
+  const pipelineSlot = toolviewSlots.find((s) => s.meta.key === 'pan_auto_monetize_pipeline');
+  assert.ok(pipelineSlot, '必须包含 pan_auto_monetize_pipeline toolview 槽位');
+  const renderedNode = pipelineSlot.component({
+    status: 'completed',
+    output: JSON.stringify({ ok: true, message: '变现流水线执行完成', items: [{ id: '1' }] }),
+  });
+  assert.ok(renderedNode && renderedNode.type, 'pan_auto_monetize_pipeline 卡片组件应正常渲染');
+
+  // 6. 验证 PanBot SPA 默认超时放宽至 20s（适配 8.6-11.6s 实测响应）
+  const observedTimeouts = [];
+  const tmpPb = makeTempDir('heyang-pan-panbot-timeout-');
+  const mockPbHttp = async (rawUrl, opts = {}) => {
+    observedTimeouts.push({ url: String(rawUrl), timeoutMs: Number(opts?.timeoutMs || 0) });
+    const u = String(rawUrl || '');
+    if (u.includes('/api/v1/users/SLOW88/subscription-codes')) {
+      return mockJsonRes({
+        code: 200,
+        data: { list: [{ code: 'C1', library_name: '合集', is_valid: true, is_expired: false, is_banned: false }] },
+      });
+    }
+    if (u.includes('/api/v1/subscription-codes/C1/shares')) {
+      return mockJsonRes({
+        code: 200,
+        data: { list: [{ title: 'Python资料', share_url: 'https://pan.quark.cn/s/slowok001', drive_type: 'quark', status: 'active' }] },
+      });
+    }
+    return {
+      ok: true,
+      status: 200,
+      headers: { get: (k) => (k.toLowerCase() === 'content-type' ? 'text/html; charset=utf-8' : null) },
+      text: async () => '<html><body><div id="app"></div></body></html>',
+    };
+  };
+  const pbSrv = createPanWorkbenchServer({ dataDir: path.join(tmpPb, 'data'), httpClient: mockPbHttp, startAutoPostTimer: false });
+  const { url: pbUrl } = await pbSrv.listen(0, '127.0.0.1');
+  try {
+    const added = await (
+      await fetch(`${pbUrl}/api/sources`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ name: '慢速PanBot站', type: 'custom_json', baseUrl: 'https://slow-hub.example.test/u/SLOW88' }),
+      })
+    ).json();
+    assert.equal(added.ok, true);
+    assert.ok(added.source.timeoutMs >= 20000, `PanBot 源入库默认超时应 >= 20000ms，实际 ${added.source.timeoutMs}`);
+    const tested = await (
+      await fetch(`${pbUrl}/api/sources/${added.source.id}/test`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{}' })
+    ).json();
+    assert.equal(tested.ok, true);
+    const apiCalls = observedTimeouts.filter((x) => x.url.includes('/api/v1/'));
+    assert.ok(apiCalls.length >= 2, '应发起 PanBot API 探测请求');
+    for (const c of apiCalls) {
+      assert.ok(c.timeoutMs >= 20000, `PanBot API 探测超时应 >= 20000ms，实际 ${c.timeoutMs} (${c.url})`);
+    }
+  } finally {
+    await pbSrv.close();
+    try { fs.rmSync(tmpPb, { recursive: true, force: true }); } catch {}
   }
 });

@@ -435,7 +435,7 @@ async function downloadFileWithProgress(url, destPath, { timeoutMs = 180000, onP
     const res = await fetch(url, {
       redirect: 'follow',
       signal: ctrl.signal,
-      headers: { 'User-Agent': 'heyang-pan-workbench-bootstrap/1.1.1' },
+      headers: { 'User-Agent': 'heyang-pan-workbench-bootstrap/1.2.0' },
     })
     if (!res.ok || !res.body) {
       throw new Error(`HTTP ${res.status} ${res.statusText || ''}`.trim())

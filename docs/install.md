@@ -1,4 +1,4 @@
-# 多宿主接入与四形态部署完整指南 — 禾杨云盘工坊 (`v1.1.1`)
+# 多宿主接入与四形态部署完整指南 — 禾杨云盘工坊 (`v1.2.0`)
 
 > **出品方**：绍兴市柯桥区禾杨智绘软件开发工作室（禾杨智绘） & Merziller（子墨）  
 > **联系方式**：微信 `Merziller` | QQ `1411574209` | 邮箱 `k26789228@gmail.com`  
@@ -16,7 +16,8 @@
 - **自动依赖自举（推荐小白一键补齐）**：
   - 运行 `npm run setup-deps`（或 `node ./scripts/bootstrap-deps.mjs --install`），自动探测并从官方可靠镜像源下载便携版 `ffmpeg` / `ffprobe` / `rclone` 解压至本地 `bin/` 目录并记录路径配置；
   - 也可仅运行 `node ./scripts/bootstrap-deps.mjs --check` 查看当前环境状态；
-  - 本机免费 Magpie (`http://127.0.0.1:3425/v1`) 或任意 OpenAI 兼容模型（用于内置 38 工具 AI Agent 驾驶舱）。
+  - 本机免费 Magpie (`http://127.0.0.1:3425/v1`) 或任意 OpenAI 兼容模型（用于内置 38 工具严格锁模 AI Agent 驾驶舱，三预设分槽记忆，绝不静默漂移或偷切模型）。
+- **v1.2.0 重点能力速览**：Win11 零黑窗原生 GUI 启动器 `HeyangPanLauncher.exe`、自有网盘跨盘转存 (`/api/files/cross-disk-transfer`)、通用 PanBot SPA (`/u/<uid>` & `/s/<code>`) 自动适配（默认 20s 探测超时）、6 大变现利器（迅雷右豹 4 字关键词防 0 计费硬拦 / 0 流量同盘自愈 / `>800MB` 高分成提示 / 8MB 流式 ZipCrypto 分卷防吞 / 违禁短剧与闲鱼双拦 / 9 大平台排版工坊）及 `scripts/dedupe-library.mjs` 幂等去重工具。
 
 克隆并运行环境体检：
 ```bash
@@ -33,10 +34,10 @@ node ./bin/heyang-pan-cli.mjs doctor
 
 通过 DSH 插件市场或命令行一键安装：
 ```bash
-dsh plugin --profile web add https://github.com/Merziller/heyang-pan-workbench/releases/download/v1.1.1/heyang-pan-workbench-1.1.1.tgz
+dsh plugin --profile web add https://github.com/Merziller/heyang-pan-workbench/releases/download/v1.2.0/heyang-pan-workbench-1.2.0.tgz
 ```
 安装完成后：
-- 左侧插件栏自动出现「**禾杨云盘工坊**」图标（基于 `package.json` `exports["./client"]` 加载 `hosts/dsh/client.js`），点击即可全屏无缝展开完整三皮肤工作台（走 `ctx.webServer.register({ kind: 'prefix', path: '/api/pan-workbench' })` 并向下兼容 `connection.fetch`）；
+- 左侧插件栏自动出现「**禾杨云盘工坊**」图标（基于 `package.json` `exports["./client"]` 加载 `hosts/dsh/client.js`，已补全全部 28/28 工具卡片与新增路由），点击即可全屏无缝展开完整三皮肤工作台（走 `ctx.webServer.register({ kind: 'prefix', path: '/api/pan-workbench' })` 并向下兼容 `connection.fetch`）；
 - 对话流内自动注册 **28 个 Cordis 工具**（全部满足 `output: { schema, render }` 契约，含旗舰 `pan_auto_monetize_pipeline`），并以精美卡片渲染结果；
 - 当安装在 `node_modules` 内时，SQLite 数据库与 AES-256-GCM 加密保险箱自动持久化至 `~/.heyang-pan-workbench/data`，升级插件不丢数据。
 
@@ -132,14 +133,22 @@ node ./bin/heyang-pan-cli.mjs pool --json
 
 ## 三、四形态部署指南
 
-### 形态 1：本机日常工作站（Windows 零黑窗 / macOS / Linux）
+### 形态 1：本机日常工作站（Windows 11 原生零黑窗 / macOS / Linux）
 
-- **Windows**：直接双击根目录 **`一键启动禾杨云盘工坊.bat`**（自动委托 `start-workbench.vbs` 隐藏窗口拉起后台守护进程并自动打开浏览器 `http://127.0.0.1:43120`）。
+- **Windows（推荐）**：直接双击根目录 **`HeyangPanLauncher.exe`** 或 **`一键启动禾杨云盘工坊.bat`**（原生 Win32 GUI 启动器调用 `CreateProcessW + DETACHED_PROCESS` 彻底消除 Win11 + Windows Terminal 黑窗与 `conhost.exe` 残留，就绪后自动打开 `http://127.0.0.1:43120`；同时保留 `start-workbench.vbs` 兜底）。
+  - **自行编译验证 `HeyangPanLauncher.exe`**（源码 [`scripts/launcher.cs`](../scripts/launcher.cs)，无需 Visual Studio，直接调用 Windows 自带 `.NET Framework 4.x csc.exe`）：
+    ```powershell
+    powershell -ExecutionPolicy Bypass -File scripts\build-launcher.ps1
+    ```
+  - **随仓产物 SHA-256**：`7C08BDE224A2824B96F2F040A5FD0EBC8BFE107688B52E825AB74336B3852748`
 - **macOS / Linux / 终端**：
   ```bash
   node ./bin/heyang-pan-cli.mjs studio --open
   # 停止后台服务：
   node ./bin/heyang-pan-cli.mjs stop
+  # 资料库安全幂等去重与零体积回填（默认只读预览，确认后加 --apply）：
+  node ./scripts/dedupe-library.mjs
+  node ./scripts/dedupe-library.mjs --apply
   ```
 - **安全特性**：仅绑定 `127.0.0.1:43120`，允许在本机解锁「四重私密隔离舱」。
 
@@ -184,7 +193,7 @@ node ./bin/heyang-pan-cli.mjs pool --json
 
 ---
 
-## 四、环境变量速查
+## 四、环境变量速查（完整模板见根目录 `.env.example`）
 
 | 变量名 | 默认值 | 说明 |
 | :--- | :--- | :--- |

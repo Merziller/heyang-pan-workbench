@@ -33,8 +33,8 @@ const STEPS = [
   {
     no: '03',
     icon: 'route',
-    title: '双轨跨盘换链 + 七大平台出链赚取分成',
-    desc: '在 Tab 1 搜盘云端秒转 / 跨盘流式桥接至推广号池，再通过 Tab 3「7 大平台高定排版模板工坊」或合规群机器人出链分享，稳定获取网盘拉新分成收益。',
+    title: '双轨跨盘换链 + 9 大平台出链赚取分成',
+    desc: '在 Tab 1 搜盘云端秒转 / 跨盘流式桥接至推广号池，再通过 Tab 3「9 大平台高定排版模板工坊」或合规群机器人出链分享，稳定获取网盘拉新分成收益。',
     navTab: 'library',
     navLabel: '前往资料库宣发',
   },
@@ -75,7 +75,7 @@ export function openMonetizeModal(ctx = null) {
         <div class="monetize-info-col stack">
           <div class="monetize-hero">
             <div class="monetize-hero-title">${icon('rocket', 'sm')}<span>3 步跑通多网盘合规分享与拉新变现闭环</span></div>
-            <div class="small muted mt-s">禾杨云盘工坊负责高效搜源、智能双轨跨盘换链与七大平台宣发排版；开通官方推广渠道资质后，您分享出去的每一条自有合规网盘链都能计入拉新与转存收益。</div>
+            <div class="small muted mt-s">禾杨云盘工坊负责高效搜源、智能双轨跨盘换链与 9 大平台宣发排版；开通官方推广渠道资质后，您分享出去的每一条自有合规网盘链都能计入拉新与转存收益。</div>
           </div>
 
           <div class="monetize-steps">

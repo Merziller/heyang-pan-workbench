@@ -75,9 +75,9 @@ const DEFAULT_REPO_ROOT = path.resolve(__dirname, '..');
 const WORKBENCH_VERSION = (() => {
   try {
     const pkg = JSON.parse(fs.readFileSync(path.join(DEFAULT_REPO_ROOT, 'package.json'), 'utf8'));
-    return String(pkg?.version || '1.1.1');
+    return String(pkg?.version || '1.2.0');
   } catch {
-    return '1.1.1';
+    return '1.2.0';
   }
 })();
 
@@ -3441,7 +3441,7 @@ export function createPanWorkbenchRuntime(options = {}) {
         return makeJsonResponse(res, res.ok ? 200 : res.status || 400);
       }
 
-      // 17. 7 大平台高定排版模板工坊 & 合规群机器人定时推送队列
+      // 17. 9 大平台高定排版模板工坊 & 合规群机器人定时推送队列
       if (apiPath === '/promo/templates') {
         if (method === 'GET') return makeJsonResponse(promoManager.listTemplates({ platform: query.get('platform') || '' }));
         if (method === 'POST') {

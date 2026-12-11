@@ -517,7 +517,7 @@ export class BackupMigrateManager {
         restored.libraryLinks += 1;
       }
 
-      // 5. 恢复 7 平台排版模板
+      // 5. 恢复 9 大平台排版模板
       const upsertTpl = this.db.db.prepare(
         `INSERT INTO promo_templates (
           id, platform, name, is_builtin, blocks_json, hashtags_json, footer_text, link_style, created_at, updated_at

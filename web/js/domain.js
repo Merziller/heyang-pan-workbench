@@ -455,7 +455,7 @@ export const AGENT_TOOL_META = {
   watch_and_cycle_folder: { label: '热文件夹循环接管', code: 'watch_and_cycle_folder', stage: 2, kind: 'hotfolder' },
   get_space_stats: { label: '本地磁盘余量探测', code: 'get_space_stats', stage: 1, kind: 'quota' },
   batch_rename_cloud_files: { label: '云盘批量重命名', code: 'batch_rename_cloud_files', stage: 2, kind: 'process' },
-  render_platform_promo: { label: '七平台高定排版生成', code: 'render_platform_promo', stage: 4, kind: 'share' },
+  render_platform_promo: { label: '9大平台高定排版生成', code: 'render_platform_promo', stage: 4, kind: 'share' },
   send_test_notification: { label: '多渠道实时通知推送', code: 'send_test_notification', stage: 4, kind: 'share' },
   export_backup_summary: { label: '备份迁移状态核验', code: 'export_backup_summary', stage: 4, kind: 'library' },
   configure_brand_kit: { label: '品牌配套件策略配置', code: 'configure_brand_kit', stage: 2, kind: 'process' },

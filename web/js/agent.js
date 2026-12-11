@@ -51,7 +51,7 @@ const TOOL_NAME = {
   list_library: '查询资料库',
   check_library_health: '资料库健康巡检',
   generate_promo_copy: '生成爆款推广文案',
-  render_platform_promo: '7大平台高定排版文案',
+  render_platform_promo: '9大平台高定排版文案',
   pool_overview: '号池总览',
   cleanup_temp_space: '清理临时转存区',
   toggle_hotfolder: '热文件夹开关',

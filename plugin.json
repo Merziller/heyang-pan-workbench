@@ -1,8 +1,8 @@
 {
   "name": "heyang-pan-workbench",
   "displayName": "禾杨云盘工坊",
-  "version": "1.1.1",
-  "description": "禾杨云盘工坊 (Heyang CloudDrive Studio) — 全品类多网盘聚合搜源、50GB 双模跨盘、12 层全层级递归内层检索、本地洗白加工上传、8+1 号池轮询换链、35 MCP / 38 AI Agent 工具（含 auto_monetize_pipeline）、自动依赖自举与 SEP-1865 MCP Apps 可视化工作台。",
+  "version": "1.2.0",
+  "description": "禾杨云盘工坊 (Heyang CloudDrive Studio) — 全品类多网盘聚合搜源（含通用 PanBot SPA 自动适配）、50GB 双模与自有网盘跨盘转存、12 层全层级递归内层检索、本地洗白加工上传、8+1 号池轮询换链、6 大变现利器与 9 大平台排版工坊、35 MCP / 38 AI Agent 严格锁模工具（含 auto_monetize_pipeline）、Win11 零黑窗启动器与 SEP-1865 MCP Apps 可视化工作台。",
   "logo": "assets/icon.png",
   "author": {
     "name": "Merziller（子墨） · 绍兴市柯桥区禾杨智绘软件开发工作室（禾杨智绘）",

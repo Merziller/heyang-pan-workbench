@@ -44,7 +44,7 @@ const TEXT_EXTENSIONS = new Set([
   '.js', '.mjs', '.cjs', '.ts', '.tsx', '.jsx',
   '.json', '.yml', '.yaml', '.toml', '.ini', '.conf',
   '.md', '.txt', '.html', '.htm', '.css', '.svg',
-  '.sh', '.bash', '.ps1', '.bat', '.cmd', '.vbs',
+  '.sh', '.bash', '.ps1', '.bat', '.cmd', '.vbs', '.cs',
   '.dockerfile', '.env', '.example', '.sql', '.py',
 ])
 

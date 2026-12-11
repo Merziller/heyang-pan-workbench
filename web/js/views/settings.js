@@ -595,7 +595,7 @@ export default {
         const modelPlaceholder = models.length
           ? '请从下方列表手动点选一个模型，或输入具体模型名'
           : preset.id === 'magpie'
-            ? '请输入具体模型名，或先「测试连通」再点选（如 sub2api/gpt-6.1-sol）'
+            ? '请输入具体模型名，或先「测试连通」再点选（如 gptfree-pool/auto / deepseek-chat）'
             : '请输入具体模型名，或先「测试连通」再点选（如 gpt-4o-mini / deepseek-chat）';
         const probeNoticeHtml = !trimmedModel
           ? `<span class="tiny" style="color:var(--warn);font-weight:600">${icon('alert', 'sm')} 已探测到 ${models.length} 个可用模型，请手动点选一个模型后再保存</span>`

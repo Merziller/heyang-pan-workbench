@@ -182,7 +182,7 @@ async function callBackendJson(apiPath, method = 'GET', body = undefined) {
   }
 }
 
-const DSH_ROUTES = [
+export const DSH_ROUTES = [
   // 通配与静态前端资源
   { path: '/api/pan-workbench/*', methods: ['GET', 'POST', 'PUT', 'PATCH', 'DELETE', 'OPTIONS'] },
   { path: '/api/pan-workbench/ui', methods: ['GET'] },
@@ -191,11 +191,13 @@ const DSH_ROUTES = [
   { path: '/api/pan-workbench/ui/*', methods: ['GET'] },
   { path: '/api/pan-workbench/ui/:asset', methods: ['GET'] },
   { path: '/api/pan-workbench/ui/js/:asset', methods: ['GET'] },
+  { path: '/api/pan-workbench/ui/js/views/:asset', methods: ['GET'] },
   { path: '/api/pan-workbench/ui/css/:asset', methods: ['GET'] },
   { path: '/api/pan-workbench/ui/assets/:asset', methods: ['GET'] },
   // 健康检查、偏好与实时 SSE
   { path: '/api/pan-workbench/health', methods: ['GET'] },
-  { path: '/api/pan-workbench/preferences', methods: ['GET', 'PUT'] },
+  { path: '/api/pan-workbench/preferences', methods: ['GET', 'PUT', 'PATCH'] },
+  { path: '/api/pan-workbench/settings', methods: ['GET', 'PUT', 'PATCH'] },
   { path: '/api/pan-workbench/settings/bridge', methods: ['GET', 'PUT', 'PATCH'] },
   { path: '/api/pan-workbench/events', methods: ['GET'] },
   // 搜索源与搜盘进货
@@ -218,8 +220,10 @@ const DSH_ROUTES = [
   { path: '/api/pan-workbench/discover/check-links', methods: ['POST'] },
   { path: '/api/pan-workbench/discover/inspect-share', methods: ['POST'] },
   { path: '/api/pan-workbench/discover/relay', methods: ['POST'] },
-  // 在线网盘文件管理（目录浏览/体积统计/建目录/删除/批量改名/批量下载）
+  // 在线网盘文件管理（目录浏览/全盘检索/自有网盘跨盘转存/体积统计/建目录/删除/批量改名/批量下载）
   { path: '/api/pan-workbench/files/list', methods: ['GET'] },
+  { path: '/api/pan-workbench/files/search', methods: ['GET'] },
+  { path: '/api/pan-workbench/files/cross-disk-transfer', methods: ['POST'] },
   { path: '/api/pan-workbench/files/folder-sizes', methods: ['POST'] },
   { path: '/api/pan-workbench/files/mkdir', methods: ['POST'] },
   { path: '/api/pan-workbench/files/delete', methods: ['POST'] },
@@ -237,6 +241,7 @@ const DSH_ROUTES = [
   { path: '/api/pan-workbench/brand-kit/assets/:id', methods: ['PATCH', 'PUT', 'DELETE'] },
   // 本地全品类加工上传与任务队列
   { path: '/api/pan-workbench/ingest/scan-local', methods: ['POST'] },
+  { path: '/api/pan-workbench/ingest/repackage', methods: ['POST'] },
   { path: '/api/pan-workbench/ingest/clean-ads', methods: ['POST'] },
   { path: '/api/pan-workbench/ingest/merge-video', methods: ['POST'] },
   { path: '/api/pan-workbench/ingest/upload', methods: ['POST'] },
@@ -261,6 +266,7 @@ const DSH_ROUTES = [
   { path: '/api/pan-workbench/library/:id/handoff-opc', methods: ['POST'] },
   { path: '/api/pan-workbench/library/:id/push', methods: ['POST'] },
   { path: '/api/pan-workbench/library/batch-push', methods: ['POST'] },
+  { path: '/api/pan-workbench/library/refresh-all-index', methods: ['POST'] },
   // 外部站点 / Webhook 多目标自定义推送中心
   { path: '/api/pan-workbench/push-targets', methods: ['GET', 'POST'] },
   { path: '/api/pan-workbench/push-targets/:id', methods: ['PUT', 'PATCH', 'DELETE'] },
@@ -272,6 +278,7 @@ const DSH_ROUTES = [
   { path: '/api/pan-workbench/pool/accounts/:id/probe', methods: ['POST'] },
   { path: '/api/pan-workbench/pool/probe-all', methods: ['POST'] },
   { path: '/api/pan-workbench/pool/cleanup-temp', methods: ['POST'] },
+  { path: '/api/pan-workbench/pool/xunlei-preflight', methods: ['POST'] },
   { path: '/api/pan-workbench/pool/login-guides', methods: ['GET'] },
   { path: '/api/pan-workbench/pool/browser-login/start', methods: ['POST'] },
   { path: '/api/pan-workbench/pool/browser-login/status', methods: ['GET'] },
@@ -304,7 +311,7 @@ const DSH_ROUTES = [
   { path: '/api/pan-workbench/agent/sessions/:id', methods: ['GET', 'DELETE'] },
   { path: '/api/pan-workbench/demo/seed', methods: ['POST'] },
   { path: '/api/pan-workbench/demo/clear', methods: ['POST'] },
-  // 手机扫码远程操控、多渠道通知、备份迁移、7 平台排版与合规群机器人定时推送
+  // 手机扫码远程操控、多渠道通知、备份迁移、9 大平台排版与合规群机器人定时推送
   { path: '/api/pan-workbench/remote/info', methods: ['GET'] },
   { path: '/api/pan-workbench/remote/config', methods: ['PUT'] },
   { path: '/api/pan-workbench/notify/config', methods: ['GET', 'PUT'] },
@@ -1837,7 +1844,7 @@ export function apply(ctx, config = {}) {
     }
   } catch {}
 
-  // 3. 向 DSH Cordis 注册 14 个核心对话流业务工具（完整提供 output.schema + output.render）
+  // 3. 向 DSH Cordis 注册全部 28 个核心对话流业务工具（完整提供 output.schema + output.render）
   for (const toolDef of buildCordisToolDefs()) {
     safeRegisterTool(ctx, toolDef)
   }

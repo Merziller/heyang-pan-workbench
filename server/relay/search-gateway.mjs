@@ -2571,7 +2571,10 @@ export class SearchGateway {
         JSON.stringify(mapping),
         input.enabled === false ? 0 : 1,
         Number(input.priority ?? 10),
-        Math.max(1000, Number(input.timeoutMs ?? input.timeout_ms ?? 12000)),
+        Math.max(
+          1000,
+          Number(input.timeoutMs ?? input.timeout_ms ?? (parsePanBotShareSiteUrl(baseUrl) ? 20000 : 12000))
+        ),
         ts,
         ts
       );
@@ -3237,7 +3240,11 @@ export class SearchGateway {
     const targetInfo = parsePanBotShareSiteUrl(row?.base_url || '');
     if (!targetInfo) return { matched: false, hits: [], codeCount: 0 };
 
-    const timeoutMs = Math.max(4000, Math.min(20000, Number(row?.timeout_ms || 12000)));
+    const rawTimeout = Number(row?.timeout_ms || 0);
+    const timeoutMs =
+      rawTimeout > 0 && rawTimeout < 4000
+        ? rawTimeout
+        : Math.max(20000, Math.min(30000, rawTimeout || 20000));
     const visitorId = crypto.randomUUID();
     const headers = this._buildHeaders(row, {
       Accept: 'application/json, text/plain, */*',
@@ -3359,7 +3366,10 @@ export class SearchGateway {
   async _queryPanSouJson(row, keyword) {
     const base = trimTrailingSlash(row.base_url);
     const headers = this._buildHeaders(row);
-    const timeoutMs = Number(row.timeout_ms || 12000);
+    const isPanBotTarget = Boolean(parsePanBotShareSiteUrl(row.base_url));
+    const timeoutMs = isPanBotTarget
+      ? Math.max(20000, Number(row.timeout_ms || 20000))
+      : Number(row.timeout_ms || 12000);
     const explicitApi = /\/api\/(?:v1\/)?search$/i.test(base);
     const candidates = explicitApi ? [base] : [`${base}/api/search`, `${base}/api/v1/search`];
 
@@ -3402,7 +3412,11 @@ export class SearchGateway {
       body = JSON.stringify({ [queryParam]: keyword, ...(mapping.extraBody || {}) });
     }
 
-    const raw = await this.httpClient(targetUrl, { method, headers, body, timeoutMs: Number(row.timeout_ms || 12000) });
+    const isPanBotTarget = Boolean(parsePanBotShareSiteUrl(row.base_url));
+    const reqTimeoutMs = isPanBotTarget
+      ? Math.max(20000, Number(row.timeout_ms || 20000))
+      : Number(row.timeout_ms || 12000);
+    const raw = await this.httpClient(targetUrl, { method, headers, body, timeoutMs: reqTimeoutMs });
     const parsed = await readHttpResponse(raw);
     if (!parsed.ok || !parsed.json) {
       const panBotRes = await this._tryQueryPanBotShareSite(row, keyword, { limit, onSourceProgress });
@@ -4816,7 +4830,10 @@ export class SearchGateway {
     const basePath = parsedBase.pathname.replace(/\/+$/, '');
     const apiRoot = basePath && !/\/api(?:\/|$)/i.test(basePath) ? `${origin}${basePath}` : origin;
     const headers = this._buildHeaders(row, { Referer: `${apiRoot}/` });
-    const probeTimeoutMs = Math.max(2000, Math.min(10000, Number(row.timeout_ms || 10000)));
+    const isPanBotSite = Boolean(parsePanBotShareSiteUrl(row.base_url));
+    const probeTimeoutMs = isPanBotSite
+      ? Math.max(2000, Math.min(4000, Number(row.timeout_ms || 4000)))
+      : Math.max(2000, Math.min(10000, Number(row.timeout_ms || 10000)));
     const explicitStream = /\/api\/(?:v1\/)?search(?:_stream|\/stream)$/i.test(basePath);
     const explicitJson = /\/api\/(?:v1\/)?search$/i.test(basePath);
 

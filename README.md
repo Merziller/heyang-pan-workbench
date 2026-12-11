@@ -6,28 +6,30 @@
 [![License: MIT](https://img.shields.io/badge/License-MIT-00E5FF.svg)](./LICENSE)
 [![Node.js >=22.13](https://img.shields.io/badge/Node.js-%3E%3D22.13%20ESM-10F29A.svg)](https://nodejs.org/)
 [![Zero Dependencies](https://img.shields.io/badge/Runtime%20Dependencies-0-FF8A2B.svg)](./package.json)
+[![Version](https://img.shields.io/badge/Version-v1.2.0-00E5FF.svg)](https://github.com/Merziller/heyang-pan-workbench/releases/tag/v1.2.0)
 [![V3 Video Demos](https://img.shields.io/badge/HD%20V3%20Video%20Tutorials-Release%20v1.1.1-7C5CFF.svg)](https://github.com/Merziller/heyang-pan-workbench/releases/tag/v1.1.1)
 [![DSH Plugin](https://img.shields.io/badge/DSH%20Plugin-0.2.2--rc.5%2B-0EA5E9.svg)](./docs/awesome-dsh-plugin-entry.yml)
 
-> **全新 V3 全功能实拍宣传片、7 分钟能力全景与 14 分钟零基础保姆级完整教程 + Win64 全内置免安装绿色版已上线 [GitHub Release v1.1.1](https://github.com/Merziller/heyang-pan-workbench/releases/tag/v1.1.1)**：  
-> [① 品牌宣传片 (`01-promo-trailer.mp4`)](https://github.com/Merziller/heyang-pan-workbench/releases/download/v1.1.1/01-promo-trailer.mp4) · [② 八大能力全景介绍 (`02-feature-showcase.mp4`)](https://github.com/Merziller/heyang-pan-workbench/releases/download/v1.1.1/02-feature-showcase.mp4) · [③ 零基础保姆级完整教程 (`03-complete-tutorial.mp4`)](https://github.com/Merziller/heyang-pan-workbench/releases/download/v1.1.1/03-complete-tutorial.mp4) · [④ 三合一旗舰典藏版 (`00-all-in-one-showcase-tutorial.mp4`)](https://github.com/Merziller/heyang-pan-workbench/releases/download/v1.1.1/00-all-in-one-showcase-tutorial.mp4) — [查看完整视频导航与下载](#v3-全功能实拍宣传片与保姆级教程github-release-v111)
+> **v1.2.0 重磅发布**：全面升级 **Win11 零黑窗原生启动器 (`HeyangPanLauncher.exe`)**、**自有网盘跨盘转存**、**AI Agent 严格用户锁模**、**通用 PanBot SPA (`/u/<uid>`) 自动适配**、**6 大变现利器 + 9 大平台排版工坊**、**DSH 28/28 工具卡片全覆盖** 与 **幂等去重脚本 (`scripts/dedupe-library.mjs`)** — 前往 [GitHub Release v1.2.0](https://github.com/Merziller/heyang-pan-workbench/releases/tag/v1.2.0) 下载最新版绿色包与 DSH 插件包！  
+> **全功能实拍宣传片与 14 分钟零基础保姆级完整教程（V3 母带，托管于 Release v1.1.1）**：  
+> [① 品牌宣传片 (`01-promo-trailer.mp4`)](https://github.com/Merziller/heyang-pan-workbench/releases/download/v1.1.1/01-promo-trailer.mp4) · [② 八大能力全景介绍 (`02-feature-showcase.mp4`)](https://github.com/Merziller/heyang-pan-workbench/releases/download/v1.1.1/02-feature-showcase.mp4) · [③ 零基础保姆级完整教程 (`03-complete-tutorial.mp4`)](https://github.com/Merziller/heyang-pan-workbench/releases/download/v1.1.1/03-complete-tutorial.mp4) · [④ 三合一旗舰典藏版 (`00-all-in-one-showcase-tutorial.mp4`)](https://github.com/Merziller/heyang-pan-workbench/releases/download/v1.1.1/00-all-in-one-showcase-tutorial.mp4) — [查看完整视频导航与下载](#v3-全功能实拍宣传片与保姆级教程)
 
 ![禾杨云盘工坊 · 轨道云港暗境主界面](./docs/screenshots/01-orbital-dark-discover.png)
 
 ---
 
-## V3 全功能实拍宣传片与保姆级教程（GitHub Release v1.1.1）
+## V3 全功能实拍宣传片与保姆级教程
 
-全部 4 支 V3 视频均基于最新实机界面逐镜录制，配备 **1080p 30fps 真界面实拍 + 统一女声解说 + `-16.0 LUFS` 广电响度母带（0 异常静默）**，托管于 [GitHub Release v1.1.1](https://github.com/Merziller/heyang-pan-workbench/releases/tag/v1.1.1)（不占源码仓库体积，可高速直下）：
+全部 4 支 V3 视频均基于实机界面逐镜录制，配备 **1080p 30fps 真界面实拍 + 统一女声解说 + `-16.0 LUFS` 广电响度母带（0 异常静默）**，托管于 GitHub Release（不占源码仓库体积，可高速直下）：
 
-| 编号 | 视频名称 | 文件名 | 规格与时长 | 适合人群 | 核心内容速览 | Release v1.1.1 入口 |
+| 编号 | 视频名称 | 文件名 | 规格与时长 | 适合人群 | 核心内容速览 | 直下入口 |
 | :--- | :--- | :--- | :--- | :--- | :--- | :--- |
 | **01** | **品牌旗舰宣传片** | `01-promo-trailer.mp4` | 1080p 30fps · 01:20 (39.0 MB) | 80 秒快速了解产品全貌 | 三皮肤动态画布 × AI Agent 38 工具联动、50GB 双模跨盘引擎、12 层递归全盘检索、05 云盘管理建链与全客户端生态速览 | [下载 / 观看](https://github.com/Merziller/heyang-pan-workbench/releases/download/v1.1.1/01-promo-trailer.mp4) |
 | **02** | **八大核心能力全景** | `02-feature-showcase.mp4` | 1080p 30fps · 06:54 (159.9 MB) | 评估架构与核心能力的用户 | 三皮肤实时切换、50GB 智能双模跨盘、7/7 网盘解耦与 12 层递归检索、五道并发锁循环腾空间、05 云盘建链改名与物理四重隔离舱 | [下载 / 观看](https://github.com/Merziller/heyang-pan-workbench/releases/download/v1.1.1/02-feature-showcase.mp4) |
 | **03** | **零基础保姆级完整教程** | `03-complete-tutorial.mp4` | 1080p 30fps · 14:07 (286.3 MB) | 零基础首次上手的新手用户 | 逐模块保姆级精讲：小白免依赖一键启动、7/7 网盘扫码登录、搜盘雷达与 3 跳资源站、本地洗白上传、05 云盘管理、06 六大设置抽屉、AI `auto_monetize_pipeline` 与多宿主接入 | [下载 / 观看](https://github.com/Merziller/heyang-pan-workbench/releases/download/v1.1.1/03-complete-tutorial.mp4) |
 | **04** | **三合一旗舰典藏版** | `00-all-in-one-showcase-tutorial.mp4` | 1080p 30fps · 22:45 (495.8 MB) | 一次看全或离线收藏的用户 | 附电影级章节片头卡，无损整合「品牌宣传片 + 八大能力全景 + 14 分钟保姆级完整教程」三大篇章 | [下载 / 观看](https://github.com/Merziller/heyang-pan-workbench/releases/download/v1.1.1/00-all-in-one-showcase-tutorial.mp4) |
 
-> 前往总发布页下载 **Win64 全内置免安装绿色版（硬内置 Node + FFmpeg + FFprobe + rclone，双击 0 环境即开）**、`SHA256SUMS.txt` 及 DSH `0.2.2-rc.5+` 插件预构建包 (`heyang-pan-workbench-1.1.1.tgz`)：**[https://github.com/Merziller/heyang-pan-workbench/releases/tag/v1.1.1](https://github.com/Merziller/heyang-pan-workbench/releases/tag/v1.1.1)**
+> 前往 **[GitHub Release v1.2.0](https://github.com/Merziller/heyang-pan-workbench/releases/tag/v1.2.0)** 下载 **Win64 全内置免安装绿色版 (`heyang-pan-workbench-v1.2.0-win64-portable-full.zip`，硬内置 Node + FFmpeg + FFprobe + rclone，双击 0 环境即开)**、`SHA256SUMS.txt` 及 DSH `0.2.2-rc.5+` 插件预构建包 (`heyang-pan-workbench-1.2.0.tgz`)。
 
 ---
 
@@ -78,7 +80,7 @@
 ### 核心能力清单
 
 1. **全品类多网盘资源聚合进货 & 商用合规守门员（通道 1 · 零占盘）**
-   - 原生支持标准 Pan-Relay 流式 SSE 检索（`/api/search_stream?keyword=...`，同时兼容 `/api/v1/search`、`/api/search`、`/api/v1/search/stream`）、PanSou JSON、自定义 REST JSON 与本地索引多源并发搜盘；
+   - 原生支持标准 Pan-Relay 流式 SSE 检索（`/api/search_stream?keyword=...`，同时兼容 `/api/v1/search`、`/api/search`、`/api/v1/search/stream`）、PanSou JSON、自定义 REST JSON、**通用 PanBot SPA 分享站 (`/u/<uid>` & `/s/<code>`，零硬编码域名，默认 20s 探测超时)** 与本地索引多源并发搜盘；
    - 默认启用商用合规过滤守门员与纯文本安全渲染，绝不内置涉黄/盗版爬虫，也不硬编码任何第三方搜盘站点地址。
 2. **8+1+扩展网盘能力矩阵、小白扫码加号池与 SWRR 商业调度**
    - **6 大国内网盘纯 HTTP 直传/转存/换链/容量探测**：夸克网盘、百度网盘、UC 网盘、迅雷云盘、阿里云盘、中国移动云盘；
@@ -90,15 +92,16 @@
    - 自动识别课件、PPT、技术文档、软件工具包、多集视频与归档包；
    - 自动清洗常见广告垃圾文件（彻底摒弃并剔除静默插广告行为）；
    - 支持 ZIP 归档、PATH 自动探测 FFmpeg/FFprobe 多集无损 `+faststart` 合并或兼容转码、以及热文件夹（Hot Folder）自动监听与上传校验后删源腾空间。
-4. **SyncPan 风格多盘资料库 & 推广分发**
-   - 多盘链接聚合管理、别名检索、批量文本/CSV/JSON 导入、全库批量测活、死链一键补链、多盘推广文案一键生成，以及可选标准 `Archive Handoff Manifest v1` 推送。
+4. **SyncPan 风格多盘资料库、6 大变现利器 & 9 大平台高定排版工坊**
+   - 多盘链接聚合管理、别名检索、批量文本/CSV/JSON 导入、全库批量测活、死链一键补链与标准 `Archive Handoff Manifest v1` 推送；内置 **`scripts/dedupe-library.mjs`** 幂等安全去重与 `size_bytes=0` 回填工具（默认 `--dry-run` 只读预览，`--apply` 事务合并）；
+   - **6 大变现利器**：① 迅雷发链前右豹 4 字关键词目录硬拦预检（`/api/pool/xunlei-preflight` 防 0 计费）；② 0 流量同盘自愈补链；③ `>800MB` 高分成会员收益提示；④ 8MB 流式 ZipCrypto 加密分卷防吞重打包（`/api/ingest/repackage`）；⑤ 违禁短剧与闲鱼站外引流/版权双重硬拦截；⑥ **9 大平台高定排版模板工坊**（QQ 群 / 百度贴吧 / 微博 / 知乎 / 腾讯频道 / B站 / 小红书 / 抖音 / 闲鱼，含小红书/B站/抖音/闲鱼防限流零裸链模式）。
 5. **物理四重私密隔离舱（仅本机 `127.0.0.1` 可用）**
    - 独立 SQLite 数据库 `data/personal-vault.db`、仅限本机 loopback 访问（非本机或服务器/NAS 模式一律 403）、手动解锁、代码级硬禁止生成公开分享链与进入商业号池。
-6. **真 AI Agent 领航驾驶舱（38 工具含 `auto_monetize_pipeline`）+ 50GB 双模跨盘 + 12 层递归检索**
-   - **50GB 智能双模跨盘引擎**：默认 50GB 整包高速暂存 + 独立多盘全速队列，超过阈值或磁盘余量偏低自动无缝切换零落盘纯内存分片直传，每盘独立实时进度条；
+6. **真 AI Agent 领航驾驶舱（38 工具 · 严格用户锁模）+ 50GB 双模与自有网盘跨盘转存 + 12 层递归检索**
+   - **50GB 智能双模跨盘 + 自有网盘跨盘转存**：除外部链接转存外，支持在 05 云盘管理中直接把已存自有网盘文件跨盘分发至其他号池网盘（`/api/files/cross-disk-transfer`）；默认 50GB 整包高速暂存 + 独立多盘全速队列，超过阈值或磁盘余量偏低自动无缝切换零落盘纯内存分片直传；
    - **7/7 在线解耦与 12 层全层级递归内层检索**：支持夸克/百度/UC/迅雷/阿里/移动/Google Drive 7 盘全盘深度模糊搜索、公开分享链全层目录树钻取，以及一键全库刷新内层索引并同步外部聚合站；
-   - **真 AI Agent 领航驾驶舱（38 工具）**：内置旗舰 **「一键全自动变现流水线 (`auto_monetize_pipeline`)」**，默认直连本机免费 Magpie (`http://127.0.0.1:3425/v1`)，亦支持 `https://api.heyangai.com/v1` 及任意 OpenAI 兼容 BYOK 模型，全链条 SSE 透明展示；
-   - **自动依赖自举器 (`scripts/bootstrap-deps.mjs`)**：启动自动识别随包 `runtime/node/` 与 `bin/ffmpeg|ffprobe|rclone`，缺失时运行 `npm run setup-deps` 即可从官方源一键静默补齐，小白零门槛。
+   - **严格用户锁模 AI Agent（38 工具）**：内置旗舰 **「一键全自动变现流水线 (`auto_monetize_pipeline`)」**，三预设分槽独立加密记忆（本机 Magpie / 禾杨云端 / BYOK），**强制只执行用户手动选定的模型，绝不静默漂移或偷切模型**，全链条 SSE 透明展示；
+   - **Win11 零黑窗原生启动器 (`HeyangPanLauncher.exe`) & 自动依赖自举**：采用纯 C# (`scripts/launcher.cs`) 调用 Windows 内置 `.NET Framework 4.x csc.exe` 编译为 Win32 GUI 子系统（`PE Subsystem=2`），在 Win11 + Windows Terminal 默认终端环境下彻底做到 **0 黑窗、0 `conhost.exe`、0 `WindowsTerminal.exe`**；配合 `scripts/bootstrap-deps.mjs` 实现依赖零门槛自举。
 
 ---
 
@@ -113,8 +116,8 @@
 ### DeepSeek Harness (DSH) 与五大智能体客户端一键安装
 
 ```bash
-# 方式 1：安装 GitHub Release v1.1.1 预构建 tarball（完整兼容 DSH 0.2.2-rc.5+）
-dsh plugin --profile web add https://github.com/Merziller/heyang-pan-workbench/releases/download/v1.1.1/heyang-pan-workbench-1.1.1.tgz
+# 方式 1：安装 GitHub Release v1.2.0 预构建 tarball（完整兼容 DSH 0.2.2-rc.5+，28/28 工具卡片全覆盖）
+dsh plugin --profile web add https://github.com/Merziller/heyang-pan-workbench/releases/download/v1.2.0/heyang-pan-workbench-1.2.0.tgz
 
 # 方式 2：从 GitHub 仓库安装
 dsh plugin --profile web add github:Merziller/heyang-pan-workbench
@@ -131,8 +134,13 @@ npm run setup-deps
 ## 快速上手（30 秒零依赖启动）
 
 ### 方式 A：Windows 全内置免安装绿色版（强烈推荐小白 · 真正 0 环境双击即开！）
-1. 从 [GitHub Release v1.1.1](https://github.com/Merziller/heyang-pan-workbench/releases/tag/v1.1.1) 下载 **`heyang-pan-workbench-v1.1.1-win64-portable-full.zip`**（已硬内置 `runtime/node/node.exe`、`bin/ffmpeg.exe`、`bin/ffprobe.exe`、`bin/rclone.exe`）。
-2. 解压至任意目录，**无需安装 Node.js、无需配 PATH、无需 `npm install`**，直接双击根目录 **`一键启动禾杨云盘工坊.bat`**（零黑窗静默后台启动并自动打开浏览器 `http://127.0.0.1:43120`）。
+1. 从 [GitHub Release v1.2.0](https://github.com/Merziller/heyang-pan-workbench/releases/tag/v1.2.0) 下载 **`heyang-pan-workbench-v1.2.0-win64-portable-full.zip`**（已硬内置 `runtime/node/node.exe`、`bin/ffmpeg.exe`、`bin/ffprobe.exe`、`bin/rclone.exe` 与原生 Win32 GUI 零黑窗启动器 `HeyangPanLauncher.exe`）。
+2. 解压至任意目录，**无需安装 Node.js、无需配 PATH、无需 `npm install`**，直接双击根目录 **`HeyangPanLauncher.exe`** 或 **`一键启动禾杨云盘工坊.bat`**（Win11 26H2+ 下零黑窗静默启动后台并自动打开浏览器 `http://127.0.0.1:43120`）。
+3. **透明可验证构建（零外置 SDK）**：`HeyangPanLauncher.exe` 由开源代码 [`scripts/launcher.cs`](./scripts/launcher.cs) 通过 Windows 自带 `.NET Framework 4.x csc.exe` 编译生成，支持随时本地重编验证：
+   ```powershell
+   powershell -ExecutionPolicy Bypass -File scripts\build-launcher.ps1
+   ```
+   - 当前随仓产物 SHA-256：`7C08BDE224A2824B96F2F040A5FD0EBC8BFE107688B52E825AB74336B3852748`
 
 ### 方式 B：源码仓库 / 插件模式一键启动与自动依赖自举
 ```bash
@@ -155,7 +163,11 @@ node ./bin/heyang-pan-cli.mjs pool --cleanup
 # 6. 启动标准 Stdio MCP（或 --http 启动 Streamable HTTP）
 node ./bin/heyang-pan-cli.mjs mcp
 
-# 7. 运行全仓安全发布门禁扫描
+# 7. 资料库安全幂等去重与零体积回填（默认 --dry-run 只读预览，确认后加 --apply 执行）
+node ./scripts/dedupe-library.mjs
+node ./scripts/dedupe-library.mjs --apply
+
+# 8. 运行全仓安全发布门禁扫描（含 scripts/launcher.cs）
 node ./scripts/release-guard.mjs
 ```
 
@@ -163,7 +175,7 @@ node ./scripts/release-guard.mjs
 
 | 形态 | 适用场景 | 启动方式 | 安全特性 |
 | :--- | :--- | :--- | :--- |
-| **1. 本机日常版** | 个人主力电脑日常使用 | 双击 `一键启动禾杨云盘工坊.bat` 或 `node scripts/start-local.mjs --daemon --open` | 仅监听 `127.0.0.1:43120`，开放本机扫码登录与四重私密隔离舱 |
+| **1. 本机日常版** | 个人主力电脑日常使用 | 双击 `HeyangPanLauncher.exe` / `一键启动禾杨云盘工坊.bat` 或 `node scripts/start-local.mjs --daemon --open` | 仅监听 `127.0.0.1:43120`，Win11 零黑窗，开放本机扫码登录与四重私密隔离舱 |
 | **2. 空闲笔记本 24h 节点** | 旧笔记本合盖挂机 / 局域网访问 | 双击 `空闲笔记本启动.bat` 或 `node scripts/start-spare-laptop.mjs --daemon --open` | 监听 `0.0.0.0:43120`，自动生成持久化局域网访问令牌与 `./inbox` 热文件夹 |
 | **3. 云服务器 / VPS Docker** | 公网远程调度与团队号池 | `docker compose -f deploy/server/docker-compose.yml up -d --build` | 强制设置 `PAN_ACCESS_TOKEN`，自动设 `PAN_DISABLE_ISOLATION=1` 关闭私密隔离舱与本机扫码接口 |
 | **4. 群晖 / 威联通 / 飞牛 NAS** | 家庭/工作室 NAS 热文件夹自动加工 | `docker compose -f deploy/nas/docker-compose.nas.yml up -d --build` | 挂载 `/data/inbox` 热文件夹与 `/data/vault` 加密保险箱卷，强制鉴权 |

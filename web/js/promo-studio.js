@@ -1,5 +1,5 @@
 /**
- * 禾杨云盘工坊 · 7 大平台高定排版模板工坊 & 合规群机器人定时推送面板
+ * 禾杨云盘工坊 · 9 大平台高定排版模板工坊 & 合规群机器人定时推送面板
  * 对接：
  *   - GET/POST /api/promo/templates, PUT/DELETE /api/promo/templates/:id, POST /api/promo/render
  *   - GET/POST /api/autopost/tasks, PUT/DELETE /api/autopost/tasks/:id, POST /api/autopost/tasks/:id/run-now, GET /api/autopost/logs
@@ -142,7 +142,7 @@ function renderLocalFallback(items, tpl) {
 }
 
 /* =====================================================================
-   7 大平台高定排版模板工坊模态
+   9 大平台高定排版模板工坊模态
    ===================================================================== */
 export function openPromoStudioModal(items, ctx) {
   const safeItems = Array.isArray(items) && items.length ? items : [];

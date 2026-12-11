@@ -546,7 +546,7 @@ export default {
 
     const findItem = (id) => mem.items.find((x) => x.id === id);
 
-    /* ---------- 7 大平台高定排版模板工坊 ---------- */
+    /* ---------- 9 大平台高定排版模板工坊 ---------- */
     function promo(items) {
       if (!items || !items.length) { toast('请先选择至少 1 份资料', '', 'warn'); return; }
       openPromoStudioModal(items, ctx);

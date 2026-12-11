@@ -203,11 +203,11 @@
 | `POST` | `/api/backup/export` | `{ includeCredentials?: boolean, passphrase?: string }` | 导出 `heyang-pan-backup/v1` 完整备份 JSON（带 SHA-256 校验；含凭据时强制 `passphrase >= 6` 并用 PBKDF2 + AES-256-GCM 端到端加密，严禁触碰私密隔离舱） |
 | `POST` | `/api/backup/import` | `{ backupJson \| backup, passphrase?, mode: 'merge'\|'replace' }` | 校验完整性并解密凭据按新机本地保险箱重加密，在 SQLite 事务中无损合并或覆盖恢复 |
 
-### 2.14 7 大平台高定排版模板工坊 & 合规群机器人定时推送队列
+### 2.14 9 大平台高定排版模板工坊 & 合规群机器人定时推送队列
 
 | 方法 | 路径 | 请求体 / 参数 | 说明 |
 | --- | --- | --- | --- |
-| `GET` / `POST` | `/api/promo/templates` | `{ platform, name, blocks, hashtags?, footerText?, linkStyle? }` | 列出内置 7 大平台模板（QQ群/贴吧/微博/知乎/腾讯频道/B站/小红书）或新建自定义模板 |
+| `GET` / `POST` | `/api/promo/templates` | `{ platform, name, blocks, hashtags?, footerText?, linkStyle? }` | 列出内置 9 大平台模板（QQ群/贴吧/微博/知乎/腾讯频道/B站/小红书/抖音/闲鱼）或新建自定义模板 |
 | `PUT` / `DELETE` | `/api/promo/templates/:id` | 部分更新字段 | 编辑模板内容块顺序/开关/标签或删除自定义模板 |
 | `POST` | `/api/promo/render` | `{ templateId?, platform?, itemIds?, customTemplate?, extraHashtags? }` | 实时渲染平台专属推广文案 |
 | `GET` / `POST` | `/api/autopost/tasks` | `{ name, enabled?, platform: 'onebot_qq'\|'wecom'\|'dingtalk'\|'feishu', targetId?, endpoint, secret?, templateId?, intervalMinutes?, activeHoursStart?, activeHoursEnd?, categoryFilter? }` | 管理合规群机器人定时推送任务（严禁模拟脚本刷平台） |
@@ -341,7 +341,7 @@
 - **迅雷探活保活**：`/drive/v1/about` 返回 `CAPTCHA_REQUIRED` 时自动用 `listDir({ limit: 1 })` 探测 OAuth 登录态，存活则返回 `ok: true, quotaFallback: true, preserveExistingQuota: true`，`pool.probeAccount` 保持 `active` 绿灯并保留已有配额；
 - **局域网手机扫码自恢复与诊断**：`GET /api/system/remote-access`（等价 `/api/remote/info`）新增虚拟网卡自动降权、`lanListenerActive`、1500ms 本机实测 `selfReachable` 与 Windows 防火墙放行命令 `firewallCommand`；`listen()` 启动时若 DB 中 `remoteAccess.enabled === true` 自动恢复局域网监听，切换 `selectedLanIp` 自动热重绑；
 - **AI 三预设分槽加密记忆**：`GET/PUT /api/agent/config` 返回与持久化 `profiles.{magpie, heyangai, byok}`（每槽独立记忆 `baseUrl`, `model`, `hasApiKey`, `apiKeyMasked`），来回切换永不丢失 BYOK 配置；
-- **爆款推广文案 + Agent ```promo 代码块**：`POST /api/library/promo-copy` 支持 7 平台差异化高转化爆款文案并返回 `copyBlocks`；Agent System Prompt 强制使用 ```` ```promo ```` 代码块完整输出成品文案；
+- **爆款推广文案 + Agent ```promo 代码块**：`POST /api/library/promo-copy` 支持 9 大平台差异化高转化爆款文案并返回 `copyBlocks`；Agent System Prompt 强制使用 ```` ```promo ```` 代码块完整输出成品文案；
 - **原文件已删真测活 & 一键清理失效资料**：夸克/UC/阿里/通用分享测活识别 `data.list = []` / `_total = 0` / `share.status !== 1` 精准判为 `status: 'dead', alive: false, sourceDeleted: true, reason: 'source_file_deleted_or_empty'`；新增 `POST /api/library/cleanup-dead`（支持 `mode: 'delete_dead_items' | 'prune_dead_links'`）与 `checkAllLinks` 返回 `deadItemIds`、`sourceDeletedCount`。
 
 ---

@@ -56,10 +56,10 @@ const EXCLUDED_NAMES = new Set([
 
 function parseArgs(argv) {
   const pkg = JSON.parse(fs.readFileSync(path.join(REPO_ROOT, 'package.json'), 'utf8'))
-  const version = String(pkg.version || '1.1.1')
+  const version = String(pkg.version || '1.2.0')
   const opts = {
     version,
-    out: path.join(REPO_ROOT, 'dist', `禾杨云盘工坊_v${version}_Win64全内置免安装绿色版.zip`),
+    out: path.join(REPO_ROOT, 'dist', `heyang-pan-workbench-v${version}-win64-portable-full.zip`),
     nodeBin: process.env.PORTABLE_NODE_BIN || '',
     ffmpegBin: process.env.PORTABLE_FFMPEG_BIN || '',
     ffprobeBin: process.env.PORTABLE_FFPROBE_BIN || '',
@@ -225,7 +225,7 @@ function buildQuickStartReadme(version, bins) {
     ``,
     `【极简 2 步上手】`,
     `1. 将本压缩包完整解压至任意不含特殊权限的目录（推荐 D:\\ 或 E:\\ 目录）。`,
-    `2. 双击「一键启动禾杨云盘工坊.bat」即可零黑窗静默启动，自动打开浏览器工作台：`,
+    `2. 双击「HeyangPanLauncher.exe」或「一键启动禾杨云盘工坊.bat」即可零黑窗静默启动，自动打开浏览器工作台：`,
     `   http://127.0.0.1:43120`,
     `   （如需旧笔记本 24h 局域网挂机，双击「空闲笔记本启动.bat」）`,
     ``,
